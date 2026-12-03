@@ -469,14 +469,14 @@ fun revertAndroid15VmaBlock(
 }
 
 // ====================================================
-// Android 16 / 6.12 SUS_MAP Fallback
+// Android 16 / 6.12 SUS MAP Fallback
 // ====================================================
-// Stop PostFix Processing When SUS_MAP Source Anchors Cannot Be Located
+// Stop PostFix Processing When SUS MAP Source Anchors Cannot be Located
 fun failSusMapFix(message: String): Nothing {
     System.err.println("[PostFix] ERROR: $message")
     exitProcess(1)
 }
-// Port SUS_MAP Visibility Checks Into task_mmu.c When the SuSFS Patch Hunk Did Not Apply
+// Port SUS MAP Visibility Checks Into Task MMU Source When SuSFS Patch Hunk did Not Apply
 fun fixSusMapTaskMmu() {
     val file = f("fs/proc/task_mmu.c")
     if (!file.exists()) {
@@ -486,7 +486,7 @@ fun fixSusMapTaskMmu() {
     var content = file.readText()
     var changed = false
 
-    // Locate a Complete Function Using Its Signature and Closing Brace
+    // Locate a Complete Function Using its Signature and Closing Brace
     fun functionRange(signature: String): IntRange? {
         val start = content.indexOf(signature)
         if (start < 0) return null
@@ -495,7 +495,7 @@ fun fixSusMapTaskMmu() {
         return start until (end + 3)
     }
 
-    // Hide SUS_MAP VMAs From show_smap()
+    // Hide SUS MAP VMAs From Show SMAP()
     val smapRange = functionRange(
         "static int show_smap(struct seq_file *m, void *v)"
     )
@@ -520,11 +520,11 @@ fun fixSusMapTaskMmu() {
             content = content.substring(0, smapRange.first) +
                 updatedBody + content.substring(smapRange.last + 1)
             changed = true
-            logPostfix(file, "Inserted SUS_MAP Check at the Top of show_smap()")
+            logPostfix(file, "Inserted SUS MAP Check at the Top of Show SMAP()")
         }
     }
 
-    // Handle Both Older and Refactored show_smaps_rollup() Implementations
+    // Handle Both Older and Refactored Show SMAPS Rollup() Implementations
     val rollupRange = functionRange(
         "static int show_smaps_rollup(struct seq_file *m, void *v)"
     )
@@ -546,7 +546,7 @@ fun fixSusMapTaskMmu() {
                 }
                 logPostfix(
                     file,
-                    "Guarded show_smaps_rollup() Stats Call With SUS_MAP Check (Pre-Refactor Structure)"
+                    "Guarded Show SMAPS Rollup() Stats Call with SUS MAP Check (Pre-Refactor Structure)"
                 )
             } else {
                 val ifPattern = Regex(
@@ -581,7 +581,7 @@ fun fixSusMapTaskMmu() {
                     afterBlock + body.substring(endMatch.range.first)
                 logPostfix(
                     file,
-                    "Inserted SUS_MAP Bypass Flow in show_smaps_rollup() (Refactored Structure)"
+                    "Inserted SUS MAP Bypass Flow in Show SMAPS Rollup() (Refactored Structure)"
                 )
             }
             content = content.substring(0, rollupRange.first) +
