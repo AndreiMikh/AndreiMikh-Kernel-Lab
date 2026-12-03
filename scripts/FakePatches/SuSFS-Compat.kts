@@ -469,6 +469,139 @@ fun revertAndroid15VmaBlock(
 }
 
 // ====================================================
+// Android 16 / 6.12 SUS_MAP Fallback
+// ====================================================
+// Stop PostFix Processing When SUS_MAP Source Anchors Cannot Be Located
+fun failSusMapFix(message: String): Nothing {
+    System.err.println("[PostFix] ERROR: $message")
+    exitProcess(1)
+}
+// Port SUS_MAP Visibility Checks Into task_mmu.c When the SuSFS Patch Hunk Did Not Apply
+fun fixSusMapTaskMmu() {
+    val file = f("fs/proc/task_mmu.c")
+    if (!file.exists()) {
+        logSkip(file, "Task MMU Source Does Not Exist")
+        return
+    }
+    var content = file.readText()
+    var changed = false
+
+    // Locate a Complete Function Using Its Signature and Closing Brace
+    fun functionRange(signature: String): IntRange? {
+        val start = content.indexOf(signature)
+        if (start < 0) return null
+        val end = content.indexOf("\n}\n", start)
+        if (end < 0) return null
+        return start until (end + 3)
+    }
+
+    // Hide SUS_MAP VMAs From show_smap()
+    val smapRange = functionRange(
+        "static int show_smap(struct seq_file *m, void *v)"
+    )
+    if (smapRange != null) {
+        val body = content.substring(smapRange.first, smapRange.last + 1)
+        if (!body.contains("SUSFS_IS_INODE_SUS_MAP")) {
+            val anchor = Regex(
+                """(?m)^[ \t]*(if \(!vma_(data_)?pages\(vma\)\)|smap_gather_stats\()"""
+            )
+            val match = anchor.find(body)
+                ?: failSusMapFix("show_smap(): insertion anchor not found")
+            val block =
+                "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n" +
+                "\tif (vma->vm_file) {\n" +
+                "\t\tif (SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n" +
+                "\t\t\treturn 0;\n" +
+                "\t}\n" +
+                "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\n"
+            val updatedBody =
+                body.substring(0, match.range.first) +
+                block + body.substring(match.range.first)
+            content = content.substring(0, smapRange.first) +
+                updatedBody + content.substring(smapRange.last + 1)
+            changed = true
+            logPostfix(file, "Inserted SUS_MAP Check at the Top of show_smap()")
+        }
+    }
+
+    // Handle Both Older and Refactored show_smaps_rollup() Implementations
+    val rollupRange = functionRange(
+        "static int show_smaps_rollup(struct seq_file *m, void *v)"
+    )
+    if (rollupRange != null) {
+        val body = content.substring(rollupRange.first, rollupRange.last + 1)
+        if (!body.contains("SUSFS_IS_INODE_SUS_MAP")) {
+            val oldCall = Regex(
+                """(?m)^([ \t]+)smap_gather_stats\(vma, &mss, (0|last_vma_end)\);$"""
+            )
+            val updatedBody: String
+            if (oldCall.containsMatchIn(body)) {
+                updatedBody = oldCall.replace(body) { match ->
+                    val indent = match.groupValues[1]
+                    val offset = match.groupValues[2]
+                    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n" +
+                    "${indent}if (!vma->vm_file || !(SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))))\n" +
+                    "#endif\n" +
+                    "${indent}\tsmap_gather_stats(vma, &mss, $offset);"
+                }
+                logPostfix(
+                    file,
+                    "Guarded show_smaps_rollup() Stats Call With SUS_MAP Check (Pre-Refactor Structure)"
+                )
+            } else {
+                val ifPattern = Regex(
+                    """(?m)^([ \t]*)if \(vma->vm_start < last_vma_end\)"""
+                )
+                val endPattern = Regex(
+                    """(?m)^[ \t]*last_vma_end = vma->vm_end;$"""
+                )
+                val ifMatch = ifPattern.find(body)
+                val endMatch = endPattern.find(body)
+                if (
+                    ifMatch == null || endMatch == null ||
+                    endMatch.range.first < ifMatch.range.first
+                ) {
+                    failSusMapFix(
+                        "show_smaps_rollup(): refactored insertion anchors not found"
+                    )
+                }
+                val indent = ifMatch.groupValues[1]
+                val beforeBlock =
+                    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n" +
+                    "${indent}if (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n" +
+                    "${indent}\tgoto bypass_orig_flow;\n" +
+                    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\n"
+                val afterBlock =
+                    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n" +
+                    "bypass_orig_flow:\n" +
+                    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                updatedBody =
+                    body.substring(0, ifMatch.range.first) + beforeBlock +
+                    body.substring(ifMatch.range.first, endMatch.range.first) +
+                    afterBlock + body.substring(endMatch.range.first)
+                logPostfix(
+                    file,
+                    "Inserted SUS_MAP Bypass Flow in show_smaps_rollup() (Refactored Structure)"
+                )
+            }
+            content = content.substring(0, rollupRange.first) +
+                updatedBody + content.substring(rollupRange.last + 1)
+            changed = true
+        }
+    }
+
+    if (changed) {
+        file.writeText(content)
+        val rejectFile = f("fs/proc/task_mmu.c.rej")
+        if (rejectFile.exists() && rejectFile.delete()) {
+            logPostfix(rejectFile, "Removed Stale Reject File After Manual SUS_MAP Port")
+        }
+    } else {
+        logSkip(file, "SUS_MAP Fallback Already Applied or No Matching Functions Found")
+    }
+}
+
+// ====================================================
 // Postfix Fixups
 // ====================================================
 // Apply Small Source-Level Compatibility Fixups After SuSFS Patch has been Applied
@@ -604,6 +737,7 @@ fun applyPostPatchFixups() {
                 "Rewrote 3-Arguments Getname Flags() to 2-Arguments Form"
             )
         }
+        fixSusMapTaskMmu()
     }
 }
 
@@ -744,6 +878,17 @@ fun apply() {
     }
     // Android 16 / 6.12 Apply Compatibility Patches
     if (kernelModule == "android16-6.12") {
+        if (sublevel <= 38) {
+            val exec = f("fs/exec.c")
+            exec.insertAfterFirst(
+                Regex("""^#include <linux/ksm\.h>$"""),
+                "#include <linux/dma-buf.h>"
+            )
+            logApply(
+                exec,
+                "Added Linux/DMA BUF Headers After Linux/KSM Headers"
+            )
+        }
         if (sublevel >= 58) {
             val exec =
                 f("fs/exec.c")
@@ -940,6 +1085,16 @@ fun revert() {
     }
     // Android 16 / 6.12 Revert Compatibility Patches
     if (kernelModule == "android16-6.12") {
+        if (sublevel <= 38) {
+            val exec = f("fs/exec.c")
+            exec.deleteLine(
+                Regex("""^#include <linux/dma-buf\.h>$""")
+            )
+            logRevert(
+                exec,
+                "Removed Linux/DMA BUF Headers Added for Older 6.12 Sublevels"
+            )
+        }
         if (sublevel >= 58) {
             val exec =
                 f("fs/exec.c")
