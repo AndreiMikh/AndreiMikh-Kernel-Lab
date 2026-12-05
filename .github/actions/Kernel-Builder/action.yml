@@ -1,4 +1,10 @@
 # GitHub Actions Composite Action: Kernel Build
+# Configures, Compiles and Validates an Android GKI Kernel with :
+#   - CCache Compiler Caching (Per-Build Statistics)
+#   - Optional ThinLTO Linker Cache (5.x Kernels)
+#   - Optional Rust Toolchain (Rustc + Bindgen)
+#   - Optional LLVM MLGO Register Allocation Advisor
+#   - Optional Qualcomm Oryon CPU Targeting
 name: 🏗️ Kernel Build
 description: Configure, Compile and Validate Android Kernel with CCache, ThinLTO and Optional Rust Support
 # Define Inputs Required by Composite Action
@@ -8,12 +14,14 @@ inputs:
     description: Kernel Manifest Configuration File
     required: true
   # Specify Root Branch Source Configuration
+  # Used to Decide Whether SuSFS Configuration must be Verified
   ROOTBRANCHSOURCE:
-    description: Kernel Manifest Configuration File
+    description: Root Solution Branch Source
     required: true
-  # Specify SUSFS Repository Configuration
+  # Specify SuSFS Repository Configuration
+  # Negative Number or 0 Means SuSFS is Not Requested
   SUSFSREPOSITORY:
-    description: SUSFS Repository Commit, Tag or Branch
+    description: SuSFS Repository Commit, Tag or Branch (-1 or 0 to Disable)
     required: false
     default: "-1"
   # Enable or Disable Rust Compiler
@@ -28,7 +36,7 @@ inputs:
     default: "false"
 # Define Outputs Available to Calling Workflow
 outputs:
-  # Report Kernel Build Status
+  # Report Kernel Build Status (Success or Failed)
   fastbuildstatus:
     description: Kernel Build Status
     value: ${{ steps.kernelbuild.outputs.fastbuildstatus }}
@@ -73,23 +81,53 @@ runs:
         LLVMENABLED: ${{ env.LLVMENABLED }}
         CONFIGFAKE: ${{ env.CONFIG_FAKE_DISABLE }}
         ENABLERUSTC: ${{ inputs.ENABLERUSTC }}
+        ENABLEMLGO: ${{ inputs.ENABLEMLGO }}
+        # Silence Harmless Python Escape Sequence Warnings From Kernel Scripts
         PYTHONWARNINGS: "ignore:invalid escape sequence"
       shell: bash
-      # Enable Strict Bash Error Handling
       run: |
+        # Enable Strict Bash Error Handling
         set -Eeuo pipefail
-        # Handle Fast Build Failures
+        # Helpers
+        # Record Build Start Time Early so Failures can Report Duration
+        FASTBUILDSTART=$(date +%s)
+        # Publish Safe Defaults So Outputs Exist Even When Build Fails Early
+        echo "mlgoenabled=false" >> "$GITHUB_OUTPUT"
+        # Open and Close Collapsible Log Groups
+        group()    { echo "::group::$*"; }
+        endgroup() { echo "::endgroup::"; }
+        # Handle Build Failures
+        # Records Outputs, Writes a Failure Summary and Aborts Step
         fallback() {
           local reason="$1"
+          # Disarm ERR Trap to Avoid Recursive Failure Handling
+          trap - ERR
+          endgroup
+          local elapsed=$(( $(date +%s) - FASTBUILDSTART ))
           echo "└─ [Info] ⚠️ Kernel Build Failed"
           echo "└─ [Info] 📌 Reason : $reason"
-          echo "fastbuildstatus=failed" >> "$GITHUB_OUTPUT"
-          echo "fallbackreason=$reason" >> "$GITHUB_OUTPUT"
+          echo "::error title=Kernel Build Failed::${reason}"
+          {
+            echo "fastbuildstatus=failed"
+            echo "fallbackreason=$reason"
+            echo "fastbuildtime=$elapsed"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## ⚠️ Kernel Build Failed"
+            echo ""
+            echo "| Metric | Result |"
+            echo "|---|---:|"
+            echo "| Reason | \`$reason\` |"
+            echo "| Elapsed | ${elapsed}s |"
+          } >> "$GITHUB_STEP_SUMMARY"
           exit 1
         }
+
         # Route Unexpected Errors Through Failure Handler
         trap 'rc=$?; trap - ERR; echo "└─ [Info] ⚠️ Unexpected Error on Line $LINENO (Exit Code $rc)"; fallback "unexpectederror"' ERR
-        # Load Build Metadata From Workflow Environment
+        # Number of Parallel Jobs Used Throughout the Build
+        JOBS="$(nproc)"
+        # Build Metadata
         echo "------------------------------"
         echo "└─ 🚀 Kernel Build Metadata"
         echo "------------------------------"
@@ -99,23 +137,25 @@ runs:
         echo "└─ ⚙️ Method  : ${BUILDMETHOD:-Perf}"
         echo "└─ 📦 Version : ${FULLVERSION:-Unknown}"
         echo "------------------------------"
-        # Record Fast Build Start Time For Final Summary
-        FASTBUILDSTART=$(date +%s)
+        # Toolchain Validation
         # Validate Clang Toolchain
-        # Clang is Prepared by Dedicated Clang Setup Step
-        # CLANGFULLPATH is Persisted
+        # Clang is Prepared by a Dedicated Clang Setup Step and CLANGFULLPATH is Persisted
         [[ -x "${CLANGFULLPATH:-}" ]] || {
           echo "└─ ⚠️ [Warn] Clang Toolchain is Not Available"
           fallback "missingclang"
         }
+
+        # Read Clang Version Once For Later Feature Checks
+        CLANGVERSION="$("$CLANGFULLPATH" --version)"
         # Validate Rust Compiler And Bindgen
-        # Rust and Bindgen are Only Required When Kernel Source Requires Rust Support
+        # Only Required When Kernel Source Requires Rust Support
         if [[ "${ENABLERUSTC:-false}" == "true" ]]; then
-          # Rustc Must be Available Before Attempting to Use Bindgen
+          # Rustc must be Available Before Attempting to Use Bindgen
           [[ -x "${RUSTCPATH:-}" ]] || {
             echo "└─ ⚠️ [Warn] Rust Compiler is Not Available"
             fallback "missingrustc"
           }
+   
           # Bindgen is Required Together with Rust Toolchain
           [[ -x "${BINDGEN:-}" ]] || {
             echo "└─ ⚠️ [Warn] Bindgen is Not Available"
@@ -131,7 +171,8 @@ runs:
             -executable \
             -print -quit 2>/dev/null || true
         )"
-        # Fallback to System Pahole When Necessary
+
+        # Fallback to System Pahole When Prebuilt Binary is Missing
         if [[ -z "$PAHOLEBIN" ]]; then
           PAHOLEBIN="$(command -v pahole 2>/dev/null || true)"
           if [[ -x "$PAHOLEBIN" ]]; then
@@ -139,12 +180,12 @@ runs:
           fi
         fi
 
-        # Validate Pahole and LLVM Tools
+        # Validate Pahole (Required For BTF Generation)
         if [[ -x "$PAHOLEBIN" ]]; then
           export PAHOLE="$PAHOLEBIN"
+          PAHOLEVERSION="$("$PAHOLEBIN" --version)"
           echo "└─ 📌 Pahole Detected"
           echo "└─ 📦 Binary  : $PAHOLEBIN"
-          PAHOLEVERSION="$("$PAHOLEBIN" --version)"
           echo "└─ 📦 Version : ${PAHOLEVERSION%%$'\n'*}"
         else
           echo "└─ ⚠️ [Warn] Pahole Not Found"
@@ -152,6 +193,13 @@ runs:
           fallback "missingpahole"
         fi
 
+        # Validate CCache Before Creating Compiler Wrappers
+        if ! command -v ccache >/dev/null 2>&1; then
+          echo "└─ ⚠️ [Warn] Compiler Cache is Not Installed"
+          fallback "missingccache"
+        fi
+
+        # Kernel Source and Android Build Environment
         # Enter Common Kernel Source Directory
         if [[ -f "${COMMONKERNELFOLDER}/Makefile" ]]; then
           cd "$COMMONKERNELFOLDER"
@@ -167,21 +215,27 @@ runs:
         SETUPENVSH="${KERNELPLATFORM}/build/kernel/_setup_env.sh"
         if [[ -f "$SETUPENVSH" ]]; then
           echo "└─ 🔧 Loading Android Kernel Build Environment"
+          # Script Reads Unset Variables, so Relax Nounset Temporarily
           set +u
-          source "$SETUPENVSH" 2>/dev/null || true
+          if ! source "$SETUPENVSH" >/dev/null 2>&1; then
+            echo "└─ ⚠️ [Warn] Build Environment Script Reported Errors (Continuing)"
+          fi
+   
           set -u
+    
           # Restore Explicitly Selected Clang After Sourcing Android Build Environment
           if [[ -n "${CLANGBIN:-}" ]]; then
             export PATH="${CLANGBIN}:${PATH}"
           fi
         fi
 
+        # Reproducibility Metadata
         # Physical Kernel Source Root
-        # Resolve For Reproducible Compiler Prefix Mapping
+        # Resolved For Reproducible Compiler Prefix Mapping
         ROOTREALPATH="$(realpath "${WORKSPACEDIR:-}")" ||
           fallback "realpathfailed"
         ROOTREALPATH="${ROOTREALPATH%/}"
-        # Read Git Metadata For Reproducible Builds
+        # Read Git Metadata (Falls Back to Safe Defaults Outside a Git Tree)
         COMMITDATE="$(
           git log -1 \
             --format=%cd \
@@ -189,18 +243,22 @@ runs:
             2>/dev/null ||
           date -u '+%Y-%m-%d %H:%M:%S'
         )"
+
         COMMITHASH="$(
           git rev-parse --short=8 HEAD 2>/dev/null ||
           echo unknown
         )"
+ 
         COMMITSUBJECT="$(
           git log -1 --format=%s 2>/dev/null ||
           echo unknown
         )"
+ 
         echo "└─ 📝 Commit Hash    : ${COMMITHASH}"
         echo "└─ 📝 Commit Date    : ${COMMITDATE}"
         echo "└─ 📝 Commit Subject : ${COMMITSUBJECT}"
-        # Configure Compiler Path Mapping and Warning Flags
+        # Compiler Flags
+        # Configure Compiler Path Mapping (Strips Absolute Build Paths)
         MAP="-fdebug-prefix-map=${ROOTREALPATH}=."
         MPMAP="-fmacro-prefix-map=${ROOTREALPATH}=."
         FPMAP="-ffile-prefix-map=${ROOTREALPATH}=."
@@ -215,20 +273,20 @@ runs:
           -fno-stack-protector
           -D__ANDROID_COMMON_KERNEL__
         )
+
         # Initialize Actual LLVM Machine Learning Guided Optimization (MLGO) Status
         MLGOENABLED=false
         # Enable LLVM Machine Learning Guided Optimization (MLGO) When Requested
         if [[ "${ENABLEMLGO:-false}" == "true" ]]; then
           echo "└─ 🧠 [Check] LLVM MLGO : Checking Compiler Support..."
-          # Check Whether Selected Clang was Built with Machine Learning Guided Optimization (MLGO) Support
-          CLANGVERSION="$("$CLANGFULLPATH" --version)"
+          # Check Whether Selected Clang was Built with MLGO Support
           if [[ "$CLANGVERSION" == *"+mlgo"* ]]; then
-            echo "└─ 🧠 [Info] Clang Machine Learning Guided Optimization (MLGO) Support : Detected"
+            echo "└─ 🧠 [Info] Clang MLGO Support : Detected"
           else
-            echo "└─ ⚠️ [Warn] Clang Machine Learning Guided Optimization (MLGO) Support : Not Reported"
+            echo "└─ ⚠️ [Warn] Clang MLGO Support : Not Reported"
           fi
 
-          # Verify Register Allocation Advisor Support
+          # Verify Register Allocation Advisor Support by Compiling a Tiny Probe
           if printf 'int g(int a){return a+1;} int f(int a){return g(a)*2;}\n' |
             "$CLANGFULLPATH" \
               --target=aarch64-linux-gnu \
@@ -238,27 +296,26 @@ runs:
               >/dev/null 2>&1; then
             KCFLAGS+=(-mllvm -regalloc-enable-advisor=release)
             MLGOENABLED=true
-            echo "└─ 🚀 [Success] LLVM Machine Learning Guided Optimization (MLGO) Advisor : Enabled"
+            echo "└─ 🚀 [Success] LLVM MLGO Advisor : Enabled"
           else
-            echo "└─ ⚠️ [Warn] LLVM Machine Learning Guided Optimization (MLGO) Advisor : Unsupported by Selected Clang"
+            echo "└─ ⚠️ [Warn] LLVM MLGO Advisor : Unsupported by Selected Clang"
           fi
-          
+    
         else
-          echo "└─ 🧠 [Info] LLVM Machine Learning Guided Optimization (MLGO) : Disabled"
+          echo "└─ 🧠 [Info] LLVM MLGO : Disabled"
         fi
 
-        # Export Actual LLVM Machine Learning Guided Optimization (MLGO) Status
+        # Export Actual MLGO Status (Last Value Written Wins)
         echo "mlgoenabled=$MLGOENABLED" >> "$GITHUB_OUTPUT"
-        # Apply Macro Prefix Mapping
+        # Apply Macro Prefix Mapping to Preprocessor Flags
         KCPPFLAGS="$MPMAP"
         # Qualcomm Oryon CPU Targeting
         KCFLAGSEXTRA=()
         case "$CPU" in
           sm8750|sm8850|sm8845)
             echo "└─ 🔍 [Check] Checking Clang Oryon CPU Target Support..."
-            echo "└─ 🛠️ [Info] Clang Version :"
-            CLANGVERSION="$("$CLANGFULLPATH" --version)"
-            echo "${CLANGVERSION%%$'\n'*}"
+            echo "└─ 🛠️ [Info] Clang Version : ${CLANGVERSION%%$'\n'*}"
+            # Probe Whether the Selected Clang Accepts Oryon Optimization
             if printf 'int main(void){return 0;}\n' |
               "$CLANGFULLPATH" \
                 -mcpu=oryon-1 \
@@ -268,9 +325,9 @@ runs:
               KCFLAGSEXTRA+=(-mcpu=oryon-1)
               echo "└─ 🧠 [Info] Oryon CPU Targeting Enabled"
               echo "└─ 📱 [Info] Target : $CPU"
-              echo "└─ ⚙️ [Info] Flag   : MCPU = Oryon-1"
+              echo "└─ ⚙️ [Info] Flag   : -mcpu=oryon-1"
             else
-              echo "└─ ⚠️ [Warn] Clang Does Not Support -MCPU=Oryon-1"
+              echo "└─ ⚠️ [Warn] Clang Does Not Support -mcpu=oryon-1"
               echo "└─ ℹ️ [Info] Keeping Existing Compiler Target Defaults"
             fi
             ;;
@@ -278,31 +335,23 @@ runs:
             echo "└─ ℹ️ [Info] Oryon Targeting Skipped For $CPU"
             ;;
         esac
+
         # Append Extra Flags Without Replacing Existing Flags
         KCFLAGS+=("${KCFLAGSEXTRA[@]}")
         # Convert KCFLAGS Array to Make-Compatible String
         KCFLAGSSTRING="${KCFLAGS[*]}"
-        # Create Compiler Cache Wrappers Around Exact Selected Clang
+        # CCache Compiler Wrappers
+        # Wrap Exact Selected Clang so Cache Keys Match Real Compiler
         REALCLANGBIN="${CLANGFULLPATH}"
-        CLANGXXBIN="$(
-          dirname "$REALCLANGBIN"
-        )/clang++"
+        CLANGXXBIN="$(dirname "$REALCLANGBIN")/clang++"
         if [[ ! -x "$CLANGXXBIN" ]]; then
-          CLANGXXBIN="$(
-            command -v clang++ 2>/dev/null ||
-            true
-          )"
+          CLANGXXBIN="$(command -v clang++ 2>/dev/null || true)"
         fi
 
         [[ -x "${CLANGXXBIN:-}" ]] || {
           echo "└─ ⚠️ [Warn] Clang++ Not Found"
           fallback "missingclangxx"
         }
-        # Validate CCache Before Creating Compiler Wrappers
-        if ! command -v ccache >/dev/null 2>&1; then
-          echo "└─ ⚠️ [Warn] Compiler Cache is Not Installed"
-          fallback "missingccache"
-        fi
 
         CCACHEWRAPPER="${WORKDIR}/cc-wrapper"
         CCACHECXXWRAPPER="${WORKDIR}/cxx-wrapper"
@@ -314,33 +363,29 @@ runs:
           '#!/usr/bin/env bash' \
           'exec ccache "'"${CLANGXXBIN}"'" "$@"' \
           > "$CCACHECXXWRAPPER"
-        chmod +x \
-          "$CCACHEWRAPPER" \
-          "$CCACHECXXWRAPPER"
+        chmod +x "$CCACHEWRAPPER" "$CCACHECXXWRAPPER"
         echo "└─ 🎉 [Info] CCache Compiler Wrappers Created"
         echo "└─ 📦 [Info] C Wrapper   : ${CCACHEWRAPPER}"
         echo "└─ 📦 [Info] C++ Wrapper : ${CCACHECXXWRAPPER}"
         echo "└─ 📦 [Info] Clang       : ${REALCLANGBIN}"
         echo "└─ 📦 [Info] Clang++     : ${CLANGXXBIN}"
-        # Display Compiler Cache Diagnostics
-        if command -v ccache >/dev/null 2>&1; then
-          echo "└─ 📊 [Info] Compiler Cache Version :"
-          CCACHEVERSION="$(ccache --version)"
-          echo "${CCACHEVERSION%%$'\n'*}"
-          echo "└─ 📍 [Info] Compiler Cache Binary :"
-          command -v ccache
-          echo "└─ ⚙️ [Info] Compiler Cache Configuration :"
-          ccache -p 2>/dev/null |
-            grep -E \
-              'compression|direct_mode|readonly_direct|depend_mode|sloppiness|base_dir|compiler_check' ||
-            true
-          echo "└─ 📊 [Info] Compiler Cache Statistics Before Build :"
-          ccache -s || true
-        else
-          echo "└─ ⚠️ [Warn] Compiler Cache is Not Installed"
-        fi
-
-        # Configure ThinLTO Linker Cache Only For Supported 5.x Builds
+        # Display Compiler Cache Diagnostics (Collapsed in Log)
+        group "📊 Compiler Cache Diagnostics"
+        CCACHEVERSION="$(ccache --version)"
+        echo "└─ 📊 [Info] Version : ${CCACHEVERSION%%$'\n'*}"
+        echo "└─ 📍 [Info] Binary  : $(command -v ccache)"
+        echo "└─ ⚙️ [Info] Configuration :"
+        ccache -p 2>/dev/null |
+          grep -E \
+            'compression|direct_mode|readonly_direct|depend_mode|sloppiness|base_dir|compiler_check' ||
+          true
+        echo "└─ 📊 [Info] Statistics Before Build :"
+        ccache -s || true
+        endgroup
+        # Zero Statistics so Final Numbers Describe the Build Only
+        # (Cached Objects are Kept, Only Counters are Reset)
+        ccache -z >/dev/null 2>&1 || true
+        # ThinLTO Linker Cache (5.x Kernels Only)
         LDLLDWRAPPER=""
         if [[ "${BUILDCCACHE:-Disabled}" != "Disabled" ]] &&
            [[ "$KERNELVERSION" == 5.* ]]
@@ -354,23 +399,25 @@ runs:
             echo "└─ 📊 [Info] ThinLTO Linker Cache : Disabled"
             LDLLDWRAPPER=""
           else
+            # Wrapper Appends Cache Options To Every Linker Invocation
             printf '%s\n' \
               '#!/usr/bin/env bash' \
-              'exec "'"${LLDBIN}"'" "$@" --thinlto-cache-dir="'"${LDCACHEDIR}"'" --thinlto-cache-policy=cache_size_bytes=3g --thinlto-jobs='"$(nproc --all)" \
+              'exec "'"${LLDBIN}"'" "$@" --thinlto-cache-dir="'"${LDCACHEDIR}"'" --thinlto-cache-policy=cache_size_bytes=3g --thinlto-jobs='"${JOBS}" \
               > "$LDLLDWRAPPER"
             chmod +x "$LDLLDWRAPPER"
             echo "└─ 🎉 [Info] ThinLTO Linker Wrapper Created"
             echo "└─ 📦 [Info] Wrapper : ${LDLLDWRAPPER}"
             echo "└─ 📦 [Info] LLD     : ${LLDBIN}"
             echo "└─ 📂 [Info] Cache   : ${LDCACHEDIR}"
-            echo "└─ 💾 [Info] Cache   : 3GiB"
-            echo "└─ ⚙️ [Info] Jobs    : $(nproc --all)"
+            echo "└─ 💾 [Info] Limit   : 3GiB"
+            echo "└─ ⚙️ [Info] Jobs    : ${JOBS}"
           fi
-
+   
         else
           echo "└─ 📊 [Info] ThinLTO Linker Cache : Disabled"
         fi
 
+        # Make Arguments
         # Prepare Common Kernel Build Arguments
         MAKE_ARGS=(
           LLVM=1
@@ -385,6 +432,7 @@ runs:
           KCFLAGS="$KCFLAGSSTRING"
           KCPPFLAGS="$KCPPFLAGS"
         )
+
         # Enable LLVM Integrated Assembler When Requested
         if [[ "${LLVMENABLED:-false}" == "true" ]]; then
           MAKE_ARGS+=(LLVM_IAS=1)
@@ -394,11 +442,12 @@ runs:
         fi
 
         # Pass Rust Compiler to Kernel Build
-        if [[ "$ENABLERUSTC" == "true" ]]; then
+        if [[ "${ENABLERUSTC:-false}" == "true" ]]; then
           MAKE_ARGS+=(
             RUSTC="$RUSTCPATH"
             BINDGEN="$BINDGEN"
           )
+   
           echo "└─ 🦀 [Info] Rust Compiler : Enabled"
           echo "└─ 📦 [Info] Rustc         : $RUSTCPATH"
           echo "└─ 📦 [Info] Bindgen       : $BINDGEN"
@@ -406,7 +455,7 @@ runs:
           echo "└─ 🦀 [Info] Rust Compiler : Disabled"
         fi
 
-        # Configure ThinLTO Linker
+        # Configure Kernel Linker (ThinLTO Wrapper or Plain LLD)
         if [[ -n "$LDLLDWRAPPER" ]]; then
           MAKE_ARGS+=(LD="$LDLLDWRAPPER")
           echo "└─ 🔗 [Info] Kernel Linker : ThinLTO Wrapper"
@@ -421,16 +470,15 @@ runs:
           echo "└─ 🧩 [Info] Fake Configuration Override : Enabled"
         fi
 
+        # Kernel Configuration
         # Generate Initial GKI Configuration
         echo "└─ 🚀 [Info] Running GKI Default Configuration"
-        if ! make O="$OUTDIR" \
-          "${MAKE_ARGS[@]}" \
-          gki_defconfig; then
+        if ! make O="$OUTDIR" "${MAKE_ARGS[@]}" gki_defconfig; then
           echo "└─ ⚠️ [Warn] GKI Default Configuration Failed"
           fallback "gkidefconfigfailed"
         fi
 
-        # Locate Scripts / Configuration
+        # Locate Scripts / Configuration in Common Standard Locations
         CONFIGTOOL=""
         for path in \
           ../scripts/config \
@@ -441,7 +489,7 @@ runs:
             CONFIGTOOL="$path"
             break
           fi
-
+   
         done
 
         # Search Source Tree When No Standard Path Exists
@@ -456,12 +504,7 @@ runs:
         fi
 
         # Validate Configuration Tool
-        if [[ -n "$CONFIGTOOL" ]] &&
-           [[ ! -x "$CONFIGTOOL" ]]; then
-          CONFIGTOOL=""
-        fi
-
-        if [[ -z "$CONFIGTOOL" ]]; then
+        if [[ -z "$CONFIGTOOL" || ! -x "$CONFIGTOOL" ]]; then
           echo "└─ ⚠️ [Warn] Scripts / Configuration Tool Not Found"
           fallback "missingconfigtool"
         fi
@@ -496,6 +539,7 @@ runs:
         fi
 
         # Disable Unneeded KUnit Test Configurations
+        # Only Symbols Present in the Generated Config are Touched
         echo "└─ 🧪 [Info] Disabling Unneeded KUnit Test Configurations"
         configdisablelists=(
           CONFIG_REGMAP_KUNIT
@@ -510,60 +554,60 @@ runs:
           CONFIG_EXT4_KUNIT_TESTS
           CONFIG_FAT_KUNIT_TEST
         )
+ 
         for configsymbol in "${configdisablelists[@]}"; do
-          if "$CONFIGTOOL" \
-            --file "$OUTDIR/.config" \
-            -d "$configsymbol" 2>/dev/null; then
+          # Scripts / Configuration Never Fails For Unknown Symbols, so Check First
+          if grep -Eq "^(${configsymbol}=|# ${configsymbol} is not set)" "$OUTDIR/.config"; then
+            "$CONFIGTOOL" --file "$OUTDIR/.config" -d "$configsymbol"
             echo "└─ [Info] Disabled      : $configsymbol"
           else
             echo "└─ [Info] Not Available : $configsymbol"
           fi
-
+ 
         done
 
-        # Generate Final Kernel Configuration
+        # Generate Final Kernel Configuration (Resolves New Dependencies)
         echo "└─ 🚀 [Info] Running Old Default Configuration"
-        if ! make O="$OUTDIR" \
-          "${MAKE_ARGS[@]}" \
-          olddefconfig; then
+        if ! make O="$OUTDIR" "${MAKE_ARGS[@]}" olddefconfig; then
           echo "└─ ⚠️ [Warn] Old Default Configuration Failed"
           fallback "olddefconfigfailed"
         fi
 
         # Verify Required KernelSU Configuration
+        # Skipped When SuSFS is Disabled (-N or 0) or For SukiSU-Nova-Main
         if [[ ! "$SUSFS" =~ ^-[0-9]+$ && "$SUSFS" != "0" && "$ROOTBRANCHSOURCE" != "SukiSU-Nova-Main" ]]; then
           echo "└─ 🔐 [Info] Verifying Required KernelSU Configuration"
-          for configsymbol in \
-            CONFIG_KSU_SUSFS
-          do
+          for configsymbol in CONFIG_KSU_SUSFS; do
             if grep -q "^${configsymbol}=y$" "$OUTDIR/.config"; then
               echo "└─ Enabled : $configsymbol"
             else
               echo "└─ ⚠️ [Warn] Required KernelSU Option Missing After Old Default Configuration : $configsymbol"
               fallback "ksuconfigmissing"
             fi
-
-          done
-
+   
+          done 
+   
         fi
 
+        # Compile
         # Display Available System Resources
-        echo "└─ 💻 [Info] CPU Threads : $(nproc)"
+        echo "└─ 💻 [Info] CPU Threads : ${JOBS}"
         free -h || true
-        echo "└─ 🚀 [Info] Compiling Kernel with $(nproc) Threads"
-        # Compile Kernel
-        if ! make -j"$(nproc)" \
-          O="$OUTDIR" \
-          "${MAKE_ARGS[@]}"; then
+        echo "└─ 🚀 [Info] Compiling Kernel with ${JOBS} Threads"
+        # Compile Kernel (Log is Grouped For Readability)
+        group "🔨 Kernel Compilation"
+        if ! make -j"${JOBS}" O="$OUTDIR" "${MAKE_ARGS[@]}"; then
           echo "└─ ⚠️ [Warn] Kernel Compilation Failed"
           fallback "compilefailed"
         fi
-
+ 
+        endgroup
+        # Cache Statistics
         # Capture Final CCache Statistics After Kernel Compilation
         echo "└─ 📊 [Info] Final Compiler Cache Statistics"
         CCACHESTATS="$(ccache -s 2>&1 || true)"
         echo "$CCACHESTATS"
-        # Extract Cache Hits and Misses
+        # Extract Cache Hits and Misses (First Match Only)
         CACHEHITS="$(printf '%s\n' "$CCACHESTATS" | awk '/^[[:space:]]*Hits:/ {print $2; exit}')"
         CACHEMISSES="$(printf '%s\n' "$CCACHESTATS" | awk '/^[[:space:]]*Misses:/ {print $2; exit}')"
         # Normalize Missing Statistics
@@ -585,34 +629,45 @@ runs:
           echo "KERNELCACHEREQUESTS=$CACHEREQUESTS"
           echo "KERNELCACHEHITRATE=$HITRATE"
         } >> "$GITHUB_ENV"
+
         # Display Final Cache Performance
         echo "└─ 📊 [Info] CCache Hits     : $CACHEHITS"
         echo "└─ 📊 [Info] CCache Misses   : $CACHEMISSES"
         echo "└─ 📊 [Info] CCache Requests : $CACHEREQUESTS"
         echo "└─ 📊 [Info] CCache Hit Rate : ${HITRATE}%"
+        # Result
         # Calculate Fast Build Duration
-        FASTBUILDEND=$(date +%s)
-        FASTBUILDTIME=$((FASTBUILDEND - FASTBUILDSTART))
-        echo "fastbuildtime=$FASTBUILDTIME" >> "$GITHUB_OUTPUT"
-        echo "fastbuildstatus=success" >> "$GITHUB_OUTPUT"
+        FASTBUILDTIME=$(( $(date +%s) - FASTBUILDSTART ))
+        {
+          echo "fastbuildtime=$FASTBUILDTIME"
+          echo "fastbuildstatus=success"
+        } >> "$GITHUB_OUTPUT"
+
         echo "└─ ⏱️ [Info] Build Time : ${FASTBUILDTIME}s"
+        # Helper to Pull One Value Out of the ccache Statistics Text
+        ccachestat() {
+          printf '%s\n' "$CCACHESTATS" | sed -n "$1" | sed -n '1p'
+        }
+
         # Generate GitHub Actions Build Summary
-        CCACHESUMMARY="$(ccache -s 2>&1)"
         {
           echo "## 🧠 Compiler Cache Performance Summary"
+          echo ""
           echo "| Metric | Result |"
           echo "|---|---:|"
-          echo "| └─ Build Status | 🚀 Success |"
-          echo "| └─ Fast Build Time | **${FASTBUILDTIME}s** |"
-          echo "| └─ Cacheable Calls | $(printf '%s\n' "$CCACHESUMMARY" | sed -n 's/.*Cacheable calls:[[:space:]]*//p') |"
-          echo "| └─ Cache Hits | $(printf '%s\n' "$CCACHESUMMARY" | sed -n '/^[[:space:]]*Hits:/s/.*Hits:[[:space:]]*//p' | sed -n '1p') |"
-          echo "| └─ Direct Hits | $(printf '%s\n' "$CCACHESUMMARY" | sed -n 's/.*Direct:[[:space:]]*//p') |"
-          echo "| └─ Preprocessed Hits | $(printf '%s\n' "$CCACHESUMMARY" | sed -n 's/.*Preprocessed:[[:space:]]*//p') |"
-          echo "| └─ Cache Misses | $(printf '%s\n' "$CCACHESUMMARY" | sed -n '/^[[:space:]]*Misses:/s/.*Misses:[[:space:]]*//p' | sed -n '1p') |"
-          echo "| └─ Uncacheable Calls | $(printf '%s\n' "$CCACHESUMMARY" | sed -n 's/.*Uncacheable calls:[[:space:]]*//p') |"
-          echo "| └─ Cache Size | $(printf '%s\n' "$CCACHESUMMARY" | sed -n 's/.*Cache size (GB):[[:space:]]*//p') |"
+          echo "| Build Status | 🚀 Success |"
+          echo "| Fast Build Time | **${FASTBUILDTIME}s** |"
+          echo "| Cacheable Calls | $(ccachestat 's/.*Cacheable calls:[[:space:]]*//p') |"
+          echo "| Cache Hits | ${CACHEHITS} |"
+          echo "| Direct Hits | $(ccachestat 's/.*Direct:[[:space:]]*//p') |"
+          echo "| Preprocessed Hits | $(ccachestat 's/.*Preprocessed:[[:space:]]*//p') |"
+          echo "| Cache Misses | ${CACHEMISSES} |"
+          echo "| Hit Rate | ${HITRATE}% |"
+          echo "| Uncacheable Calls | $(ccachestat 's/.*Uncacheable calls:[[:space:]]*//p') |"
+          echo "| Cache Size | $(ccachestat 's/.*Cache size (GB):[[:space:]]*//p') |"
+          echo ""
           echo "### ⚡ Build Result"
-          echo "└─ **🎉 Build Completed Successfully**"
+          echo "🎉 **Build Completed Successfully**"
         } >> "$GITHUB_STEP_SUMMARY"
         echo "└─ 🎉 [Success] Build Complete"
 
@@ -627,9 +682,15 @@ runs:
         WORKSPACEDIR: ${{ env.WORKSPACEDIR }}
         KERNELPLATFORM: ${{ env.KERNELPLATFORM }}
         CCACHE_DIR: ${{ env.CCACHE_DIR }}
-      # Disable Strict Error Handling For Best-Effort Cleanup
-      run: |       
+      run: |
+        # Disable Strict Error Handling For Best-Effort Cleanup
         set +e
+        # Refuse to Run with Empty Paths (Prevents Accidental Deletion)
+        if [[ -z "${WORKDIR:-}" || -z "${KERNELPLATFORM:-}" || -z "${WORKSPACEDIR:-}" ]]; then
+          echo "└─ ⚠️ [Warn] Required Paths are Not Set, Skipping Cleanup"
+          exit 0
+        fi
+
         # Define Cleanup Paths
         OUTPUT="${WORKDIR}/output"
         ANYKERNEL="${WORKSPACEDIR}/AnyKernel3"
@@ -683,6 +744,5 @@ runs:
         # Synchronize Pending File System Operations
         sync
         # Report Completed Failure Cleanup
-      
         echo "└─ 🧹 [Info] Failed Build Cleanup Complete"
         
