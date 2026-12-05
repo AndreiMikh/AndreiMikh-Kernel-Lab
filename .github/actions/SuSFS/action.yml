@@ -1,4 +1,12 @@
 # SuSFS and Kernel Compatibility Patches Composite Action
+# Flow (Three Steps, Run Only When SuSFS is Enabled) :
+#   1. Invert Fake Patches   : Temporarily Prepare Kernel Source so SuSFS
+#                              Core Patch Applies Cleanly
+#   2. SuSFS Integration     : Clone SuSFS, Select Revision, Copy Files, Restore
+#                              Patch Context, Apply Core Patch, Apply Fixes
+#   3. Revert Fake Patches   : Remove the Temporary Changes From Step 1
+#   - KernelSU SuSFS Enable Patch (KernelSU Engine Only)
+#   - Legacy 5.15 Fix (Android 13 / 5.15 Below Sublevel 123 Only)
 name: 🩹 SuSFS and Kernel Compatibility Patches
 description: Apply SuSFS Patches, Kernel Compatibility Fixes and Fake Patch Handling
 # Define Inputs Required by Composite Action
@@ -12,6 +20,12 @@ inputs:
     description: Root Engine Branch Source
     required: true
   # Select a SuSFS Commit, Tag, Branch or Numeric Rollback Value
+  # Empty               : Latest Commit of Selected Branch
+  # 7-40 Hex Characters : Exact Commit
+  # Plain Number        : Go That Many Commits Behind Branch Head (Rollback)
+  # Other Text          : Branch or Tag Name
+  # Starts with '-'     : SuSFS Disabled (All Steps Below are Skipped)
+  # '0'                 : SuSFS Disabled (All Steps Below are Skipped)
   SUSFSREPOSITORY:
     description: SuSFS Revision or Rollback Value
     required: true
@@ -38,16 +52,20 @@ outputs:
 runs:
   using: composite
   steps:
+    # Step 1 : Invert Fake Patches
     # These Changes Prepare Older or Newer Kernel Sources For SUSFS Patch
     # Apply Kernel Fake Patches Before SuSFS Integration
     # Apply Temporary Kernel Compatibility Fixes Before SuSFS Integration
     - name: 📥 Invert Fake Patches
+      # Run When SuSFS is Enabled : Empty Value, or Not Starting with '-' and Not '0'
+      # (&& Binds Tighter Than || in Expressions, so This Reads as A || (B && C))
       if: ${{ inputs.SUSFSREPOSITORY == '' || !startsWith(inputs.SUSFSREPOSITORY, '-') && inputs.SUSFSREPOSITORY != '0' }}
       shell: bash
       env:
         COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
         SCRIPTSDIR: ${{ env.SCRIPTSDIR }}
       # Disable Strict Bash Error Handling
+      # (Only -e: Exit on Error, Unset Variable and Pipe Failures are Tolerated)
       run: |
         set -e
         # Define Fake Patches Script Path
@@ -62,6 +80,7 @@ runs:
         # Confirm Fake Patches were Applied Successfully
         echo "└─ [Info] 🎉 Fake Patches Applied Successfully"
 
+    # Step 2 : SuSFS Integration
     # Clone SuSFS and Apply Patches
     - name: 🩹 SuSFS Integration
       id: susfs
@@ -87,11 +106,13 @@ runs:
         KERNELVERSION: ${{ env.KERNELVERSION }}
         SUBLEVEL: ${{ env.SUBLEVEL }}
       # Enable Strict Error Handling
+      # -e Exit on Error, -u Unset Variables are Errors, -o pipefail Pipe Failures Count
       run: |
         set -euo pipefail
-        # Construct Android and Kernel Version Identifier
+        # Part A : Kernel Identification
+        # Construct Android and Kernel Version Identifier (Example : Android15-6.6)
         GKIVERSION="${ANDROIDVERSION}-${KERNELVERSION}"
-        # Kotlin Environment
+        # Kotlin Script Restores Missing Include Context Before Patching
         CONTEXTSCRIPT="${SCRIPTSDIR}/FakePatches/SuSFS-Context.kts"
         # Navigate to Kernel Working Directory
         cd "$WORKDIR"
@@ -101,6 +122,7 @@ runs:
         echo "└─ [Info] 🔎 Detected Kernel Base  : $GKIVERSION"
         echo "└─ [Info] 📁 Kernel Directory      : $COMMONKERNELFOLDER"
         echo "└─ [Info] 📌 Script                : $CONTEXTSCRIPT"
+        # Part B : Clone SuSFS (Primary Source, Retries, Mirror Fallback)
         # Select SuSFS Repository, Branch and Optional Fallback
         echo "└─ [Info] 📥 Cloning SuSFS..."
         if [[ "$SUSFSVARIANT" == "OGKI" ]]; then
@@ -110,6 +132,7 @@ runs:
           FALLBACKURL=""
         else
           # Select GKI Repository and GitHub Mirror
+          # GitLab is Primary, Mirror is Used Only When GitLab Cannot be Reached
           BRANCH="gki-${ANDROIDVERSION}-${KERNELVERSION}"
           REPOURL="https://gitlab.com/simonpunk/susfs4ksu.git"
           FALLBACKURL="https://github.com/AndreiMikh/susfs4ksu.git"
@@ -136,7 +159,7 @@ runs:
 
           # Remove an Incomplete Repository Before Retrying
           rm -rf susfs4ksu
-          # Delay Between Retry Attempts
+          # Delay Between Retry Attempts (3s, then 6s)
           if [[ "$attempt" -lt 3 ]]; then
             echo "└─ [Warn] ⚠️ Clone Failed (Attempt $attempt/3)"
             sleep $((attempt * 3))
@@ -166,26 +189,31 @@ runs:
 
         # Display Selected SuSFS Branch
         echo "└─ [Info] 📌 SuSFS Branch   : $BRANCH"
+        # Part C : Select Requested SuSFS Revision
         # Enter Cloned SuSFS Repository
         cd susfs4ksu || exit 1
         # Check Whether a Specific SuSFS Revision was Requested
+        # (Empty = Stay on Branch Head Selected by Clone Above)
         if [[ -n "$SUSFSREPOSITORY" ]]; then
           echo "└─ [Info] 🔎 SuSFS Revision : ${SUSFSREPOSITORY:-Default}"
           # Handle Numeric Rollback Values
           # Select a Previous Commit Relative to Current Branch Head
+          # (Checked First, Because Short Numbers Also Look Like Hex)
           if [[ "$SUSFSREPOSITORY" =~ ^[0-9]+$ ]]; then
             echo "└─ [Info] 📦 Fetching Additional Git History..."
-            # Fetch Complete History of the Selected SuSFS Branch
+            # Fetch Complete History of Selected SuSFS Branch
             git fetch --unshallow origin \
               "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" || {
               echo "└─ [Warn] ⚠️ Failed to Fetch SuSFS History"
               exit 1
             }
+   
             # Check Out Requested Number of Commits Behind Head
             git checkout "HEAD~${SUSFSREPOSITORY}" || {
               echo "└─ [Warn] ⚠️ Failed Checkout Head~${SUSFSREPOSITORY}"
               exit 1
             }
+  
           # Handle Explicit SuSFS Commit Hashes
           elif [[ "$SUSFSREPOSITORY" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
             echo "└─ [Info] 📦 Fetching SuSFS Branch History..."
@@ -195,6 +223,7 @@ runs:
               echo "└─ [Warn] ⚠️ Failed to Fetch SuSFS History"
               exit 1
             }
+    
             # Verify Requested Commit Exists Locally
             if ! git cat-file -e "${SUSFSREPOSITORY}^{commit}" 2>/dev/null; then
               echo "└─ [Warn] ⚠️ SuSFS Commit Not Found in Selected Branch : $SUSFSREPOSITORY"
@@ -206,6 +235,7 @@ runs:
               echo "└─ [Warn] ⚠️ Failed to Checkout SuSFS Commit"
               exit 1
             }
+  
           # Handle Named SuSFS Branches and Tags
           else
             echo "└─ [Info] 📦 Fetching Requested SuSFS Branch or Tag..."
@@ -214,11 +244,13 @@ runs:
               echo "└─ [Warn] ⚠️ Failed to Fetch SuSFS Repository"
               exit 1
             }
+ 
             # Check Out Requested Branch or Tag
             git checkout "$SUSFSREPOSITORY" || {
               echo "└─ [Warn] ⚠️ Invalid SuSFS Revision : $SUSFSREPOSITORY"
               exit 1
             }
+ 
           fi
         fi
 
@@ -243,7 +275,9 @@ runs:
           echo "susfscommit=$SUSFSCOMMIT"
           echo "susfsver=$SUSFSVER"
         } >> "$GITHUB_OUTPUT"
-        # Return to the Working Directory
+ 
+        # Part D : Locate and Copy SuSFS Patch Files
+        # Return to Working Directory
         cd "$WORKDIR" || exit 1
         # Find SuSFS Core Patch Files Matching Current Kernel Base
         echo "└─ [Info] 🔎 Searching SuSFS Patches..."
@@ -251,6 +285,7 @@ runs:
         SUSFSPATCHLIST=(
           "$WORKDIR"/susfs4ksu/kernel_patches/50_add_susfs_in_gki-"${ANDROIDVERSION}"-"${KERNELVERSION}"*.patch
         )
+  
         # Stop if No Matching SuSFS Patch Exists
         if [[ ${#SUSFSPATCHLIST[@]} -eq 0 ]]; then
           echo "└─ [Warn] ⚠️ No SuSFS Patch Found"
@@ -279,19 +314,23 @@ runs:
           echo "└─ [Warn] ⚠️ Failed to Copy SuSFS Core Patch"
           exit 1
         }
+   
         # Copy SuSFS File System Changes
         cp -r "$WORKDIR/susfs4ksu/kernel_patches/fs/." \
           "$COMMONKERNELFOLDER/fs/" || {
           echo "└─ [Warn] ⚠️ Failed to Copy SuSFS File System Changes"
           exit 1
         }
+ 
         # Copy SuSFS Linux Header Changes
         cp -r "$WORKDIR/susfs4ksu/kernel_patches/include/linux/." \
           "$COMMONKERNELFOLDER/include/linux/" || {
           echo "└─ [Warn] ⚠️ Failed to Copy SuSFS Linux Header Changes"
           exit 1
         }
+ 
         # Enter Common Kernel Source Directory
+        # All Relative Paths Below (Scripts / Kallsyms) Source Depends on
         cd "$COMMONKERNELFOLDER" || exit 1
         # Resolve Exact Selected SuSFS Patch File Name
         SUSFSPATCHNAME="$(basename "$SUSFSPATCH")"
@@ -302,7 +341,9 @@ runs:
           exit 1
         fi
 
+        # Part E : Apply SuSFS Core Patch
         # Detect Whether SuSFS Core Patch is Already Applied
+        # (Reverse Dry Run Succeeds Only When Patch is Already Present)
         echo "└─ [Info] 🔎 Checking SuSFS Core Patch Status..."
         if patch -R -p1 --dry-run < "$LOCALSUSFSPATCH" >/dev/null 2>&1; then
           echo "└─ [Info] ℹ️ SuSFS Core Patch Already Applied; Skipping"
@@ -321,6 +362,41 @@ runs:
           fi
         fi
 
+        # Part F : Apply SuSFS Kallsyms 'P' Declaration Fix
+        # SuSFS Core Patch Adds This Loop to Ignored Symbol() :
+        # Runs Even When Core Patch was Already Applied (Safe to Re-Run)
+        # Outcomes (None Stops the Build Except a Failed Real Apply) :
+        #   - Fix Patch File Missing     : Warn and Skip
+        #   - SuSFS Loop Not Present     : Skip (Nothing to Fix)
+        #   - Fix Already Applied        : Skip
+        #   - Fix Applies Cleanly        : Apply
+        #   - Fix Does Not Match Source  : Warn (Upstream may have Fixed it Already)
+        KALLSYMSFIX="${PATCHDIR}/SuSFS/SuSFS-Kallsyms-Fix.patch"
+        echo "└─ [Info] 🩹 Checking SuSFS Kallsyms Fix..."
+        echo "└─ [Info] 📌 Fix Patch : $KALLSYMSFIX"
+        if [[ ! -f "$KALLSYMSFIX" ]]; then
+          echo "└─ [Warn] ⚠️ Kallsyms Fix Patch Not Found, Skipping..."
+          echo "└─ [Info] ℹ️ Build May Fail With : Use of Undeclared Identifier 'P'"
+        elif ! grep -q 'for (p = ksu_susfs_prefixes' scripts/kallsyms.c 2>/dev/null; then
+          echo "└─ [Info] ⏭️ SuSFS Kallsyms Loop Not Present, Fix Not Required..."
+        elif patch -R -p1 --dry-run < "$KALLSYMSFIX" >/dev/null 2>&1; then
+          echo "└─ [Info] ℹ️ Kallsyms Fix Already Applied; Skipping..."
+        elif patch -p1 --dry-run < "$KALLSYMSFIX" >/dev/null 2>&1; then
+          echo "└─ [Info] 🔧 Applying Kallsyms Fix..."
+          if patch -p1 < "$KALLSYMSFIX"; then
+            echo "└─ [Info] 📌 Kallsyms Fix Applied Successfully"
+          else
+            echo "└─ [Warn] ⚠️ Kallsyms Fix Failed to Apply"
+            exit 1
+          fi
+
+        else
+          # Context Changed (Likely a Newer SuSFS That Already Declares 'p')
+          echo "└─ [Warn] ⚠️ Kallsyms Fix does Not Match Source, Skipping..."
+          echo "└─ [Info] ℹ️ SuSFS may Already Contains Fix"
+        fi
+
+        # Part G : KernelSU Enable Patch (KernelSU Engine Only)
         # Apply SuSFS Enable Patch For KernelSU
         if [[ "$ROOTENGINE" == "KernelSU" ]]; then
           echo "└─ [Info] ⚙️ Applying KernelSU SuSFS Enable Patch..."
@@ -339,6 +415,7 @@ runs:
           # Enter Upstream KernelSU Source Directory
           cd "$KSUDIR" || exit 1
           echo "└─ [Info] 🩹 Applying KernelSU SuSFS Enable Patch..."
+          # Incompatible Enable Patch is Not Fatal, Build Continues Without it
           if patch -p1 < "$SUSFS10PATCH"; then
             echo "└─ [Info] 📌 KernelSU SuSFS Enable Patch Applied"
           else
@@ -352,6 +429,7 @@ runs:
   
         # Record Successful SuSFS Patch Application
         echo "└─ [Info] 🎉 SuSFS Patches Complete"
+        # Part H : Legacy and Reject Checks
         # Apply Legacy Compatibility Fix For Older Android 13 Kernel 5.15 Builds
         if [[ "$GKIVERSION" == "android13-5.15" && "$SUBLEVEL" -lt 123 ]]; then
           # Resolve Legacy Compatibility Patch Path
@@ -378,10 +456,12 @@ runs:
         fi
 
         # Load Reject Checker and Check For Patch Rejects
+        # Fails Build When Any 'Reject' File was Left Behind by a Patch
         source "$REJECTCHECKER"
         checkrejects .
         echo "└─ [Info] 🎉 Kernel Compatibility Fix Stage Completed"
 
+    # Step 3 : Revert Fake Patches
     # Reverse Temporary Kernel Compatibility Fixes After SuSFS Integration
     - name: 📤 Revert Fake Patches
       if: ${{ inputs.SUSFSREPOSITORY == '' || !startsWith(inputs.SUSFSREPOSITORY, '-') && inputs.SUSFSREPOSITORY != '0' }}
@@ -398,9 +478,10 @@ runs:
         echo "└─ [Info] 📌 Script   : $FAKESCRIPT"
         # Apply Post-Fix Adjustments Before Reverting Fake Patches
         echo "└─ 🔧 Running Fake Patches PostFix..."
-        kotlinc -script "$FAKESCRIPT" PostFix "$COMMONKERNELFOLDER"
+        kotlinc -script "$FAKESCRIPT" PostFix "$COMMONKERNELFOLDER"        
         # Revert Fake Patches and Restore Original Kernel Source
         echo "└─ [Info] 🔄 Reverting Fake Patches..."
         kotlinc -script "$FAKESCRIPT" Revert "$COMMONKERNELFOLDER"
         # Confirm Fake Patches were Reverted Successfully
         echo "└─ [Info] 🎉 Fake Patches Reverted Successfully"
+        
