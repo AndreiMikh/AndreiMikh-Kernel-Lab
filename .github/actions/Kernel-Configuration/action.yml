@@ -60,41 +60,56 @@ runs:
     - name: ⚙️ Kernel Configuration
       shell: bash
       # Export Composite Action Inputs and Import Environment Variables
+      # (Composite Actions Don't Inherit Inputs as Environment Variables, so Each One is Mapped Explicitly)
       env:
-        COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
-        DEFCONFIG: ${{ env.DEFCONFIG }}
-        CPU: ${{ env.CPU }}
+        # Values Inherited From Calling Workflow's Environment
+        COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}  # Kernel Source Directory
+        DEFCONFIG: ${{ env.DEFCONFIG }}                    # Default Configuration File Edited in Place
+        CPU: ${{ env.CPU }}                                # SoC Identifier (sm* = Snapdragon, mt* = MediaTek)
+        # --- Values passed in as action inputs ---
         FILE: ${{ inputs.FILE }}
         ROOTENGINE: ${{ inputs.ROOTENGINE }}
         SUSFS: ${{ inputs.SUSFS }}
-        KERNELPATCH: ${{ inputs.KERNELPATCH }}
+        KERNELPATCH: ${{ inputs.KERNELPATCH }}             # Currently Unused in Script
         TCP: ${{ inputs.TCP }}
         LSMBBG: ${{ inputs.LSMBBG }}
         NETFILTER: ${{ inputs.NETFILTER }}
         LINUXCNTSYNC: ${{ inputs.LINUXCNTSYNC }}
         NOMOUNT: ${{ inputs.NOMOUNT }}
+        # Kernel and Toolchain Details From Environment
         ANDROIDVERSION: ${{ env.ANDROIDVERSION }}
         KERNELVERSION: ${{ env.KERNELVERSION }}
-        ENABLERUSTC: ${{ env.ENABLERUSTC }}
+        ENABLERUSTC: ${{ env.ENABLERUSTC }}                # 'True' When a Suitable RUSTC was Detected
       # Enable Strict Bash Error Handling
       run: |
         set -Eeuo pipefail
         # Move to Kernel Common Directory
         cd "$COMMONKERNELFOLDER"
-        # Verify Defconfig Exists
+        # Verify Default Configuration Exists
         [[ -f "$DEFCONFIG" ]] || {
           echo "└─ [Warn] ⚠️ Default Configuration Not Found : $DEFCONFIG"
           exit 1
         }
-        # Git Variables and Inputs
+  
+        # Derived Variables and Inputs
+        # GKI is Generic Kernel Image Label
         GKI="${ANDROIDVERSION}-${KERNELVERSION}"
         MAKEFILE="$PWD/Makefile"
+        # Collects Option Names that must Appear Disabled in Embedded Kernel Configuration
         declare -a HIDECONFIGS=()
+
+        # SETCONFIG 'CONFIG KSU=<Value>'
+        # Sets an Option in Default Configuration :
+        #   - If Key Exists as 'CONFIG KSU...' or 'CONFIG KSU is Not Set', that Line is Replaced
+        #   - Otherwise Entry is Appended to End of File
+        # Matching on Key (with Equals Sign) Prevents CONFIG KSU From
+        # Accidentally Matching a Longer Option such as CONFIG KSU
         SETCONFIG() {
           local value="$1"
           local key="${value%%=*}"
           if grep -qF "${key}=" "$DEFCONFIG" ||
              grep -qF "# ${key} is not set" "$DEFCONFIG"; then
+            # Value is Passed via Environment so AWK doesn't Mis-Interpret Special Characters
             VALUE="$value" awk -v key="$key" '
               $0 == "# " key " is not set" || index($0, key "=") == 1 {
                 print ENVIRON["VALUE"]
@@ -103,21 +118,33 @@ runs:
               { print }
             ' "$DEFCONFIG" > "${DEFCONFIG}.tmp" &&
               mv "${DEFCONFIG}.tmp" "$DEFCONFIG" ||
-              rm -f "${DEFCONFIG}.tmp"
+              rm -f "${DEFCONFIG}.tmp"   # Clean up the temp file if awk or mv failed
           else
             printf '%s\n' "$value" >> "$DEFCONFIG"
           fi
         }
 
+        # HIDECONFIG 'CONFIG KSU=<Value>'
+        # Same as SETCONFIG, but also Records Option so FAKECONFIG can Make it
+        # Appear as 'Not Set' in Configuration Embedded in Kernel Configuration
+        # Option is Still Really Enabled in the Build
         HIDECONFIG() {
           local value="$1"
           local key="${value%%=*}"
           SETCONFIG "$value"
           HIDECONFIGS+=("$key")
         }
+
+        # FAKECONFIG
+        # Runs on Script Exit (See Trap Below) If Any Options were Hidden, it :
+        #   1. Appends a Rule to the Kernel Makefile (only Once) that Rewrites
+        #      'CONFIG KSU...' to '# CONFIG KSU is Not Set' When Generating Configuration Data
+        #   2. Exports CONFIG FAKE DISABLE (Space-Separated List) to Later Workflow Steps
         FAKECONFIG() {
+          # Nothing was Hidden, so Leave Makefile Untouched
           [[ ${#HIDECONFIGS[@]} -eq 0 ]] && return 0
           local marker="# --- Fake Config Injector ---"
+          # Marker Makes this Idempotent Across Repeated Runs
           if ! grep -qF "$marker" "$MAKEFILE"; then
             {
               printf '\n%s\n' "$marker"
@@ -130,12 +157,17 @@ runs:
 
           CONFIG_FAKE_DISABLE="${HIDECONFIGS[*]}"
           export CONFIG_FAKE_DISABLE
+          # Persist For Subsequent GitHub Actions Steps
           echo "CONFIG_FAKE_DISABLE=$CONFIG_FAKE_DISABLE" >> "$GITHUB_ENV"
         }
 
+        # Run FAKECONFIG on Any Exit, Including Failures, so State Stays Consistent
         trap 'FAKECONFIG' EXIT
-        # Enable KSU Configuration For All Root Engine Sources
+
+        # Root Engine
+        # Enable KernelSU Configuration For All Supported Root Engine Sources
         SETCONFIG "CONFIG_KSU=y"
+
         # Configure BakaSU (Formerly ReSukiSU) Options
         # Enable Multi-Manager and Toolkit Support Exclusively For BakaSU
         if [[ "$ROOTENGINE" == "BakaSU" ]]; then
@@ -155,19 +187,21 @@ runs:
         fi
 
         # KernelPatch-Module (KPM) Configuration
-        # Enable KernelPatch-Module Only When SukiSU-Nova is Selected With KernelPatch-Module Mode
-        # Disable KernelPatch-Module When KernelPatch-Next or No KernelPatch is Selected
-        # Disable KernelPatch Module For SukiSU-Nova
+        # SukiSU-Nova does Not Support KPM, so it is Explicitly Disabled
+        # NOTE: Other Engines are Not Touched here; KPM is Not Enabled by this
+        # Script, so it must Come From Default Configuration or an Earlier Step
         if [[ "$ROOTENGINE" == "SukiSU-Nova" ]]; then
           SETCONFIG "CONFIG_KPM=n"
           echo "└─ [Info] ☘️ KernelPatch-Module Disabled — Not Supported"
         fi
 
+        # SuSFS
         # SuSFS Core Configuration
         # Enable Core SuSFS Features and KernelSU Integration
         # Configure Mount Hiding, Path Hiding, and Automatic Mount Handling
         # Enable KStat Spoofing, System Information Spoofing and Open Redirect
         # Enable SuSFS Logging, Symbol Hiding and SUS Mapping
+        # SUSFS is Treated as 'Off' When it is '0' or a Negative Number
         if [[ ! "$SUSFS" =~ ^-[0-9]+$ && "$SUSFS" != "0" ]]; then
           # Base SuSFS Core Configuration Settings (Common)
           SETCONFIG "CONFIG_KSU_SUSFS=y"
@@ -192,10 +226,12 @@ runs:
           SETCONFIG "CONFIG_KSU_SUSFS=n"
           echo "└─ [Info] ☘️ SuSFS Core Configurations Disabled"
         fi
-
+        
+        # Mount and Security Modules
         # NoMount Kernel Support Configuration
         # Enable NoMount When Selected as Root Mount Management Option
-        # Disable NoMount When Not Selected to Prevent Unwanted Kernel Configuration
+        # (Both Stable and Dev Variants Need the Same Kernel Option)
+        # NOTE: When Not Selected, Option is Left Unchanged, Not Set to 'N'
         if [[ "$NOMOUNT" == "NoMount" || "$NOMOUNT" == "NoMount-Dev" ]]; then
           echo "└─ [Info] 🚀 Enabling NoMount Kernel Support..."
           SETCONFIG "CONFIG_NOMOUNT=y"
@@ -215,11 +251,17 @@ runs:
         fi
 
         # TMPFS Configuration (Mountify)
+        # Extended Attributes and POSIX ACLs on TMPFS, Needed by Mountify-Style Modules
+        # Always Applied, Regardless of Inputs
         echo "└─ [Info] 🚀 Applying TMPFS Configuration..."
         SETCONFIG "CONFIG_TMPFS_XATTR=y"
         SETCONFIG "CONFIG_TMPFS_POSIX_ACL=y"
         echo "└─ [Info] 🎉 TMPFS Configuration Applied"
+
+        # Containers and Synchronization
         # Droidspaces / NT Synchronization Primitives Support Kernel Configuration
+        # Namespaces, SysV IPC and POSIX Message Queues For Container Support
+        # NTSYNC For NT Sync Primitives, Plus Networking Pieces Containers Rely on
         if [[ "$LINUXCNTSYNC" == "DroidSpaces+NTSync" ]]; then
           echo "└─ [Info] 🚀 Applying Droidspaces / NT Synchronization Primitives Support Kernel Configurations..."
           SETCONFIG "CONFIG_NTSYNC=y"
@@ -240,11 +282,12 @@ runs:
           echo "└─ [Info] ☘️ Droidspaces / NT Synchronization Primitives Support Disabled — Skipping Configuration..."
         fi
 
+        # Networking
         # TCP Congestion Control Configuration
         # Skip All TCP Congestion Control Changes When TCP is Set to None
         if [[ "$TCP" != "None" ]]; then
           echo "└─ [Info] 🚀 Configuring TCP Congestion Control..."
-          # Enable Available TCP Congestion Control Algorithms
+          # Enable CUBIC and Disable Legacy Algorithms; Turn on ECN Support Across IPv4 / IPv6
           SETCONFIG "CONFIG_TCP_CONG_CUBIC=y"
           SETCONFIG "CONFIG_TCP_CONG_BIC=n"
           SETCONFIG "CONFIG_TCP_CONG_WESTWOOD=n"
@@ -254,15 +297,18 @@ runs:
           SETCONFIG "CONFIG_IPV6_ECN=y"
           SETCONFIG "CONFIG_IP_NF_TARGET_ECN=y"
           # Enable BBRv1 and BBRv3 When BBRv3 is Selected
+          # TCP CONG ADVANCED is Hidden so the Embedded Configuration doesn't Reveal it
           if [[ "$TCP" == "BBRV1+BBRV3" ]]; then
             HIDECONFIG "CONFIG_TCP_CONG_ADVANCED=y"
             SETCONFIG "CONFIG_TCP_CONG_BBR=y"
             SETCONFIG "CONFIG_TCP_CONG_BBR3=y"
             echo "└─ [Info] 🎉 BBRv1 + BBRv3 : Enabled"
           else
+            # NOTE: No BBR Option is Set in this Branch; Message Assumes BBRv1
+            # is Already Enabled in Default Configuration; Verify that, or Add SETCONFIG here
             echo "└─ [Info] 🎉 BBRv1 : Enabled"
           fi
-          
+
         else
           # TCP Set to None → Preserve Existing TCP Configurations
           echo "└─ [Info] ☘️ TCP Congestion Control Set to None"
@@ -281,16 +327,21 @@ runs:
         SETCONFIG "CONFIG_NET_SCH_PIE=y"
         SETCONFIG "CONFIG_NET_SCH_FQ_PIE=y"
         echo "└─ [Info] 🎉 Network Schedulers (Qdisc) Enabled"
-     
+
         # Netfilter and IPSet Core Configuration
+        # Only Applied When NETFILTER Input is 'True'
         if [[ "$NETFILTER" == "true" ]]; then
+          # Address-Type Matching and XT Set Bridge Between IP Tables and IP Sets
           SETCONFIG "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y"
           SETCONFIG "CONFIG_NETFILTER_XT_SET=y"
+          # IP Set Core and Maximum Number of Sets
           SETCONFIG "CONFIG_IP_SET=y"
           SETCONFIG "CONFIG_IP_SET_MAX=65534"
+          # Bitmap-Based Set Types
           SETCONFIG "CONFIG_IP_SET_BITMAP_IP=y"
           SETCONFIG "CONFIG_IP_SET_BITMAP_IPMAC=y"
           SETCONFIG "CONFIG_IP_SET_BITMAP_PORT=y"
+          # Hash-based set types (IP, port, network and MAC combinations)
           SETCONFIG "CONFIG_IP_SET_HASH_IP=y"
           SETCONFIG "CONFIG_IP_SET_HASH_IPMARK=y"
           SETCONFIG "CONFIG_IP_SET_HASH_IPPORT=y"
@@ -303,20 +354,25 @@ runs:
           SETCONFIG "CONFIG_IP_SET_HASH_NETNET=y"
           SETCONFIG "CONFIG_IP_SET_HASH_NETPORT=y"
           SETCONFIG "CONFIG_IP_SET_HASH_NETIFACE=y"
+          # List-of-Sets Type
           SETCONFIG "CONFIG_IP_SET_LIST_SET=y"
+          # IPv6 NAT and Masquerade (NAT Option is Hidden From Embedded Default Configuration)
           HIDECONFIG "CONFIG_IP6_NF_NAT=y"
           SETCONFIG "CONFIG_IP6_NF_TARGET_MASQUERADE=y"
-          SETCONFIG "CONFIG_NETFILTER_XT_TARGET_HL=y"          
-          SETCONFIG "CONFIG_NETFILTER_XT_MATCH_HL=y"          
+          # TTL / Hop Limit Target and Match For X Tables
+          SETCONFIG "CONFIG_NETFILTER_XT_TARGET_HL=y"
+          SETCONFIG "CONFIG_NETFILTER_XT_MATCH_HL=y"
+          # Mangle Tables, Required to Modify TTL / HL Fields
           SETCONFIG "CONFIG_IP_NF_MANGLE=y"
           SETCONFIG "CONFIG_IP6_NF_MANGLE=y"
           echo "└─ [Info] 🎉 Netfilter and IPSet Core Configuration Applied"
         fi
 
         # IPv4 TTL Target Configuration
-        # Enables IPv4 Packet TTL Modification Through IPTables TTL Target
+        # Enables IPv4 Packet TTL Modification Through IP Tables TTL Target
         # IPv6 Hop Limit Configuration
-        # Enables IPv6 packet Hop Limit Modification and Matching Through IP6Tables HL Target
+        # Enables IPv6 Packet Hop Limit Modification and Matching Through IP6 Tables HL Target
+        # Always Applied, Regardless of NETFILTER Input
         echo "└─ [Info] 🚀 Enabling IPv4 TTL and IPv6 Hop Limit Support..."
         SETCONFIG "CONFIG_IP_NF_TARGET_TTL=y"
         SETCONFIG "CONFIG_IP6_NF_TARGET_HL=y"
@@ -324,9 +380,9 @@ runs:
         SETCONFIG "CONFIG_IP6_NF_MATCH_HL=y"
         echo "└─ [Info] 🎉 IPv4 TTL and IPv6 Hop Limit Support Enabled"
 
-        # IPSet and IPv6 NAT Configuration
-        # Enable BPF Stream Parser For Supported Snapdragon Platforms
-        # Skip BPF Stream Parser Configuration For Android 16 / Kernel 6.12
+        # BPF Stream Parser Configuration
+        # Applies Only to Snapdragon SoCs (CPU Starting with 'SM') with NETFILTER Enabled
+        # Skipped on Android 16 / Kernel 6.12, Where this Option is Unsupported
         if [[ "$CPU" == sm* && "$NETFILTER" == "true" ]]; then
           # BPF Stream Parser Compatibility Configuration
           if [[ "$KERNELVERSION" != "6.12" ]]; then
@@ -337,8 +393,9 @@ runs:
           fi
         fi
 
+        # Rust
         # Rust Kernel Support Configuration
-        # Enable Rust Support When the Required Rust Compiler is Detected
+        # Enable Rust Support When Required Rust Compiler is Detected
         # Configure Android Binder IPC Rust as Loadable Kernel Module
         if [[ "$ENABLERUSTC" == "true" ]]; then
           SETCONFIG "CONFIG_RUST=y"
@@ -348,6 +405,7 @@ runs:
           echo "└─ [Info] ☘️ Rust Support Not Requested"
         fi
 
+        # Device and SoC Compatibility
         # Apply Build Compatibility Fixes
         # Configure MediaTek-Specific Kernel Options For Kernel 5.15
         # Enable Required OnePlus System Kernel and Feature Modules
@@ -366,4 +424,3 @@ runs:
           SETCONFIG "CONFIG_NFC=n"
           echo "└─ [Info] ☘️ Generic NFC Disabled For OnePlus N6X"
         fi
-        
