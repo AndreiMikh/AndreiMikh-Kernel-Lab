@@ -5,7 +5,10 @@
 # Supports Two Host Types :
 #   - Self-Hosted Forgejo / Gitea (SukiSU-Nova)
 #       Primary  : APK is Taken From Actions Runs  (<Repository> / Actions / Runs / <N>)
-#                  Newest Successful Run With a 'Manager' Artifact is Found Automatically
+#                  'Repack-Manager' Job of 'CI Workflow' Uploads Artifact 'SukiSU-Manager'
+#                  (Name Comes From 'Resolve Root Source' Output 'ManagerArtifact')
+#                  Newest Successful Run Having That Artifact is Found Automatically
+#                  Artifact is a Zip, Holding Files
 #       Fallback : Release Assets (Gitea REST API v1)
 #       Unauthenticated, GH Token is Never Sent to Self-Hosted Server
 #   - GitHub (KernelSU-Next, BakaSU, KernelSU)
@@ -34,6 +37,12 @@ inputs:
     required: true
   # Resolved Manager Tag, Used to Pick Matching Self-Hosted Release (Fallback Only)
   MANAGERTAG:
+    required: false
+    default: ""
+  # Manager Artifact Name From 'Resolve Root Source' (Output 'ManagerArtifact')
+  # Self-Hosted Path Downloads This Artifact, Empty = 'SukiSU-Manager'
+  MANAGERARTIFACT:
+    description: Manager Artifact Name Uploaded by Upstream CI
     required: false
     default: ""
   # Used For Naming Uploaded Artifact
@@ -70,6 +79,7 @@ runs:
         BRANCH: ${{ inputs.BRANCH }}
         ROOTCOMMIT: ${{ inputs.ROOTCOMMIT }}
         MANAGERTAG: ${{ inputs.MANAGERTAG }}
+        MANAGERARTIFACT: ${{ inputs.MANAGERARTIFACT }}
         KSUVERSION: ${{ inputs.KSUVERSION }}
         ROOTENGINE: ${{ inputs.ROOTENGINE }}
       # Enable Strict Bash Error Handling
@@ -100,6 +110,21 @@ runs:
           curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 "$@"
         }
 
+        # Fast Unauthenticated GET For Probing (No Retries, a 404 must Not Cost Seconds)
+        selfquick() {
+          curl -fsSL --retry 0 --connect-timeout 10 --max-time 60 "$@"
+        }
+
+        # Turn HTML Attribute Escapes Back into Plain JSON
+        htmlunescape() {
+          sed -e 's/&#34;/"/g' -e 's/&quot;/"/g' -e "s/&#39;/'/g" -e 's/&amp;/\&/g'
+        }
+
+        # Succeed When Output Directory Holds At Least One APK
+        haveapk() {
+          [[ -n "$(find "$MANAGERAPKDIR" -type f -name '*.apk' -print -quit 2>/dev/null)" ]]
+        }
+
         # Succeed When Release JSON Contains at Least One APK Asset
         # Used to Decide Whether a Release Entry is Usable or Next Fallback Needed
         releasehasapk() {
@@ -111,7 +136,7 @@ runs:
         }
 
         echo "└─ [Info] 🚀 APK Resolver Started..."
-        # Fresh Output Directory per Engine so APKs Never Mix Between Engines
+        # Fresh Output Directory Per Engine so APKs Never Mix Between Engines
         MANAGERAPKDIR="${RUNNER_TEMP}/ManagerAPK-${ROOTENGINE}"
         rm -rf "$MANAGERAPKDIR"
         mkdir -p "$MANAGERAPKDIR"
@@ -121,6 +146,7 @@ runs:
         echo "└─ [Info] ℹ️ Release Repository  : ${RELEASEREPOSITORY:-None}"
         echo "└─ [Info] ℹ️ Release Branch      : ${BRANCH:-None}"
         echo "└─ [Info] ℹ️ Manager Tag         : ${MANAGERTAG:-None}"
+        echo "└─ [Info] ℹ️ Manager Artifact    : ${MANAGERARTIFACT:-None}"
         echo "└─ [Info] ℹ️ KSU Version         : ${KSUVERSION:-None}"
         echo "└─ [Info] ℹ️ Output Directory    : $MANAGERAPKDIR"
         echo "------------------------------"
@@ -141,7 +167,9 @@ runs:
         #   Owner / Repository -> GitHub Actions Runs and Artifacts
         if isselfhosted "$RELEASEREPOSITORY"; then
           # Self-Hosted Forgejo Path (SukiSU-Nova)
-          # Primary  : Actions Runs (<repo>/actions/runs/<N>) -> Artifact Named 'manager'
+          # Primary  : Actions Runs (<Repository> / Actions / Runs / <N>) -> Artifact 'SukiSU-Manager'
+          #            (Uploaded By 'repack-manager' Job, Download Link is
+          #             <Repository> / Actions/ Runs / <N> /Artifacts / SukiSU-Manager)
           # Fallback : Release Assets
           echo "└─ [Info] ℹ️ Self-Hosted Forgejo Repository Detected"
           SELFAPI="$(giteaapi "$RELEASEREPOSITORY")"
@@ -151,10 +179,106 @@ runs:
           echo "└─ [Info] 🔗 API Base : $SELFAPI"
           echo "└─ [Info] 🔖 Requested Commit : $ROOTCOMMIT"
 
+          # Artifact Uploaded by 'Repack-Manager' Job (Zip with APK Inside)
+          # Name Comes From Resolve Root Source, Falls Back to 'SukiSU-Manager'
+          # Anything Else Matching Pattern is Accepted too When Run Lists it
+          ARTIFACTHINT="${MANAGERARTIFACT:-sukisu-manager}"
+          APKARTPATTERN='manager|\.apk$'
+          echo "└─ [Info] 📦 Expected Artifact : $ARTIFACTHINT"
+
+          # Print What a Self-Hosted URL Really Answers (Limited Budget, Keeps Logs Short)
+          DBGBUDGET=6
+          dbgprobe() {
+            [[ "$DBGBUDGET" -gt 0 ]] || return 0
+            DBGBUDGET=$((DBGBUDGET - 1))
+            local f="${RUNNER_TEMP}/dbgprobe.bin" info
+            info="$(curl -sL --retry 0 --connect-timeout 10 --max-time 60 \
+              -o "$f" -w '%{http_code} %{content_type}' "$1" 2>/dev/null || true)"
+            echo "└─ [Debug] 🧪 GET $1"
+            echo "└─ [Debug]    → ${info:-No Response}"
+            echo "└─ [Debug]    $(head -c 160 "$f" 2>/dev/null | tr -c '[:print:]' ' ' || true)"
+            rm -f "$f"
+          }
+
+          # List Artifact Names of One Run (Fills KNOWN) and Read its Internal Run ID (Fills ALTID)
+          #   1. Artifacts JSON Endpoint
+          #   2. 'Data-Initial-Artifacts-Response' Attribute of Run Page
+          probe_run() {
+            local idx="$1" json html attr
+            KNOWN=""
+            ALTID=""
+            json="$(selfquick -H 'Accept: application/json' \
+              "${SELFWEB}/actions/runs/${idx}/artifacts" 2>/dev/null || true)"
+            html="$(selfquick "${SELFWEB}/actions/runs/${idx}" 2>/dev/null || true)"
+            attr="$(
+              grep -oE 'data-initial-artifacts-response="[^"]*"' <<< "$html" |
+                head -n 1 | sed -E 's/^[^=]+="//; s/"$//' | htmlunescape || true
+            )"
+            KNOWN="$(
+              {
+                jq -r '(.artifacts // [])[] | select((.status // "completed") != "expired") | .name' \
+                  <<< "${json:-}" 2>/dev/null || true
+                jq -r '(.artifacts // [])[] | select((.status // "completed") != "expired") | .name' \
+                  <<< "${attr:-}" 2>/dev/null || true
+              } | sort -u
+            )"
+            # Some Versions Key Artifact Routes By Internal Run ID Instead of Run Index
+            ALTID="$(
+              grep -oE 'data-run-id="[0-9]+"' <<< "$html" | grep -oE '[0-9]+' | head -n 1 || true
+            )"
+          }
+
+          # Download One Artifact and Place its APK(s) into Manager APK Directory
+          # Handles Zipped Artifacts, Gzipped Single Files and Bare APK Files
+          # Prints HTTP Status When Server Refuses (Helps Spot Login Walls / Wrong Routes)
+          fetchselfartifact() {
+            local ref="$1" name="$2" enc tmp safe entries code url
+            enc="$(jq -rn --arg n "$name" '$n | @uri')"
+            url="${SELFWEB}/actions/runs/${ref}/artifacts/${enc}"
+            tmp="${RUNNER_TEMP}/selfartifact.bin"
+            safe="$(basename -- "$name")"
+            rm -f "$tmp" "${tmp}.out"
+            code="$(curl -sL --retry 0 --connect-timeout 10 --max-time 300 \
+              -o "$tmp" -w '%{http_code}' "$url" 2>/dev/null || true)"
+            if [[ "$code" != "200" || ! -s "$tmp" ]]; then
+              echo "└─ [Warn] ⚠️ HTTP ${code:-000} From : $url"
+              rm -f "$tmp"
+              return 1
+            fi
+    
+            # Single File Artifacts may Come Back Gzipped
+            if [[ "$(head -c 2 "$tmp" | od -An -tx1 | tr -d ' \n')" == "1f8b" ]]; then
+              if gunzip -c "$tmp" > "${tmp}.out" 2>/dev/null; then
+                mv -f "${tmp}.out" "$tmp"
+              else
+                rm -f "${tmp}.out"
+              fi
+            fi
+            if ! unzip -tq "$tmp" >/dev/null 2>&1; then
+              echo "└─ [Warn] ⚠️ Download is Not a Zip (Login Page?) : $(head -c 120 "$tmp" | tr -c '[:print:]' ' ')"
+              rm -f "$tmp"
+              return 1
+            fi
+    
+            entries="$(unzip -Z1 "$tmp" 2>/dev/null || true)"
+            if grep -qi '\.apk$' <<< "$entries"; then
+              # Zip Wrapper Around One or More APKs
+              unzip -oq "$tmp" -d "$MANAGERAPKDIR" >/dev/null 2>&1 || true
+            elif grep -qx 'AndroidManifest.xml' <<< "$entries"; then
+              # Download Was the APK Itself
+              cp -f "$tmp" "${MANAGERAPKDIR}/${safe%.apk}.apk"
+            else
+              echo "└─ [Warn] ⚠️ Zip Holds No APK : $(head -n 5 <<< "$entries" | tr '\n' ' ')"
+            fi
+   
+            rm -f "$tmp"
+            haveapk
+          }
+
           # Step A : Collect Candidate Run Indexes (Newest First)
           #   A1 : REST API (Gitea 1.24+ / Forgejo 10+), Also Gives Head SHA
-          #   A2 : Scrape / Actions Page For '/ Actions / Runs /<N>' Links
-          # Each Line Is : "<run index> <head_sha or ->"
+          #   A2 : Scrape /Actions Page For '/Actions / Runs / <N>' Links
+          # Each Line is : '<Run Index> <Head SHA or ->'
           CANDIDATES=""
           APIRUNS="$(giteaget "${SELFAPI}/actions/runs?status=success&limit=50" 2>/dev/null || true)"
           if jq -e '.workflow_runs | type == "array"' >/dev/null 2>&1 <<< "${APIRUNS:-}"; then
@@ -171,16 +295,24 @@ runs:
           fi
 
           if [[ -z "$CANDIDATES" ]]; then
-            echo "└─ [Info] 🔎 Listing Runs By Scanning ${SELFWEB}/actions ..."
+            echo "└─ [Info] 🔎 Listing Runs by Scanning ${SELFWEB}/actions ..."
             SCRAPED="${RUNNER_TEMP}/selfhosted-runs.txt"
             : > "$SCRAPED"
-            for page in 1 2 3; do
-              html="$(giteaget "${SELFWEB}/actions?page=${page}" 2>/dev/null || true)"
-              [[ -n "$html" ]] || break
-              grep -oE '/actions/runs/[0-9]+' <<< "$html" | grep -oE '[0-9]+$' >> "$SCRAPED" || true
-  
+            # Successful Runs First (Status 1), Unfiltered Listing When That Gives Nothing
+            for filter in "&status=1" ""; do
+              for page in 1 2 3; do
+                html="$(selfquick "${SELFWEB}/actions?page=${page}${filter}" 2>/dev/null || true)"
+                [[ -n "$html" ]] || break
+                grep -oE '/actions/runs/[0-9]+' <<< "$html" | grep -oE '[0-9]+$' >> "$SCRAPED" || true
+      
+              done
+     
+              if [[ -s "$SCRAPED" ]]; then
+                break
+              fi
+   
             done
-    
+   
             CANDIDATES="$(sort -rnu "$SCRAPED" | head -n 40 | sed 's/$/ -/' || true)"
             rm -f "$SCRAPED"
           fi
@@ -193,30 +325,56 @@ runs:
                 grep -vi " ${ROOTCOMMIT}$" <<< "$CANDIDATES" || true
               }
             )"
-   
+
             echo "└─ [Info] 🔖 Candidate Runs : $(printf '%s\n' "$CANDIDATES" | grep -c . || true)"
           else
             echo "└─ [Warn] ⚠️ No Candidate Runs Found"
           fi
 
-          # Step B : Probe Each Run For a Non-Expired 'manager' Artifact
-          ARTNAMES=""
+          # Step B : Walk Runs Newest-First, Download First Run That Yields an APK
+          # No Run Number is Hardcoded, First Run Having a Usable Artifact Wins
+          # Artifact Names Tried Per Run :
+          #   Expected Artifact + Names Listed by Run (Matching Pattern)
           while read -r runidx runsha; do
             [[ -n "${runidx:-}" ]] || continue
             echo "└─ [Info] 🔍 Run #$runidx"
-            ARTJSON="$(giteaget "${SELFWEB}/actions/runs/${runidx}/artifacts" 2>/dev/null || true)"
+            probe_run "$runidx"
+
             names="$(
-              jq -r '
-                (.artifacts // [])[]
-                | select((.status // "completed") != "expired")
-                | select(.name | test("manager"; "i"))
-                | .name
-              ' <<< "${ARTJSON:-}" 2>/dev/null || true
+              {
+                echo "$ARTIFACTHINT"
+                grep -iE "$APKARTPATTERN" <<< "${KNOWN:-}" || true
+              } | awk 'NF && !seen[$0]++'
             )"
-    
-            if [[ -n "$names" ]]; then
+            if [[ -n "$KNOWN" ]]; then
+              echo "└─ [Info] 📋 Run Lists : $(tr '\n' ' ' <<< "$KNOWN")"
+            fi
+
+            # Try Run Index First, Then Internal Run ID When Page Revealed One
+            refs="$runidx"
+            if [[ -n "${ALTID:-}" && "$ALTID" != "$runidx" ]]; then
+              refs="$runidx $ALTID"
+            fi
+     
+            found=false
+            for ref in $refs; do
+              while read -r artname; do
+                [[ -n "$artname" ]] || continue
+                echo "└─ [Info] ⬇️ Trying Artifact : $artname  (Run Ref $ref)"
+                if fetchselfartifact "$ref" "$artname"; then
+                  found=true
+                  break
+                fi
+      
+              done <<< "$names"
+              if [[ "$found" == true ]]; then
+                break
+              fi
+     
+            done
+
+            if [[ "$found" == true ]]; then
               selectedrun="$runidx"
-              ARTNAMES="$names"
               echo "└─ [Best] 🏆 Selected Run : $selectedrun  ($SELFWEB/actions/runs/$selectedrun)"
               if [[ "${runsha:-"-"}" != "-" ]]; then
                 echo "└─ [Info] 🔖 Run Commit   : ${runsha:0:7}"
@@ -224,48 +382,12 @@ runs:
      
               break
             fi
-   
-            echo "└─ [Skip] ♻️ No Manager Artifact"
+    
+            echo "└─ [Skip] ♻️ No Manager APK in This Run"
           done <<< "$CANDIDATES"
 
-          # Step C : Download and Extract Manager Artifacts
-          if [[ -n "$ARTNAMES" ]]; then
-            i=0
-            while read -r artname; do
-              [[ -n "$artname" ]] || continue
-              i=$((i + 1))
-              enc="$(jq -rn --arg n "$artname" '$n | @uri')"
-              zipfile="${MANAGERAPKDIR}/artifact_${i}.zip"
-              echo "└─ [Info] ⬇️ Downloading Manager Artifact : $artname"
-              if ! curl --location --fail --silent --show-error \
-                   --retry 5 --retry-all-errors --retry-delay 3 \
-                   --connect-timeout 30 --max-time 600 \
-                   -o "$zipfile" \
-                   "${SELFWEB}/actions/runs/${selectedrun}/artifacts/${enc}"; then
-                echo "└─ [Warn] ⚠️ Artifact Download Failed, Skipping"
-                rm -f "$zipfile"
-                continue
-              fi
-      
-              # Reject Corrupted Downloads Before Extracting
-              if ! unzip -t "$zipfile" >/dev/null 2>&1; then
-                echo "└─ [Warn] ⚠️ Invalid or Corrupted Artifact, Skipping"
-                rm -f "$zipfile"
-                continue
-              fi
-   
-              echo "└─ [Info] 📦 Extracting Manager Artifact #$i"
-              if ! unzip -o "$zipfile" -d "$MANAGERAPKDIR" >/dev/null 2>&1; then
-                echo "└─ [Warn] ⚠️ Artifact Extraction Failed, Skipping"
-              fi
-   
-              # Zip is No Longer Needed Once Extracted
-              rm -f "$zipfile"
-            done <<< "$ARTNAMES"
-          fi
-
           # Step D : Fallback to Release Assets Only When Runs Gave No APK
-          if ! find "$MANAGERAPKDIR" -type f -name '*.apk' | grep -q .; then
+          if ! haveapk; then
             echo "└─ [Warn] ⚠️ No APK From Actions Runs, Falling Back to Release Assets"
             selectedrun=""
             # Release Lookup Order :
@@ -291,7 +413,7 @@ runs:
                   echo "└─ [Info] ℹ️ Tag Differs From Selected Commit (Expected For Manager Releases)"
                 fi
               fi
-   
+
             else
               echo "└─ [Info] 🏷️ No Manager Tag Provided"
             fi
@@ -339,7 +461,7 @@ runs:
               )"
             fi
 
-            # Download Each APK Into Manager APK Directory
+            # Download Each APK into Manager APK Directory
             if [[ -n "$APKASSETS" ]]; then
               while IFS=$'\t' read -r assetname asseturl; do
                 [[ -z "$assetname" || -z "$asseturl" ]] && continue
@@ -375,7 +497,7 @@ runs:
             echo "└─ [Warn] ⚠️ Failed to Fetch Workflows"
             exit 1
           }
-   
+
           # Pick Newest Active Workflow Whose Name has Both 'Manager' and 'Build'
           WORKFLOWID="$(jq -r '
             [
@@ -612,6 +734,12 @@ runs:
         fi
 
         # Section 3 : Cleanup and Filtering (Both Host Types)
+        # Move APKs Out of Sub Folders so Upload Step Finds Them at Top Level
+        find "$MANAGERAPKDIR" \
+          -mindepth 2 \
+          -type f \
+          -name "*.apk" \
+          -exec mv -f {} "$MANAGERAPKDIR"/ \; 2>/dev/null || true
         # Remove Everything That is Not an APK (Both GitHub And Self-Hosted Paths)
         echo "└─ [Step 4] 🧹 Cleaning Non-APK Files..."
         find "$MANAGERAPKDIR" \
@@ -645,7 +773,7 @@ runs:
             -name "*.apk" |
           wc -l
         )"
- 
+
         echo "└─ [Info] 📦 APK Count  : $APKCOUNT"
         if [[ "$APKCOUNT" -gt 0 ]]; then
           APKMANAGER="true"
@@ -669,7 +797,7 @@ runs:
           echo "selectedrun=$selectedrun"
           echo "ksuversion=$KSUVERSION"
         } >> "$GITHUB_OUTPUT"
- 
+
         echo "└─ [Info] 📤 Manager APK Available  : $APKMANAGER"
         echo "└─ [Info] 📦 APK Count              : $APKCOUNT"
         echo "└─ [Info] 🏁 Selected Run / Release : $selectedrun"
