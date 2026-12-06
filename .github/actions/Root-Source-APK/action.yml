@@ -87,19 +87,19 @@ runs:
           slug="${slug%.git}"
           echo "${scheme}://${host}/api/v1/repos/${slug}"
         }
-  
+
         giteaget() {
           curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 "$@"
         }
- 
+
         htmlunescape() {
           sed -e 's/&#34;/"/g' -e 's/&quot;/"/g' -e "s/&#39;/'/g" -e 's/&amp;/\&/g'
         }
-  
+
         haveapk() {
           [[ -n "$(find "$MANAGERAPKDIR" -type f -name '*.apk' -print -quit 2>/dev/null)" ]]
         }
- 
+
         releasehasapk() {
           jq -e '
             (.assets // [])
@@ -140,14 +140,20 @@ runs:
         with sync_playwright() as p:
             browser = p.chromium.launch()
             page = browser.new_context(accept_downloads=True).new_page()
-            page.goto(page_url, wait_until="networkidle", timeout=60000)
+            page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
+            selectors = ['tr:has-text("%s") a:has-text("下载")' % name,
+                         'a:has-text("下载")', 'a:has-text("Download")']
             chosen = None
-            for sel in ['tr:has-text("%s") a:has-text("下载")' % name,
-                        'a:has-text("下载")', 'a:has-text("Download")']:
-                if page.locator(sel).count():
-                    chosen = sel
+            for _ in range(30):
+                for sel in selectors:
+                    if page.locator(sel).count():
+                        chosen = sel
+                        break
+                if chosen:
                     break
+                page.wait_for_timeout(1000)
             if not chosen:
+                print("no download link on page", file=sys.stderr)
                 sys.exit(2)
             with page.expect_download(timeout=120000) as dl:
                 page.locator(chosen).first.click()
@@ -182,8 +188,8 @@ runs:
           COOKIES="${RUNNER_TEMP}/self-cookies.txt"
           : > "$COOKIES"
           selfcurl() {
-            curl -sL --retry 0 --connect-timeout 10 --max-time 120 \
-              -b "$COOKIES" -c "$COOKIES" "$@"
+            curl -sL --retry 0 --connect-timeout 10 --max-time 40 \
+              -b "$COOKIES" -c "$COOKIES" "$@" </dev/null
           }
 
           # Make Absolute URL From HRef Found on a Page
@@ -208,13 +214,13 @@ runs:
                 rm -f "${tmp}.out"
               fi
             fi
-     
+
             if ! unzip -tq "$tmp" >/dev/null 2>&1; then
               echo "   └─ [Warn] ⚠️ Not a Zip (Page / Login?) : $(head -c 100 "$tmp" | tr -c '[:print:]' ' ')"
               rm -f "$tmp"
               return 1
             fi
-     
+
             entries="$(unzip -Z1 "$tmp" 2>/dev/null || true)"
             if grep -qi '\.apk$' <<< "$entries"; then
               unzip -oq "$tmp" -d "$MANAGERAPKDIR" >/dev/null 2>&1 || true
@@ -223,7 +229,7 @@ runs:
             else
               echo "   └─ [Warn] ⚠️ Zip Holds No APK : $(head -n 5 <<< "$entries" | tr '\n' ' ')"
             fi
-     
+
             rm -f "$tmp"
             haveapk
           }
@@ -237,27 +243,28 @@ runs:
             [[ "$PWOK" == "0" ]] && return 1
             echo "   └─ [Info] 🌐 Preparing Headless Browser..."
             if { python3 -c 'import playwright' 2>/dev/null \
-                 || pip install -q playwright >/dev/null 2>&1 \
-                 || pip install -q --break-system-packages playwright >/dev/null 2>&1; } \
-               && { python3 -m playwright install chromium >/dev/null 2>&1 \
-                 || python3 -m playwright install --with-deps chromium >/dev/null 2>&1; }; then
+                 || pip install -q playwright >/dev/null 2>&1 </dev/null \
+                 || pip install -q --break-system-packages playwright >/dev/null 2>&1 </dev/null; } \
+               && { python3 -m playwright install chromium >/dev/null 2>&1 </dev/null \
+                 || python3 -m playwright install --with-deps chromium >/dev/null 2>&1 </dev/null; }; then
               PWOK="1"
               return 0
             fi
-     
+
             echo "   └─ [Warn] ⚠️ Headless Browser Unavailable"
             PWOK="0"
             return 1
           }
-  
+
           tapdownload() {
             local page="$1" name="$2" out="${RUNNER_TEMP}/tapdownload.bin"
             rm -f "$out"
             ensureplaywright || return 1
             echo "   └─ [Info] 👆 Tapping 下载 on $page"
-            if ! python3 "${RUNNER_TEMP}/tapdownload.py" "$page" "$out" "$name" 2>/dev/null \
+            if ! python3 "${RUNNER_TEMP}/tapdownload.py" "$page" "$out" "$name" \
+                 2>"${RUNNER_TEMP}/tap.err" </dev/null \
                || [[ ! -s "$out" ]]; then
-              echo "   └─ [Warn] ⚠️ Tap Gave No Download"
+              echo "   └─ [Warn] ⚠️ Tap Gave No Download : $(tail -n 2 "${RUNNER_TEMP}/tap.err" 2>/dev/null | tr '\n' ' ')"
               rm -f "$out"
               return 1
             fi
@@ -282,10 +289,10 @@ runs:
           }
 
           # Open One Run and Collect Everything Needed to Download its Artifact
-          #   Fills : RUNLINK, JOBIDX, ARTNAMES, JOBPAGE, PAGELINKS
+          #   Fills : RUNLINK, JOBIDX, ARTNAMES, ARTKNOWN, JOBPAGE, PAGELINKS
           probe_run() {
-            local idx="$1" html csrf state enc
-            RUNLINK=""; JOBIDX=""; ARTNAMES=""; JOBPAGE=""; PAGELINKS=""
+            local idx="$1" html csrf state enc artjson
+            RUNLINK=""; JOBIDX=""; ARTNAMES=""; JOBPAGE=""; PAGELINKS=""; ARTKNOWN="false"
 
             # 1. Open Run (Redirects to First Job, Sets Session Cookie)
             html="$(selfcurl "${SELFWEB}/actions/runs/${idx}" 2>/dev/null || true)"
@@ -317,7 +324,7 @@ runs:
                 | .[0].key // empty
               ' <<< "${state:-}" 2>/dev/null || true
             )"
-    
+
             ARTNAMES="$(
               jq -r '
                 (.artifacts // .state.artifacts // [])[]
@@ -325,6 +332,27 @@ runs:
                 | .name
               ' <<< "${state:-}" 2>/dev/null | sort -u || true
             )"
+
+            # 2b. Artifact List Endpoint of Run (Newer Gitea / Forgejo Serve Artifacts Here)
+            artjson="$(selfcurl -H 'Accept: application/json' -e "${SELFWEB}/actions/runs/${idx}" \
+              "${SELFWEB}/actions/runs/${idx}/artifacts" 2>/dev/null || true)"
+            if jq -e '(.artifacts | type) == "array"' >/dev/null 2>&1 <<< "${artjson:-}"; then
+              ARTKNOWN="true"
+              ARTNAMES="$(
+                {
+                  echo "$ARTNAMES"
+                  jq -r '.artifacts[] | select((.status // "completed") != "expired") | .name' <<< "$artjson"
+                } | awk 'NF && !seen[$0]++'
+              )"
+            elif jq -e '(.artifacts // .state.artifacts | type) == "array"' >/dev/null 2>&1 <<< "${state:-}"; then
+              ARTKNOWN="true"
+            fi
+
+            # Run Lists Artifacts but None is a Manager Build -> No Need to Open Job Page
+            if [[ "$ARTKNOWN" == "true" ]] && \
+               ! grep -qiE "${APKARTPATTERN}|${ARTIFACTHINT}" <<< "$ARTNAMES"; then
+              return 0
+            fi
 
             # 3. Open Job Page (Jobs / <J> / Attempt / 1), Collect Download Links From it
             local j
@@ -345,16 +373,16 @@ runs:
                 )"
 
                 if [[ -n "$PAGELINKS" ]]; then
-                  # Vue SPA : Links Only in Data Attributes Sometimes, Try Next Variant   
+                  # Vue SPA : Links Only in Data Attributes Sometimes, Try Next Variant
                   break 2
                 fi
-        
+
               done
-         
+
             done
             return 0
           }
-                           
+
           # Step A : Collect Candidate Run Indexes (Newest First)
           CANDIDATES=""
           APIRUNS="$(giteaget "${SELFAPI}/actions/runs?status=success&limit=50" 2>/dev/null || true)"
@@ -380,15 +408,15 @@ runs:
                 html="$(selfcurl "${SELFWEB}/actions?page=${page}${filter}" 2>/dev/null || true)"
                 [[ -n "$html" ]] || break
                 grep -oE '/actions/runs/[0-9]+' <<< "$html" | grep -oE '[0-9]+$' >> "$SCRAPED" || true
-     
+
               done
-      
+
               if [[ -s "$SCRAPED" ]]; then
                 break
               fi
-     
+
             done
-      
+
             CANDIDATES="$(sort -rnu "$SCRAPED" | head -n 60 | sed 's/$/ -/' || true)"
             rm -f "$SCRAPED"
           fi
@@ -416,8 +444,8 @@ runs:
             [[ -n "$ARTNAMES" ]] && echo "   └─ [Info] 📋 Run Lists : $(tr '\n' ' ' <<< "$ARTNAMES")"
 
             # Run State Answered but Has No Matching Artifact -> Skip Fast
-            if [[ -n "${JOBIDX:-}" && -n "$ARTNAMES" ]] && \
-               ! grep -qiE "$APKARTPATTERN|${ARTIFACTHINT}" <<< "$ARTNAMES"; then
+            if [[ "$ARTKNOWN" == "true" ]] && \
+               ! grep -qiE "${APKARTPATTERN}|${ARTIFACTHINT}" <<< "$ARTNAMES"; then
               echo "└─ [Skip] ♻️ No Manager Artifact in This Run"
               continue
             fi
@@ -432,7 +460,7 @@ runs:
                 echo "$ARTIFACTHINT"
               } | awk 'NF && !seen[$0]++'
             )"
-    
+
             urls="$(
               {
                 while read -r l; do
@@ -455,10 +483,10 @@ runs:
                 found=true
                 break
               fi
-   
+
             done <<< "$urls"
             # Nothing Worked Over Plain HTTP : Tap the Red 下载 Link in a Real Browser
-            if [[ "$found" != true && -n "${JOBIDX:-}" && "$PWTRIES" -lt 3 ]]; then
+            if [[ "$found" != true && -n "${JOBPAGE:-}" && "$PWTRIES" -lt 3 ]]; then
               PWTRIES=$((PWTRIES + 1))
               if tapdownload "$JOBPAGE" "$ARTIFACTHINT"; then
                 found=true
@@ -471,10 +499,10 @@ runs:
               if [[ "${runsha:-"-"}" != "-" ]]; then
                 echo "└─ [Info] 🔖 Run Commit   : ${runsha:0:7}"
               fi
-    
+
               break
             fi
-  
+
             echo "└─ [Skip] ♻️ No Manager APK in This Run"
           done <<< "$CANDIDATES"
 
@@ -497,7 +525,7 @@ runs:
                   echo "└─ [Info] ℹ️ Tag Differs From Selected Commit (Expected For Manager Releases)"
                 fi
               fi
-   
+
             else
               echo "└─ [Info] 🏷️ No Manager Tag Provided"
             fi
@@ -605,7 +633,7 @@ runs:
               echo "└─ [Warn] ⚠️ Failed to Fetch Manager Runs"
               exit 1
             }
- 
+
             mapfile -t runs < <(
               jq -r '
                 [
@@ -617,7 +645,7 @@ runs:
                 | .[].id
               ' <<< "$RUNSJSON"
             )
-  
+
           else
             RUNSJSON="$(curl --fail --silent --show-error --get \
               -H "Authorization: Bearer $GITHUB_TOKEN" \
@@ -630,7 +658,7 @@ runs:
               echo "└─ [Warn] ⚠️ Failed to Fetch Manager Runs"
               exit 1
             }
-   
+
             mapfile -t runs < <(
               jq -r --arg commit "$ROOTCOMMIT" '
                 [
@@ -653,7 +681,7 @@ runs:
             else
               echo "   └─ [Info] Commit : $ROOTCOMMIT"
             fi
- 
+
           else
             echo "└─ [Info] 🔖 Found ${#runs[@]} Matching Manager Run(s)"
             printf '└─ [Info] 🏁 Matching Run ID : %s\n' "${runs[@]}"
@@ -669,7 +697,7 @@ runs:
                 "repos/${RELEASEREPOSITORY}/actions/runs/${runid}/artifacts" \
                 --jq '.artifacts[].name' 2>/dev/null || true
             )"
-   
+
             if [[ -z "$artifactnames" ]] || \
                ! echo "$artifactnames" | grep -qiE 'apk|manager|release|build'; then
               echo "└─ [Skip] ♻️ No Relevant Artifacts Found"
@@ -680,11 +708,11 @@ runs:
             if echo "$artifactnames" | grep -Eqi '\.apk($|[^a-zA-Z])'; then
               score=$((score + 50))
             fi
-  
+
             if echo "$artifactnames" | grep -qi "manager"; then
               score=$((score + 20))
             fi
-   
+
             if echo "$artifactnames" | grep -qiE 'release|build'; then
               score=$((score + 10))
             fi
@@ -807,7 +835,7 @@ runs:
           -delete || true
         if [[ "$RELEASEREPOSITORY" == "Baka-SU/BakaSU" ]]; then
           echo "└─ [Info] ℹ️ ReSukiSU (BakaSU) Repository Detected"
-          echo "└─ [Info] 🔍 Filtering Standard ARM64-v8a Release APK..."
+          echo "└─ [Info] 🔍 Filtering Standard ARM64-V8A Release APK..."
           find "$MANAGERAPKDIR" \
             -type f \
             -name "*.apk" \
