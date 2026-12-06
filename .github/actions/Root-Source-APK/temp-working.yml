@@ -1,22 +1,44 @@
+# Root Source Manager APK Resolver Composite Action
+# Purpose :
+#   Finds, Downloads and Uploads Manager APK That Belongs to Selected
+#   Root Engine, Using Whatever Host Engine's Release Repository Lives on
+# Supports Two Host Types :
+#   Self-Hosted Forgejo / Gitea (SukiSU-Nova)
+#       APK is Taken From Release Assets (Forgejo has No GitHub Actions Artifacts API)
+#       Queried Through the Gitea REST API v1, Unauthenticated
+#       GH Token is Never Sent to Self-Hosted Server
+#   - GitHub (KernelSU-Next, BakaSU, KernelSU)
+#       Repository Written as 'Owner / Repository'
+#       APK is Taken From Artifacts of a Successful Build Manager Workflow Run
+# Expects Inputs From 'Resolve Root Source' Action
 name: 🤖 Resolve Root Source Manager APK
 description: Resolve Root Source Manager APK
+# Define Inputs Passed From Calling Workflow
 inputs:
+  # Selected Root Engine (SukiSU-Nova, KernelSU-Next, BakaSU, KernelSU)
   ROOTENGINE:
     required: true
+  # Setup Repository (Kept For Logging, Resolver Uses Release Repository)
   KSUREPOSITORY:
     required: true
+  # Repository Holding Manager Builds
+  # 'Owner / Repository' = GitHub, Full URL = Self-Hosted Forgejo / Gitea
   RELEASEREPOSITORY:
     required: true
+  # Manager Branch Used to Filter GitHub Workflow Runs
   BRANCH:
     required: true
   ROOTCOMMIT:
     description: Exact Root Engine Commit SHA
     required: true
+  # Resolved Manager Tag, Used to Pick Matching Self-Hosted Release
   MANAGERTAG:
     required: false
     default: ""
+  # Used For Naming Uploaded Artifact
   KSUVERSION:
     required: true
+# Expose Manager APK Metadata to Calling Workflow
 outputs:
   managerapk:
     description: Manager APK Available
@@ -27,9 +49,11 @@ outputs:
   managerapkdir:
     description: Manager APK Directory
     value: ${{ steps.root-engine-apk.outputs.managerapkdir }}
+  # GitHub : Workflow Run ID, Self-Hosted : Release ID
   selectedrun:
-    description: Selected Workflow Run
+    description: Selected Workflow Run (GitHub) or Release ID (Self-Hosted)
     value: ${{ steps.root-engine-apk.outputs.selectedrun }}
+# Configure Composite Action and Resolve Manager APK
 runs:
   using: composite
   steps:
@@ -37,6 +61,7 @@ runs:
       id: root-engine-apk
       shell: bash
       # Export Composite Action Inputs
+      # GH Token is Only Used Against Github API, Never Self-Hosted Servers
       env:
         GITHUB_TOKEN: ${{ github.token }}
         KSUREPOSITORY: ${{ inputs.KSUREPOSITORY }}
@@ -49,72 +74,141 @@ runs:
       # Enable Strict Bash Error Handling
       run: |
         set -Eeuo pipefail
-        export GH_TOKEN="$GITHUB_TOKEN"
-        echo "└─ 🚀 APK Resolver Started..."
+        # GH CLI Reads GH Token (Only Used on GitHub Path)
+        export GH_TOKEN="$GITHUB_TOKEN"     
+        # Section 1 : Repository Host Helpers
+        # (Same Convention as Root Source Resolver)
+        # Return Success When Repository is a Full URL (Self-Hosted)
+        isselfhosted() { [[ "${1:-}" =~ ^https?://. ]]; }
+        # Convert a Repository URL Into its Forgejo / Gitea API Base
+        giteaapi() {
+          local url="${1%/}"
+          # Split URL Into Scheme, Host (with Port) and Owner / Repository Slug
+          local scheme="${url%%://*}"
+          local rest="${url#*://}"
+          local host="${rest%%/*}"
+          local slug="${rest#*/}"
+          # API Expects Slug Without a Trailing '.Git'
+          slug="${slug%.git}"
+          echo "${scheme}://${host}/api/v1/repos/${slug}"
+        }
+
+        # Unauthenticated GET Against a Self-Hosted Server
+        # Retries Cover Transient Errors on Self-Managed Server
+        giteaget() {
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 "$@"
+        }
+ 
+        # Succeed When Release JSON Contains at Least One APK Asset
+        # Used to Decide Whether a Release Entry is Usable or Next Fallback Needed
+        releasehasapk() {
+          jq -e '
+            (.assets // [])
+            | map(select(.name | test("\\.apk$"; "i")))
+            | length > 0
+          ' >/dev/null 2>&1 <<< "${1:-}"
+        }
+  
+        echo "└─ [Info] 🚀 APK Resolver Started..."
+ 
+        # Fresh Output Directory per Engine so APKs Never Mix Between Engines
         MANAGERAPKDIR="${RUNNER_TEMP}/ManagerAPK-${ROOTENGINE}"
         rm -rf "$MANAGERAPKDIR"
         mkdir -p "$MANAGERAPKDIR"
         echo "------------------------------"
-        echo "└─ ℹ️ [Info] Root Engine        : ${ROOTENGINE:-None}"
-        echo "└─ ℹ️ [Info] Source Repository  : ${KSUREPOSITORY:-None}"
-        echo "└─ ℹ️ [Info] Release Repository : ${RELEASEREPOSITORY:-None}"
-        echo "└─ ℹ️ [Info] Release Branch     : ${BRANCH:-None}"
-        echo "└─ ℹ️ [Info] Manager Tag        : ${MANAGERTAG:-None}"
-        echo "└─ ℹ️ [Info] KSU Version        : ${KSUVERSION:-None}"
-        echo "└─ ℹ️ [Info] Output Directory   : $MANAGERAPKDIR"
+        echo "└─ [Info] ℹ️ Root Engine         : ${ROOTENGINE:-None}"
+        echo "└─ [Info] ℹ️ Source Repository   : ${KSUREPOSITORY:-None}"
+        echo "└─ [Info] ℹ️ Release Repository  : ${RELEASEREPOSITORY:-None}"
+        echo "└─ [Info] ℹ️ Release Branch      : ${BRANCH:-None}"
+        echo "└─ [Info] ℹ️ Manager Tag         : ${MANAGERTAG:-None}"
+        echo "└─ [Info] ℹ️ KSU Version         : ${KSUVERSION:-None}"
+        echo "└─ [Info] ℹ️ Output Directory    : $MANAGERAPKDIR"
         echo "------------------------------"
-        # Default Outputs
+        # Default Outputs (Overwritten Below When an APK is Found)
         APKMANAGER="false"
         APKCOUNT="0"
         selectedrun=""
         bestscore=0
         # Validate Selected Commit
+        # Resolver Source Always Provides a Full 40 Character SHA
         if [[ ! "$ROOTCOMMIT" =~ ^[a-fA-F0-9]{40}$ ]]; then
-          echo "└─ ⚠️ [Error] Invalid Root Engine Commit : $ROOTCOMMIT"
+          echo "└─ [Warn] ⚠️ Invalid Root Engine Commit : $ROOTCOMMIT"
           exit 1
         fi
 
-        # ------------------------------------------------------------
-        # Self-Hosted Repository Path (Gitea / Forgejo Style Server)
-        # GitHub Actions Runs / Artifacts Do Not Exist On A Self-Hosted Server,
-        # So The Manager APK Is Taken From The Release Assets Instead.
-        # GITHUB_TOKEN Is Intentionally NOT Sent To The Self-Hosted Server.
-        # ------------------------------------------------------------
-        if [[ "$RELEASEREPOSITORY" =~ ^https?://. ]]; then
-          echo "└─ ℹ️ [Info] Self-Hosted Repository Detected"
-          echo "└─ 🔎 [Info] Resolving Manager APK From Release Assets..."
-          # Convert Repository URL Into Gitea API Base
-          # https://host:port/owner/repo -> https://host:port/api/v1/repos/owner/repo
-          SELFURL="${RELEASEREPOSITORY%/}"
-          SELFSCHEME="${SELFURL%%://*}"
-          SELFREST="${SELFURL#*://}"
-          SELFHOST="${SELFREST%%/*}"
-          SELFSLUG="${SELFREST#*/}"
-          SELFSLUG="${SELFSLUG%.git}"
-          SELFAPI="${SELFSCHEME}://${SELFHOST}/api/v1/repos/${SELFSLUG}"
-          # Use The Resolved Manager Tag When Available, Otherwise Latest Release
+        # Section 2 : Path Selection
+        #   Full URL           -> Self-Hosted Forgejo Release Assets (SukiSU-Nova)
+        #   Owner / Repository -> GitHub Actions Runs and Artifacts
+        if isselfhosted "$RELEASEREPOSITORY"; then
+          # Self-Hosted Forgejo Path (SukiSU-Nova)
+          # Forgejo / Gitea Servers Have No GitHub Actions Runs or Artifacts
+          # API, so the Manager APK is Taken From Release Assets Instead
+          # Release Lookup Order :
+          #   1. Release Matching Resolved Manager Tag
+          #   2. Latest Release
+          #   3. Newest Published Release Having an APK Asset
+          echo "└─ [Info] ℹ️ Self-Hosted Forgejo Repository Detected"
+          echo "└─ [Info] 🔎 Resolving Manager APK From Release Assets..."
+          SELFAPI="$(giteaapi "$RELEASEREPOSITORY")"
+          echo "└─ [Info] 🔗 API Base : $SELFAPI"
+          RELEASEJSON=""
+          # Lookup 1 : Release Created For Resolved Manager Tag
           if [[ -n "$MANAGERTAG" ]]; then
-            echo "└─ 🏷️ [Info] Looking Up Release Tag : $MANAGERTAG"
-            RELEASEJSON="$(curl -fsSL --retry 3 --retry-all-errors \
-              --connect-timeout 30 \
-              "${SELFAPI}/releases/tags/${MANAGERTAG}" 2>/dev/null || true)"
+            echo "└─ [Info] 🏷️ Looking Up Release Tag : $MANAGERTAG"
+            # URL Encode Tag so Names Containing '/' or Spaces Stay Valid
+            TAGENCODED="$(jq -rn --arg tag "$MANAGERTAG" '$tag | @uri')"
+            RELEASEJSON="$(giteaget \
+              "${SELFAPI}/releases/tags/${TAGENCODED}" 2>/dev/null || true)"
+            # Info Only : Show Which Commit the Tag Points to
+            TAGCOMMIT="$(giteaget "${SELFAPI}/tags/${TAGENCODED}" 2>/dev/null |
+              jq -r '.commit.sha // empty' 2>/dev/null || true)"
+            if [[ -n "$TAGCOMMIT" ]]; then
+              echo "└─ [Info] 🔖 Tag Commit      : ${TAGCOMMIT:0:7}"
+              echo "└─ [Info] 🔖 Selected Commit : ${ROOTCOMMIT:0:7}"
+              # Manager Releases do Not Always Sit on Built Commit, so Only Warn
+              if [[ "${TAGCOMMIT,,}" != "${ROOTCOMMIT,,}" ]]; then
+                echo "└─ [Info] ℹ️ Tag Differs From Selected Commit (Expected For Manager Releases)"
+              fi
+            fi
+   
           else
-            echo "└─ 🏷️ [Info] No Manager Tag, Looking Up Latest Release"
-            RELEASEJSON=""
+            echo "└─ [Info] 🏷️ No Manager Tag Provided"
           fi
-          # Fall Back To Latest Release When The Tag Has No Release Entry
-          if [[ -z "$RELEASEJSON" ]] || \
-             ! jq -e '.assets | type == "array"' >/dev/null 2>&1 <<< "$RELEASEJSON"; then
-            echo "└─ 🔄 [Info] Falling Back To Latest Release"
-            RELEASEJSON="$(curl -fsSL --retry 3 --retry-all-errors \
-              --connect-timeout 30 \
-              "${SELFAPI}/releases/latest" 2>/dev/null || true)"
+    
+          # Lookup 2 : Latest Release (Used When Tag has No Release / No APK)
+          if ! releasehasapk "$RELEASEJSON"; then
+            echo "└─ [Info] 🔄 Tag Release Unusable, Falling Back to Latest Release"
+            RELEASEJSON="$(giteaget "${SELFAPI}/releases/latest" 2>/dev/null || true)"
           fi
-          # Collect "name<TAB>url" Pairs For Every APK Asset
+  
+          # Lookup 3 : Newest Published Release That Actually has an APK
+          # (Latest Release can be a Source-Only Release Without APK Assets)
+          if ! releasehasapk "$RELEASEJSON"; then
+            echo "└─ [Info] 🔄 Latest Release has No APK, Scanning Release List..."
+            RELEASELIST="$(giteaget "${SELFAPI}/releases?limit=50" 2>/dev/null || true)"
+            if jq -e 'type == "array"' >/dev/null 2>&1 <<< "${RELEASELIST:-}"; then
+              RELEASEJSON="$(
+                jq -c '
+                  map(select(
+                    .draft == false and
+                    ((.assets // [])
+                      | map(select(.name | test("\\.apk$"; "i")))
+                      | length > 0)
+                  ))
+                  | .[0] // empty
+                ' <<< "$RELEASELIST"
+              )"
+            else
+              RELEASEJSON=""
+            fi
+          fi
+   
+          # Collect Name and URL Pairs For Every APK Asset of Chosen Release
           APKASSETS=""
-          if [[ -n "$RELEASEJSON" ]] && \
-             jq -e '.assets | type == "array"' >/dev/null 2>&1 <<< "$RELEASEJSON"; then
+          if releasehasapk "$RELEASEJSON"; then
+            # Release ID is Reported as 'Selected Run' Output
             selectedrun="$(jq -r '.id // empty' <<< "$RELEASEJSON")"
+            echo "└─ [Info] 🏁 Selected Release : $(jq -r '.tag_name // "Unknown"' <<< "$RELEASEJSON") (ID: ${selectedrun:-Unknown})"
             APKASSETS="$(
               jq -r '
                 .assets[]?
@@ -123,44 +217,43 @@ runs:
               ' <<< "$RELEASEJSON"
             )"
           fi
-          # Download Each APK Into The Manager APK Directory
+   
+          # Download Each APK Into Manager APK Directory
           if [[ -n "$APKASSETS" ]]; then
             while IFS=$'\t' read -r assetname asseturl; do
               [[ -z "$assetname" || -z "$asseturl" ]] && continue
-              # Keep Only The File Name (Prevents Path Traversal From Asset Names)
+              # Keep Only File Name (Prevents Path Traversal From Asset Names)
               assetname="$(basename -- "$assetname")"
-              echo "└─ ⬇️ [Download] $assetname"
+              echo "└─ [Info] ⬇️ $assetname"
               curl --location --fail --silent --show-error \
                 --retry 5 --retry-all-errors --retry-delay 3 \
                 --connect-timeout 30 --max-time 600 \
                 -o "${MANAGERAPKDIR}/${assetname}" \
                 "$asseturl" || {
-                  echo "└─ ⚠️ [Warn] Asset Download Failed, Skipping"
+                  echo "└─ [Warn] ⚠️ Asset Download Failed, Skipping"
                   rm -f "${MANAGERAPKDIR}/${assetname}"
                 }
             done <<< "$APKASSETS"
           else
-            echo "└─ ⚠️ [Warn] No APK Release Assets Found"
-            echo "   └─ Repository : $RELEASEREPOSITORY"
+            echo "└─ [Warn] ⚠️ No APK Release Assets Found"
+            echo "   └─ [Info] Repository : $RELEASEREPOSITORY"
           fi
+ 
         else
-          # ----------------------------------------------------------
-          # GitHub Repository Path (Actions Runs + Artifacts)
-          # ----------------------------------------------------------
-          echo "└─ 🔎 Searching Successful Runs For Exact Commit..."
-          echo "└─ 🔖 Requested Commit : $ROOTCOMMIT"
-          # Fetch Successful Workflow Runs For Selected Commit
-          echo "└─ 🔎 Searching Build Manager Runs For Exact Commit..."
-          echo "└─ 🔎 Discovering Manager Build Workflow..."
-          echo "└─ 🔖 Requested Commit : $ROOTCOMMIT"
+          # GitHub Path (Actions Runs + Artifacts)
+          # Flow : Find Build Manager Workflow -> List Successful Runs ->
+          #        Score Runs by Artifacts -> Download Best Run's Manager Artifacts
+          echo "└─ [Info] 🔎 Discovering Manager Build Workflow..."
+          echo "└─ [Info] 🔖 Requested Commit : $ROOTCOMMIT"
           API_URL="https://api.github.com/repos/${RELEASEREPOSITORY}/actions/workflows"
           WORKFLOWJSON="$(curl --fail --silent --show-error \
             -H "Authorization: Bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "${API_URL}?per_page=100")" || {
-            echo "└─ ⚠️ [Error] Failed to Fetch Workflows"
+            echo "└─ [Warn] ⚠️ Failed to Fetch Workflows"
             exit 1
           }
+          # Pick Newest Active Workflow Whose Name Has Both 'Manager' and 'Build'
           WORKFLOWID="$(jq -r '
             [
               .workflows[]?
@@ -176,12 +269,15 @@ runs:
             | .id // empty
           ' <<< "$WORKFLOWJSON")"
           if [[ -z "$WORKFLOWID" ]]; then
-            echo "└─ ⚠️ [Error] No Active Manager Build Workflow Found"
+            echo "└─ [Warn] ⚠️ No Active Manager Build Workflow Found"
             exit 1
           fi
 
-          echo "└─ 🆔 Discovered Workflow ID: $WORKFLOWID"
-          echo "└─ 🔎 Fetching Successful Manager Runs..."
+          echo "└─ [Info] 🆔 Discovered Workflow ID: $WORKFLOWID"
+          echo "└─ [Info] 🔎 Fetching Successful Manager Runs..."
+          # KernelSU-Next : Manager Lives Upstream and its Runs do Not Match
+          # Fork Commit, so Runs are Selected by Branch Only
+          # Other Engines : Runs must Match Exact Selected Commit
           if [[ "$ROOTENGINE" == "KernelSU-Next" ]]; then
             RUNSJSON="$(curl --fail --silent --show-error --get \
               -H "Authorization: Bearer $GITHUB_TOKEN" \
@@ -190,7 +286,7 @@ runs:
               --data-urlencode "status=success" \
               --data-urlencode "per_page=100" \
               "${API_URL}/${WORKFLOWID}/runs")" || {
-              echo "└─ ⚠️ [Error] Failed to Fetch Manager Runs"
+              echo "└─ [Warn] ⚠️ Failed to Fetch Manager Runs"
               exit 1
             }
             mapfile -t runs < <(
@@ -213,9 +309,10 @@ runs:
               --data-urlencode "head_sha=${ROOTCOMMIT}" \
               --data-urlencode "per_page=100" \
               "${API_URL}/${WORKFLOWID}/runs")" || {
-              echo "└─ ⚠️ [Error] Failed to Fetch Manager Runs"
+              echo "└─ [Warn] ⚠️ Failed to Fetch Manager Runs"
               exit 1
             }
+            # Extra jq SHA Check Guards Against API Ignoring 'Head SHA' Filter
             mapfile -t runs < <(
               jq -r --arg commit "$ROOTCOMMIT" '
                 [
@@ -229,34 +326,37 @@ runs:
               ' <<< "$RUNSJSON"
             )
           fi
+  
           if [[ ${#runs[@]} -eq 0 ]]; then
-            echo "└─ ⚠️ [Warn] No Successful Manager Runs Found"
-            echo "   ├─ Branch : $BRANCH"
+            echo "└─ [Warn] ⚠️ No Successful Manager Runs Found"
+            echo "   └─ [Info] Branch : $BRANCH"
             if [[ "$ROOTENGINE" == "KernelSU-Next" ]]; then
-              echo "   └─ Source : Upstream manager branch"
+              echo "   └─ [Info] Source : Upstream Manager Branch"
             else
-              echo "   └─ Commit : $ROOTCOMMIT"
+              echo "   └─ [Info] Commit : $ROOTCOMMIT"
             fi
+    
           else
-            echo "└─ 🔖 Found ${#runs[@]} Matching Manager Run(s)"
-            printf '└─ 🏁 [Info] Matching Run ID: %s\n' "${runs[@]}"
+            echo "└─ [Info] 🔖 Found ${#runs[@]} Matching Manager Run(s)"
+            printf '└─ [Info] 🏁 Matching Run ID: %s\n' "${runs[@]}"
           fi
    
-          # Source Runs Based on Available Artifacts
           # Score Runs Based on Available Artifacts
           # Runs are Processed Newest-First, so Equal Scores Retain Newest Matching Run
-          echo "└─ 🔍 [Check] Scanning Runs For Manager / APK Artifacts..."
+          # Score : APK Artifact +50, Manager Artifact +20, Release / Build Artifact +10
+          echo "└─ [Info] 🔍 Scanning Runs For Manager / APK Artifacts..."
           for runid in "${runs[@]}"; do
             echo "------------------------------"
-            echo "└─ 🔍 [Check] Run ID: $runid"
+            echo "└─ [Info] 🔍 Run ID : $runid"
             artifactnames="$(
               gh api \
                 "repos/${RELEASEREPOSITORY}/actions/runs/${runid}/artifacts" \
                 --jq '.artifacts[].name' 2>/dev/null || true
             )"
+            # Skip Runs Without Anything That Looks Like a Manager Build
             if [[ -z "$artifactnames" ]] || \
                ! echo "$artifactnames" | grep -qiE 'apk|manager|release|build'; then
-              echo "└─ ♻️ [Skip] No Relevant Artifacts Found"
+              echo "└─ [Skip] ♻️ No Relevant Artifacts Found"
               continue
             fi
 
@@ -276,37 +376,39 @@ runs:
               score=$((score + 10))
             fi
 
-            echo "└─ 📊 [Info] Score For Run $runid = $score"
+            echo "└─ [Info] 📊 Score For Run $runid = $score"
+            # Strictly Greater, so Ties Keep the Newer Run Found First
             if [[ "$score" -gt "$bestscore" ]]; then
               bestscore="$score"
               selectedrun="$runid"
-              echo "└─ 🏆 [New Best] Selected Run Updated → $runid"
+              echo "└─ [Best] 🏆 Selected Run Updated → $runid"
             fi
+   
           done
      
           # Display Selected Run and its Active Artifacts
           if [[ -z "$selectedrun" ]]; then
-            echo "└─ ⚠️ [Warn] No Valid APK Workflow Found"
+            echo "└─ [Warn] ⚠️ No Valid APK Workflow Found"
           else
             echo "------------------------------"
-            echo "└─ 🏁 [Result] Selected Run: $selectedrun"
-            echo "└─ 🏁 [Result] Best Score  : $bestscore"
+            echo "└─ [Info] 🏁 Selected Run: $selectedrun"
+            echo "└─ [Info] 🏁 Best Score  : $bestscore"
             echo "------------------------------"
-            echo "└─ 🔍 [Verify] Checking Artifacts..."
+            echo "└─ [Info] 🔍 Checking Artifacts..."
             gh api \
               "repos/${RELEASEREPOSITORY}/actions/runs/${selectedrun}/artifacts" \
               --jq '
                 .artifacts[]
                 | select(.expired == false)
                 | .name
-              ' || true         
+              ' || true
           fi
        
-          echo "└─ 📩 [Step 3] Fetching Manager APK Artifacts..."
-          # Resolve Manager Artifact Download URLs
+          echo "└─ [Step 3] 📩 Fetching Manager APK Artifacts..."
+          # Resolve Manager Artifact Download URLs (Non-Expired, Name Has 'Manager')
           artifacturls=""
           if [[ -n "$selectedrun" ]]; then
-            echo "└─ 📩 [Check] Resolving Manager Artifact URLs..."
+            echo "└─ [Info] 📩 Resolving Manager Artifact URLs..."
             artifacturls="$(
               gh api \
                 "repos/${RELEASEREPOSITORY}/actions/runs/${selectedrun}/artifacts" \
@@ -321,12 +423,13 @@ runs:
           fi
 
           if [[ -n "$artifacturls" ]]; then
-            echo "└─ 🔗 Manager Artifact URLs:"
+            echo "└─ [Info] 🔗 Manager Artifact URLs:"
             echo "$artifacturls"
           else
-            echo "└─ ⚠️ [Warn] No Manager Artifact URLs Found"
+            echo "└─ [Warn] ⚠️ No Manager Artifact URLs Found"
           fi
 
+          # Count URLs (Only Github API Links are Valid Artifact Downloads)
           artifactcount="$(
             if [[ -n "$artifacturls" ]]; then
               printf '%s\n' "$artifacturls" |
@@ -335,7 +438,8 @@ runs:
               echo "0"
             fi
           )"
-          echo "└─ 📦 [Result] Manager Artifact Count : $artifactcount"
+
+          echo "└─ [Info] 📦 Manager Artifact Count : $artifactcount"
           # Download and Extract Manager Artifacts
           if [[ "$artifactcount" -gt 0 ]]; then
             i=0
@@ -343,7 +447,7 @@ runs:
               [[ -z "$url" ]] && continue
               i=$((i + 1))
               zipfile="${MANAGERAPKDIR}/artifact_${i}.zip"
-              echo "└─ ⬇️ [Download] Downloading Manager Artifact #$i"
+              echo "└─ [Info] ⬇️ Downloading Manager Artifact #$i"
               if ! curl \
                 --location \
                 --fail \
@@ -358,40 +462,44 @@ runs:
                 -H "Accept: application/vnd.github+json" \
                 -o "$zipfile" \
                 "$url"; then
-                echo "└─ ⚠️ [Warn] Artifact Download Failed, Skipping"
+                echo "└─ [Warn] ⚠️ Artifact Download Failed, Skipping"
                 rm -f "$zipfile"
                 continue
               fi
 
+              # Reject Corrupted Downloads Before Extracting
               if ! unzip -t "$zipfile" >/dev/null 2>&1; then
-                echo "└─ ⚠️ [Warn] Invalid or Corrupted Artifact, Skipping"
+                echo "└─ [Warn] ⚠️ Invalid or Corrupted Artifact, Skipping"
                 rm -f "$zipfile"
                 continue
               fi
 
-              echo "└─ 📦 [Info] Extracting Manager Artifact #$i"
+              echo "└─ [Info] 📦 Extracting Manager Artifact #$i"
               if ! unzip -o "$zipfile" \
                 -d "$MANAGERAPKDIR" >/dev/null 2>&1; then
-                echo "└─ ⚠️ [Warn] Artifact Extraction Failed, Skipping"
+                echo "└─ [Warn] ⚠️ Artifact Extraction Failed, Skipping"
                 rm -f "$zipfile"
                 continue
               fi
 
+              # Zip is No Longer Needed Once Extracted
               rm -f "$zipfile"
             done <<< "$artifacturls"
-          fi      
-        
+          fi
         fi
-        # Remove Everything That Is Not An APK (Both GitHub And Self-Hosted Paths)
-        echo "└─ 🧹 [Step 4] Cleaning Non-APK Files..."
+  
+        # Section 3 : Cleanup and Filtering (Both Host Types)   
+        # Remove Everything That is Not an APK (Both GitHub And Self-Hosted Paths)
+        echo "└─ [Step 4] 🧹 Cleaning Non-APK Files..."
         find "$MANAGERAPKDIR" \
           -type f \
           ! -name "*.apk" \
           -delete || true
         # ReSukiSU (BakaSU) ARM64 Release Filter (GitHub Repository Only)
+        # Keeps ARM64-V8A and Universal Release Builds, Drops Spoofed Variants
         if [[ "$RELEASEREPOSITORY" == "Baka-SU/BakaSU" ]]; then
-          echo "└─ ℹ️ [Info] ReSukiSU (BakaSU) Repository Detected"
-          echo "└─ 🔍 [Info] Filtering Standard ARM64-v8a Release APK..."
+          echo "└─ [Info] ℹ️ ReSukiSU (BakaSU) Repository Detected"
+          echo "└─ [Info] 🔍 Filtering Standard ARM64-v8a Release APK..."
           find "$MANAGERAPKDIR" \
             -type f \
             -name "*.apk" \
@@ -402,10 +510,11 @@ runs:
             -type f \
             -name "*spoofed*.apk" \
             -delete || true
-          echo "└─ 🔖 [Result] ReSukiSU (BakaSU) APK Filtering Complete"
+          echo "└─ [Info] 🔖 ReSukiSU (BakaSU) APK Filtering Complete"
         fi
 
-        echo "└─ 🔍 [Step 5] Verifying Output..."
+        # Section 4 : Verification and Outputs
+        echo "└─ [Step 5] 🔍 Verifying Output..."
         # Verify Final Manager / APK Output
         APKCOUNT="$(
           find "$MANAGERAPKDIR" \
@@ -413,21 +522,22 @@ runs:
             -name "*.apk" |
           wc -l
         )"
-        echo "└─ 📦 [Result] APK Count  : $APKCOUNT"
+        echo "└─ [Info] 📦 APK Count  : $APKCOUNT"
         if [[ "$APKCOUNT" -gt 0 ]]; then
           APKMANAGER="true"
-          echo "└─ ✔️ [Result] Manager APK Resolution Successful"
-          echo "└─ 📦 [Result] APKs Found : $APKCOUNT"
+          echo "└─ [Info] ✔️ Manager APK Resolution Successful"
+          echo "└─ [Info] 📦 APKs Found : $APKCOUNT"
           find "$MANAGERAPKDIR" \
             -type f \
             -name "*.apk" \
             -print \
             -exec ls -lh {} \;
         else
-          echo "└─ ⚠️ [Warn] No Usable Manager APK Files Found"
+          echo "└─ [Warn] ⚠️ No Usable Manager APK Files Found"
         fi
 
         # Step Outputs
+        # Read by 'Outputs:' Block and by Upload Step Below
         {
           echo "managerapk=$APKMANAGER"
           echo "apkcount=$APKCOUNT"
@@ -435,12 +545,14 @@ runs:
           echo "selectedrun=$selectedrun"
           echo "ksuversion=$KSUVERSION"
         } >> "$GITHUB_OUTPUT"
-        echo "└─ 📤 [Result] Manager APK Available  : $APKMANAGER"
-        echo "└─ 📦 [Result] APK Count              : $APKCOUNT"
-        echo "└─ 🏁 [Result] Selected Run           : $selectedrun"
-        echo "└─ 🔗 [Result] Release Repository     : $RELEASEREPOSITORY"
-        echo "└─ 🎉 [Result] APK Resolver Completed"
+        echo "└─ [Info] 📤 Manager APK Available  : $APKMANAGER"
+        echo "└─ [Info] 📦 APK Count              : $APKCOUNT"
+        echo "└─ [Info] 🏁 Selected Run / Release : $selectedrun"
+        echo "└─ [Info] 🔗 Release Repository     : $RELEASEREPOSITORY"
+        echo "└─ [Info] 🎉 APK Resolver Completed"
 
+    # Upload Resolved APKs as Workflow Artifact (Only When at Least One APK Exists)
+    # Works the Same For GitHub and Self-Hosted Sources, APKs are Already Local
     - name: 📤 Upload Manager APK
       if: ${{ steps.root-engine-apk.outputs.managerapk == 'true' }}
       uses: actions/upload-artifact@v7
@@ -449,3 +561,4 @@ runs:
         path: ${{ steps.root-engine-apk.outputs.managerapkdir }}/*.apk
         if-no-files-found: warn
         retention-days: 7
+        
