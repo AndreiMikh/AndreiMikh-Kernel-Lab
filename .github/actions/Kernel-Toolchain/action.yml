@@ -1,5 +1,8 @@
 name: 🧰 Kernel Toolchain Setup
 description: Detect Rust, Configure Clang and Bindgen and Test Kernel Toolchain Integration
+# Requires KERNELPLATFORM and COMMONKERNELFOLDER to be Set in the Calling Job's Environment
+# KERNELPLATFORM is the Absolute Path of the Kernel Platform Checkout
+# COMMONKERNELFOLDER is the Common Kernel Folder Relative to KERNELPLATFORM
 outputs:
   enablerustc:
     description: Whether Rust Compiler Support is Enabled
@@ -10,6 +13,18 @@ outputs:
   rawrustc:
     description: Raw Rust Compiler Version
     value: ${{ steps.rust-compiler.outputs.rawrustc }}
+  clangversion:
+    description: Version of the Selected Clang Toolchain
+    value: ${{ steps.clang-toolchain.outputs.clangversion }}
+  clangbin:
+    description: Bin Directory of the Selected Clang Toolchain
+    value: ${{ steps.clang-toolchain.outputs.clangbin }}
+  libclangpath:
+    description: Directory Containing Lib Clang (Empty if Not Found)
+    value: ${{ steps.clang-toolchain.outputs.libclangpath }}
+  bindgenbin:
+    description: Path to the Resolved Bindgen Binary (Empty if Rust is Disabled)
+    value: ${{ steps.rust-bindgen.outputs.bindgenbin }}
 runs:
   using: composite
   steps:
@@ -23,43 +38,46 @@ runs:
       # Enable Strict Bash Error Handling
       run: |
         set -Eeuo pipefail
-        # State
+        # Fail Early with a Clear Message if Required Inputs are Missing
+        : "${KERNELPLATFORM:?KERNELPLATFORM is not set}"
+        : "${COMMONKERNELFOLDER:?COMMONKERNELFOLDER is not set}"
+        # State Variables that are Exported at the End of the Step
         ENABLERUSTC="false"
         VERSIONRUSTC=""
         RAWRUSTC=""
-        # Navigate Kernel Directory
+        
+        # Navigate to Kernel Platform so Relative Paths Resolve
         cd "$KERNELPLATFORM"
-        # Paths Relative to Kernel Platform
+        # Build Configuration File that may Declare the Rust Version
         FCONFIG="${COMMONKERNELFOLDER}/build.config.constants"
-        RUSTBIN="./prebuilts/rust/linux-x86/bin/rustc"
+
+        # Print the Path-Safe Version of a Raw Version String
+        # Example: 1.81.0 From 1.81.0-Google, Falls Back to the Raw String
+        pathversion() {
+          local raw="$1" ver
+          ver="$(grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' <<<"$raw" || true)"
+          echo "${ver:-$raw}"
+        }
+
+        # Read a KEY=VALUE Entry From the Configuration File
+        # Quotes are Stripped and Only the First Match is Used
+        readkey() {
+          awk -F= -v key="$1" '$1 == key { print $2; exit }' "$FCONFIG" | tr -d '"'"'"' \r'
+        }
+
         # Detect Rust From Build Configuration Constants
         if [[ -f "$FCONFIG" ]]; then
           echo "└─ [Info] 🔎 Checking Build Configuration Constants..."
-          # Prefer Modern AOSP Key
-          RAWRUSTC="$(
-            awk -F= '/^RUSTC_VERSION=/{print $2}' "$FCONFIG" \
-              | tr -d '"' \
-              | head -n1
-          )"
-          # Fallback to Legacy / Custom Key : VERSIONRUSTC
+          # Prefer the Modern AOSP Key
+          RAWRUSTC="$(readkey RUSTC_VERSION)"
+          # Fallback to the Legacy / Custom Key
           if [[ -z "$RAWRUSTC" ]]; then
-            RAWRUSTC="$(
-              awk -F= '/^VERSIONRUSTC=/{print $2}' "$FCONFIG" \
-                | tr -d '"' \
-                | head -n1
-            )"
+            RAWRUSTC="$(readkey VERSIONRUSTC)"
           fi
 
           if [[ -n "$RAWRUSTC" ]]; then
             echo "└─ [Info] 📌 RUST Version From Configuration (Raw) : $RAWRUSTC"
-            # Extract Path-Safe Version
-            # Example: 1.81.0 From 1.81.0-Google
-            VERSIONRUSTC="$(
-              echo "$RAWRUSTC" \
-                | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || true
-            )"
-            # Fallback if version extraction fails
-            [[ -z "$VERSIONRUSTC" ]] && VERSIONRUSTC="$RAWRUSTC"
+            VERSIONRUSTC="$(pathversion "$RAWRUSTC")"
             echo "└─ [Info] 📁 RUST Version For Paths    : $VERSIONRUSTC"
             ENABLERUSTC="true"
           else
@@ -67,42 +85,55 @@ runs:
           fi
           
         else
-          echo "└─ [Warn] ⚠️ Missing Build Configuration Constants"
+          echo "└─ [Warn] ⚠️ Missing Build Configuration Constants : $FCONFIG"
         fi
 
-        # Fallback : Detect Rust Toolchain Directly
+        # Fallback : Detect a Rust Toolchain Directly From the Prebuilts
+        # Prebuilts are Laid Out as Prebuilts* / Rust / Linux-X86/ <Version> / Bin / Rustc
         if [[ "$ENABLERUSTC" == "false" ]]; then
-          if [[ -x "$RUSTBIN" ]]; then
-            echo "└─ [Info] 📦 Rust Toolchain Detected (Fallback)"
+          RUSTBIN="$(
+            find "$KERNELPLATFORM" \
+              -maxdepth 5 \
+              -path '*/prebuilts*/rust/linux-x86/*/bin/rustc' \
+              -type f \
+              -executable \
+              -print 2>/dev/null |
+            sort -V |
+            tail -n1
+          )"
+          
+          if [[ -n "$RUSTBIN" ]]; then
+            echo "└─ [Info] 📦 Rust Toolchain Detected (Fallback) : $RUSTBIN"
             RAWRUSTC="$("$RUSTBIN" --version | awk '{print $2}')"
-            VERSIONRUSTC="$(
-              echo "$RAWRUSTC" \
-                | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || true
-            )"
-            # Fallback if Version Extraction Fails
-            [[ -z "$VERSIONRUSTC" ]] && VERSIONRUSTC="$RAWRUSTC"
+            VERSIONRUSTC="$(pathversion "$RAWRUSTC")"
             echo "└─ [Info] 🔍 Detected Rustc Version   : $RAWRUSTC"
             echo "└─ [Info] 📁 RUST Version For Paths   : $VERSIONRUSTC"
             ENABLERUSTC="true"
           else
-            echo "└─ [Info] ⛔ RUST Toolchain Not Found : $RUSTBIN"
+            echo "└─ [Info] ⛔ RUST Toolchain Not Found in Prebuilts"
           fi
         fi
 
-        # Final Defaults
+        # Final Defaults When Rust is Not Available
         if [[ "$ENABLERUSTC" != "true" ]]; then
           VERSIONRUSTC="None"
           RAWRUSTC="None"
         fi
 
-        # Export to GitHub Environment
-        echo "ENABLERUSTC=$ENABLERUSTC" >> "$GITHUB_ENV"
-        echo "VERSIONRUSTC=$VERSIONRUSTC" >> "$GITHUB_ENV"
-        echo "RAWRUSTC=$RAWRUSTC" >> "$GITHUB_ENV"
-        # Export Step Outputs
-        echo "enablerustc=$ENABLERUSTC" >> "$GITHUB_OUTPUT"
-        echo "versionrustc=$VERSIONRUSTC" >> "$GITHUB_OUTPUT"
-        echo "rawrustc=$RAWRUSTC" >> "$GITHUB_OUTPUT"
+        # Export to GitHub Environment For Later Steps in this Job
+        {
+          echo "ENABLERUSTC=$ENABLERUSTC"
+          echo "VERSIONRUSTC=$VERSIONRUSTC"
+          echo "RAWRUSTC=$RAWRUSTC"
+        } >> "$GITHUB_ENV"
+        
+        # Export Step Outputs For Conditions and Action Outputs
+        {
+          echo "enablerustc=$ENABLERUSTC"
+          echo "versionrustc=$VERSIONRUSTC"
+          echo "rawrustc=$RAWRUSTC"
+        } >> "$GITHUB_OUTPUT"
+        
         # Final Summary
         echo "------------------------------"
         echo "└─ [Info] 🦀 RUST Detection Result"
@@ -113,6 +144,7 @@ runs:
         echo "------------------------------"
 
     - name: 🧰 Clang Toolchain
+      id: clang-toolchain
       shell: bash
       env:
         KERNELPLATFORM: ${{ env.KERNELPLATFORM }}
@@ -120,20 +152,27 @@ runs:
       # Enable Strict Bash Error Handling
       run: |
         set -Eeuo pipefail
+        : "${KERNELPLATFORM:?KERNELPLATFORM is not set}"
+        : "${COMMONKERNELFOLDER:?COMMONKERNELFOLDER is not set}"
         # Navigate to Kernel Platform
         cd "$KERNELPLATFORM"
-        # Check Whether Kernel Build Configuration Enables LLVM's Integrated Assembler
+
+        # Check Whether Any Kernel Build Configuration Enables LLVM's Integrated Assembler
+        # Same Folder is Used For Both the Existence Test and the Search
         LLVMENABLED="false"
-        if [[ -f "./common/build.config.arm" ]] &&
-           grep -q '^LLVM_IAS=1' "${COMMONKERNELFOLDER}/build.config.arm"; then
-          LLVMENABLED="true"
-        fi
+        for CFG in aarch64 arm common; do
+          CFGFILE="${COMMONKERNELFOLDER}/build.config.${CFG}"
+          if [[ -f "$CFGFILE" ]] && grep -q '^LLVM_IAS=1' "$CFGFILE"; then
+            LLVMENABLED="true"
+            break
+          fi
+        done
 
         # Resolve Clang Prebuilt Root
         echo "└─ [Info] 🚀 Resolving Clang Toolchain..."
-        # Find Prebuilt Toolchain Directory Containing Linux-Hosted Clang Binaries
+        # Find the Prebuilts Directory Containing Linux-Hosted Clang Binaries
         CLANGROOT="$(
-          find "${KERNELPLATFORM}" \
+          find "$KERNELPLATFORM" \
             -maxdepth 1 \
             -type d \
             -name 'prebuilts*' \
@@ -142,12 +181,16 @@ runs:
           sort |
           head -n1
         )"
+        
         [[ -n "$CLANGROOT" ]] || {
           echo "└─ [Warn] ⚠️ Clang Prebuilt Root Not Found"
           exit 1
         }
+        
         CLANGROOT="$(realpath "$CLANGROOT")"
-        # Select Newest Available Clang-r* Directory that Contains an Executable Clang Binary
+
+        # Select the Newest Clang Revision Directory that Contains an Executable Clang Binary
+        # Version Sort Makes Clang Revision Rank Above clang-r9
         CLANGDIR="$(
           find "$CLANGROOT/clang/host/linux-x86" \
             -mindepth 1 \
@@ -159,39 +202,52 @@ runs:
           sort -V |
           tail -n1
         )"
+        
         [[ -n "$CLANGDIR" ]] || {
           echo "└─ [Warn] ⚠️ No Valid Clang Toolchain Found"
           exit 1
         }
+
         # Resolve Absolute Toolchain Paths
         CLANGDIR="$(realpath "$CLANGDIR")"
         CLANGBIN="${CLANGDIR}/bin"
         CLANGFULLPATH="${CLANGBIN}/clang"
-        # Make Sure Selected Clang Binary is Executable Before Exporting its Paths
+        # Make Sure the Selected Clang Binary is Executable Before Exporting its Paths
         [[ -x "$CLANGFULLPATH" ]] || {
           echo "└─ [Warn] ⚠️ Clang Binary Not Found"
           echo "└─ [Info] 📌 Expected : $CLANGFULLPATH"
           exit 1
         }
-        # Read Compiler Version Directly From Selected Clang Binary
+
+        # Read Compiler Version Directly From the Selected Clang Binary
         CLANGVERSION="$(
           "$CLANGFULLPATH" --version |
             sed -nE '1{s/.*clang version ([0-9.]+).*/\1/p}'
         )"
+        
         [[ -n "$CLANGVERSION" ]] || {
           echo "└─ [Warn] ⚠️ Unable to Detect Clang Version"
           exit 1
         }
-        # Locate Lib Clang For Tools Such as Bindgen that Require Clang Shared Library
-        LIBCLANGPATH="$(
+
+        # Locate Lib Clang For Tools Such as Bindgen that Need the Clang Shared Library
+        # Symlinks are Included Because libclang.so is Often a Link to a Versioned File
+        # Grep Filter Skips Python Binding Copies and Static Archives
+        LIBCLANGFILE="$(
           find "$CLANGDIR" \
-            -type f \
+            \( -type f -o -type l \) \
             \( -name 'libclang.so' -o -name 'libclang.so.*' \) \
             -print 2>/dev/null |
-          head -n1 |
-          xargs -r dirname
+          sort |
+          head -n1
         )"
-        # Export Resolved Clang Environment For Subsequent GitHub Actions Steps
+        
+        LIBCLANGPATH=""
+        if [[ -n "$LIBCLANGFILE" ]]; then
+          LIBCLANGPATH="$(dirname "$LIBCLANGFILE")"
+        fi
+
+        # Export Resolved Clang Environment For Subsequent Steps
         {
           echo "CLANGROOT=$CLANGROOT"
           echo "CLANGDIR=$CLANGDIR"
@@ -199,22 +255,36 @@ runs:
           echo "CLANGFULLPATH=$CLANGFULLPATH"
           echo "CLANGVERSION=$CLANGVERSION"
           echo "LLVMENABLED=$LLVMENABLED"
-          echo "LIBCLANG_PATH=$LIBCLANGPATH"
           echo "CCACHE_COMPILER=$CLANGFULLPATH"
         } >> "$GITHUB_ENV"
+        
+        # Only Export LIBCLANG PATH When Found, an Empty Value Would Break Bindgen Lookups
+        if [[ -n "$LIBCLANGPATH" ]]; then
+          echo "LIBCLANG_PATH=$LIBCLANGPATH" >> "$GITHUB_ENV"
+        fi
+        
+        # Export Step Outputs
+        {
+          echo "clangversion=$CLANGVERSION"
+          echo "clangbin=$CLANGBIN"
+          echo "libclangpath=$LIBCLANGPATH"
+        } >> "$GITHUB_OUTPUT"
+        
         # Add Selected Clang Binaries to Path For Tools Invoked by Later Steps
         echo "$CLANGBIN" >> "$GITHUB_PATH"
+
         echo "└─ [Info] 📂 Clang Root      : $CLANGROOT"
         echo "└─ [Info] 📂 Clang Directory : $(basename "$CLANGDIR")"
         echo "└─ [Info] 📂 Clang Bin       : $CLANGBIN"
         echo "└─ [Info] 📂 Clang Version   : $CLANGVERSION"
         echo "└─ [Info] 📂 LLVM IAS        : $LLVMENABLED"
         echo "└─ [Info] 📂 Lib Clang       : ${LIBCLANGPATH:-Unavailable}"
-        # Verify that Selected Compiler can Execute and Report its Resource Directory
+        
+        # Verify that the Selected Compiler can Execute and Report its Resource Directory
         echo "└─ [Info] 🔎 Verifying Clang..."
         "$CLANGFULLPATH" --version | head -n1
         "$CLANGFULLPATH" -print-resource-dir
-        # Report Whether Lib Clang Was Found For Rust Bindgen Integration
+        # Report Whether Lib Clang was Found For Rust Bindgen Integration
         if [[ -n "$LIBCLANGPATH" ]]; then
           echo "└─ [Info] 📌 LibClang Found"
         else
@@ -224,6 +294,8 @@ runs:
         echo "[Info] 🎉 Clang Toolchain Ready"
 
     - name: 🦀 Rust and Bindgen Compiler
+      id: rust-bindgen
+      # Only Runs When the Detection Step Enabled Rust
       if: ${{ steps.rust-compiler.outputs.enablerustc == 'true' }}
       shell: bash
       env:
@@ -231,12 +303,14 @@ runs:
       # Enable Strict Bash Error Handling
       run: |
         set -Eeuo pipefail
+        : "${KERNELPLATFORM:?KERNELPLATFORM is not set}"
         # Navigate to Kernel Platform
         cd "$KERNELPLATFORM"
-        echo "└─ [Info] 🦀 Setting Up Rust Toolchain"
-        # Find Prebuilt Rust Toolchain Root Supplied by Kernel Source
+        echo "└─ [Info] 🦀 Setting up Rust Toolchain"
+
+        # Find the Prebuilts Directory That Ships a Rust Toolchain
         RUSTPREBUILT="$(
-          find "${KERNELPLATFORM}" \
+          find "$KERNELPLATFORM" \
             -maxdepth 1 \
             -type d \
             -name 'prebuilts*' \
@@ -245,21 +319,34 @@ runs:
           sort |
           head -n1
         )"
+        
         [[ -n "$RUSTPREBUILT" ]] || {
           echo "└─ [Warn] ⚠️ Rust Prebuilt Root Not Found"
           exit 1
         }
-        # Resolve Absolute Rust Prebuilt Path
+        
         RUSTPREBUILT="$(realpath "$RUSTPREBUILT")"
-        # First Try Rust Compiler Version Detected From Kernel Build Configuration
+
+        # First Try the Rust Compiler Version Detected From the Kernel Build Configuration
         RUSTCPATH="${RUSTPREBUILT}/rust/linux-x86/${VERSIONRUSTC}/bin/rustc"
-        # If Configured Version is Unavailable, Search Prebuilt Tree For Another Usable Rustc
+
+        # If the Configured Version is Unavailable, Use the Newest Usable Rustc in the Prebuilts
         if [[ ! -x "$RUSTCPATH" ]]; then
-          echo "└─ [Warn] ⚠️ Rust Compiler Not Found"
-          echo "└─ [Info] 📌 Expected                 : ${RUSTCPATH}"
+          echo "└─ [Warn] ⚠️ Configured Rust Compiler Not Found"
+          echo "└─ [Info] 📌 Expected : ${RUSTCPATH}"
           echo "└─ [Info] 🔍 Available Rust Compilers :"
+          # List Candidates in the Log so the Fallback Choice is Traceable
+          find "$RUSTPREBUILT/rust/linux-x86" \
+            -maxdepth 3 \
+            -type f \
+            -path '*/bin/rustc' \
+            -executable \
+            -print 2>/dev/null |
+            sort -V |
+            sed 's|^|   └─ |' || true
           RUSTCPATH="$(
             find "$RUSTPREBUILT/rust/linux-x86" \
+              -maxdepth 3 \
               -type f \
               -path '*/bin/rustc' \
               -executable \
@@ -268,94 +355,106 @@ runs:
             tail -n1
           )"
         fi
-   
-        # Stop Build if Neither Configured nor Fallback Rust Compiler Exists
-        [[ -x "$RUSTCPATH" ]] || {
+
+        # Stop the Build if Neither the Configured Nor the Fallback Rust Compiler Exists
+        [[ -n "$RUSTCPATH" && -x "$RUSTCPATH" ]] || {
           echo "└─ [Warn] ⚠️ No Usable Rust Compiler Found"
           exit 1
         }
+        
         RUSTCPATH="$(realpath "$RUSTCPATH")"
         RUSTBIN="$(dirname "$RUSTCPATH")"
-        # Make Rust Available to Commands Executed Within Step
+
+        # Make Rust Available to Commands Executed Within This Step
         export PATH="${RUSTBIN}:$PATH"
-        # Persist Rust Toolchain Environment
+        
+        # Persist Rust Toolchain Environment For Later Steps
         {
           echo "RUSTPREBUILT=${RUSTPREBUILT}"
           echo "RUSTCPATH=${RUSTCPATH}"
         } >> "$GITHUB_ENV"
+        
         # Add Rust Toolchain to Path For Subsequent Steps
         echo "$RUSTBIN" >> "$GITHUB_PATH"
-        # Preserve Lib Clang Environment
-        if [[ -n "${LIBCLANG_PATH:-}" ]] &&
-           [[ -d "$LIBCLANG_PATH" ]]; then
-          echo "LIBCLANG_PATH=${LIBCLANG_PATH}" >> "$GITHUB_ENV"
-        fi
 
-        # Display Rust Compiler Information
         echo "└─ [Info] 📂 Rust Root     : ${RUSTPREBUILT}"
         echo "└─ [Info] 📂 Rust Compiler : ${RUSTCPATH}"
         echo "└─ [Info] 📦 Rust Version  : $("$RUSTCPATH" --version)"
+
+        # Lib Clang From the Clang Step is Needed by Bindgen at Runtime
+        # It was Already Written to Environment, this Only Makes it Visible in this Step
+        if [[ -n "${LIBCLANG_PATH:-}" && -d "$LIBCLANG_PATH" ]]; then
+          export LIBCLANG_PATH
+          echo "└─ [Info] 📂 LibClang Path : $LIBCLANG_PATH"
+        else
+          unset LIBCLANG_PATH
+          echo "└─ [Warn] ⚠️ LibClang Path Unavailable, Bindgen May Fail"
+        fi
+
         echo "└─ [Info] 🔍 Resolving Bindgen"
-        # Locate Prebuilt Bindgen
+        # Locate a Prebuilt Bindgen Shipped with the Kernel Source
+        # Search is Limited to the Prebuilts Directories to Avoid Walking the Whole Tree
         BINDGENBIN="$(
           find "$KERNELPLATFORM" \
+            -maxdepth 6 \
             -type f \
-            -path '*/clang-tools/linux-x86/bin/bindgen' \
+            -path '*/prebuilts*/clang-tools/linux-x86/bin/bindgen' \
             -executable \
             -print 2>/dev/null |
           sort |
           head -n1
         )"
-        # Use Prebuilt Bindgen When Available
-        # Cargo Bindgen Fallback
+
+        # Cargo Bindgen Fallback When No Prebuilt Bindgen Exists
         if [[ -z "$BINDGENBIN" ]]; then
           echo "└─ [Warn] ⚠️ Prebuilt Bindgen Not Found"
-          echo "└─ [Info] 📥 Installing Bindgen-Cli 0.69.5..."
+          # The Kernel Rust Prebuilt Usually Ships Cargo, so Check that First
           if ! command -v cargo >/dev/null 2>&1; then
             echo "└─ [Info] 📥 Installing Cargo..."
+            # Real Toolchain is Required, with 'None' Cargo Cannot Compile Anything
             curl \
               --proto '=https' \
               --tlsv1.2 \
               -sSf \
               https://sh.rustup.rs |
-              sh -s -- -y --default-toolchain none
-            # Load Cargo Environment Installed by Rustup Into Current Shell
-            source "$HOME/.cargo/env"
+              sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
           fi
-        
-          # Install Required Bindgen CLI Version Used as Fallback Tool
-          cargo install bindgen-cli --version 0.69.5
-          BINDGENBIN="$(command -v bindgen || true)"
+
+          echo "└─ [Info] 📥 Installing Bindgen-Cli 0.69.5..."
+          # Install Into the Runner Temp Folder so the Result is Isolated and Predictable
+          # --locked Uses the Published Lock File For Reproducible Dependencies
+          BINDGENROOT="${RUNNER_TEMP}/bindgen-cli"
+          cargo install bindgen-cli --version 0.69.5 --locked --root "$BINDGENROOT"
+          BINDGENBIN="${BINDGENROOT}/bin/bindgen"
         fi
-      
+
         # Ensure a Usable Bindgen Executable was Resolved From Either Source
-        [[ -x "$BINDGENBIN" ]] || {
+        [[ -n "$BINDGENBIN" && -x "$BINDGENBIN" ]] || {
           echo "└─ [Warn] ⚠️ Bindgen Not Found"
           exit 1
         }
-        # Resolve Absolute Bindgen Path
+        
         BINDGENBIN="$(realpath "$BINDGENBIN")"
-        # Persist Bindgen Under Both its Explicit Binary Name and Conventional Bindgen Variable
+
+        # Persist Bindgen Under Both its Explicit Name and the Conventional Variable
         {
           echo "BINDGENBIN=${BINDGENBIN}"
           echo "BINDGEN=${BINDGENBIN}"
         } >> "$GITHUB_ENV"
-        # Add Bindgen Directory to Path For Subsequent Kernel Build Commands
-        echo "$(dirname "$BINDGENBIN")" >> "$GITHUB_PATH"
-        # Display Bindgen Information
-        echo "└─ [Info] 📌 Bindgen : ${BINDGENBIN}"
-        echo "└─ [Info] 📦 Version : $("$BINDGENBIN" --version | head -n1)"
-        # Expose Clang Shared-Library Location to Bindgen When Lib Clang Was Discovered
-        if [[ -n "${LIBCLANG_PATH:-}" ]]; then
-          export LIBCLANG_PATH
-          echo "└─ [Info] 📂 LibClang Path : $LIBCLANG_PATH"
-        fi
+        
+        echo "bindgenbin=${BINDGENBIN}" >> "$GITHUB_OUTPUT"
+        # Add the Bindgen Directory to Path For Subsequent Kernel Build Commands
+        dirname "$BINDGENBIN" >> "$GITHUB_PATH"
 
-        # Confirm Resolved Bindgen Binary Can Actually Execute
+        # Confirm the Resolved Bindgen Binary Can Actually Execute
         if ! "$BINDGENBIN" --version >/dev/null 2>&1; then
           echo "└─ [Warn] ⚠️ Bindgen Execution Failed"
           exit 1
         fi
+        
+        echo "└─ [Info] 📌 Bindgen : ${BINDGENBIN}"
+        echo "└─ [Info] 📦 Version : $("$BINDGENBIN" --version | head -n1)"
 
         echo "[Info] 🎉 Rust + Bindgen Ready"
 
@@ -367,19 +466,24 @@ runs:
       run: |
         set -Eeuo pipefail
         echo "└─ [Info] 🧪 Testing Kernel Toolchain Integration..."
+        # Use a Fresh Directory so Stale Files From Earlier Runs Cannot Pass the Tests
         TESTDIR="${RUNNER_TEMP}/kernel-toolchain-test"
+        rm -rf "$TESTDIR"
         mkdir -p "$TESTDIR"
+
         echo "└─ [Info] 🧪 Testing Clang AArch64 Compilation"
-        # Create Minimal Source For Actual Clang Compilation Test
+        # Create a Minimal Source File For a Real Clang Compilation Test
         printf '%s\n' \
           'int test_function(int value)' \
           '{' \
           '  return value + 1;' \
           '}' \
           > "$TESTDIR/test.c"
-        # Verify Selected Clang can Produce an AArch64 Object File
+          
+        # Verify the Selected Clang can Produce an AArch64 Object File
         if "$CLANGFULLPATH" \
-          -target aarch64-linux-gnu \
+          --target=aarch64-linux-gnu \
+          -O2 \
           -c "$TESTDIR/test.c" \
           -o "$TESTDIR/test.o"; then
           echo "└─ [Info] 📌 Clang AArch64 Compilation Passed"
@@ -387,14 +491,16 @@ runs:
           echo "└─ [Warn] ⚠️ Clang AArch64 Compilation Failed"
           exit 1
         fi
-      
+        
+        # A Zero Byte Object File Means the Compiler Silently Failed
         [[ -s "$TESTDIR/test.o" ]] || {
           echo "└─ [Warn] ⚠️ Clang Produced an Empty Object File"
           exit 1
         }
-        echo "└─ [Info] 🧪 Testing Bindgen + Lib Clang"
+
         if [[ "${ENABLERUSTC:-false}" == "true" ]]; then
-          # Create Minimal Source Header For Bindgen Integration Test
+          echo "└─ [Info] 🧪 Testing Bindgen + Lib Clang"
+          # Create a Minimal Header For the Bindgen Integration Test
           printf '%s\n' \
             '#define TEST_VALUE 42' \
             '' \
@@ -402,24 +508,36 @@ runs:
             '  int value;' \
             '};' \
             > "$TESTDIR/test.h"
+            
           # Generate Rust Bindings to Verify that Bindgen can Communicate with Lib Clang
+          # Arguments After the Double Dash are Passed Through to Clang
           if LIBCLANG_PATH="${LIBCLANG_PATH:-}" \
             "$BINDGEN" "$TESTDIR/test.h" \
-            --output "$TESTDIR/bindings.rs"; then
+            --output "$TESTDIR/bindings.rs" \
+            -- --target=aarch64-linux-gnu; then
             echo "└─ [Info] 📌 Bindgen + Lib Clang Passed"
           else
             echo "└─ [Warn] ⚠️ Bindgen + Lib Clang Failed"
             exit 1
           fi
-      
+          
           [[ -s "$TESTDIR/bindings.rs" ]] || {
             echo "└─ [Warn] ⚠️ Bindgen Produced an Empty Bindings File"
             exit 1
           }
+          
+          # Generated Bindings must Contain the Struct From the Header
+          grep -q 'test_struct' "$TESTDIR/bindings.rs" || {
+            echo "└─ [Warn] ⚠️ Bindings are Missing the Expected Struct"
+            exit 1
+          }
+
           echo "└─ [Info] 🧪 Testing Rust Compiler"
-          # Compile Generated Bindings to Verify Selected Rust Compiler can Consume them
+          # Compile the Generated Bindings to Verify the Selected Rust Compiler can Consume them
           if "$RUSTCPATH" \
+            --edition 2021 \
             --crate-type lib \
+            --crate-name bindings \
             "$TESTDIR/bindings.rs" \
             -o "$TESTDIR/libbindings.rlib"; then
             echo "└─ [Info] 📌 Rust Binding Compilation Passed"
@@ -427,14 +545,18 @@ runs:
             echo "└─ [Warn] ⚠️ Rust Binding Compilation Failed"
             exit 1
           fi
-      
+          
           [[ -s "$TESTDIR/libbindings.rlib" ]] || {
             echo "└─ [Warn] ⚠️ Rust Compiler Produced an Empty Library"
             exit 1
           }
+          
         else
           echo "└─ [Info] ℹ️ Rust / Bindgen Integration : Disabled"
         fi
+
+        # Remove Test Artifacts, they are Not Needed After Verification
+        rm -rf "$TESTDIR"
 
         echo "└─ [Info] 📋 Integration Test Summary"
         echo "└─ [Info] Clang AArch64 : Passed"
