@@ -1,50 +1,70 @@
 name: 📌 Kernel Version, GLIBC Compatibility and Suffix Setup
-description: Detect Kernel and Android Versions, Apply GLIBC 2.38 Compatibility Fixes, Export Version Outputs, and Configure Kernel Local Version Suffix
+description: Detect Kernel and Android Versions, Configure Kernel Local Version Suffix, Apply GLIBC 2.38 Compatibility Fixes, and Export Version Outputs
+# Expected Environment (Set by the Calling Workflow Before this Action Runs):
+#   WORKDIR             - Root of the Kernel Workspace (Git Repository)
+#   KERNELPLATFORM      - Kernel Platform Directory
+#   COMMONKERNELFOLDER  - Common Kernel Source (Contains Makefile)
+#   MSMKERNELFOLDER     - (Optional) MSM-Kernel Source
+#   KERNELREPOSITORY    - (Optional) Used Only For the ACK SHA Fallback
 inputs:
   SUBLEVEL:
+    description: Optional Custom Sublevel Written into the Common Kernel Makefile
     required: false
     default: ""
   SUFFIX:
+    description: Optional Custom Local Version Suffix (Letters, Digits Only) Random if Empty
     required: false
     default: ""
 outputs:
   androidversion:
-    description: Detected Android kernel module version
+    description: Detected Android Kernel Module Version
     value: ${{ steps.kernel-version-setup.outputs.androidversion }}
   kernelversion:
-    description: Detected kernel branch version
+    description: Detected Kernel Branch Version
     value: ${{ steps.kernel-version-setup.outputs.kernelversion }}
+  sublevel:
+    description: Final Kernel Sublevel
+    value: ${{ steps.kernel-version-setup.outputs.sublevel }}
   fullversion:
-    description: Final kernel version
+    description: Final Kernel Version
     value: ${{ steps.kernel-version-setup.outputs.fullversion }}
   suffix:
-    description: Final kernel version suffix
+    description: Final Kernel Version Suffix (Custom or Auto-Generated)
     value: ${{ steps.configure-kernel-suffix.outputs.suffix }}
+  localversion:
+    description: Full Local Version String
+    value: ${{ steps.configure-kernel-suffix.outputs.localversion }}
 runs:
   using: composite
   steps:
+    # Step 1: Detect Android / Kernel Versions, Optionally Override Sublevel
     - name: 📌 Kernel Version Setup
       id: kernel-version-setup
       shell: bash
-      # Import Environment Variables
+      # Inputs are passed through env (never interpolated into the script) to avoid shell injection
       env:
         SUBLVLINPUT: ${{ inputs.SUBLEVEL }}
-      # Enable Strict Bash Error Handling
       run: |
+        # Strict Mode: Exit on Error, Ynset Variables and Pipe Failures
         set -Eeuo pipefail
+        # Required Environment
         : "${KERNELPLATFORM:?directory is not set}"
         : "${COMMONKERNELFOLDER:?directory is not set}"
         COMMONMAKEFILE="${COMMONKERNELFOLDER}/Makefile"
+
         [[ -d "$KERNELPLATFORM" ]] || {
-          echo "⚠️ Kernel Platform Directory Not Found: $KERNELPLATFORM"
+          echo "⚠️ Kernel Platform Directory Not Found : $KERNELPLATFORM"
           exit 1
         }
+        
         [[ -f "$COMMONMAKEFILE" ]] || {
-          echo "⚠️ Kernel Makefile Not Found: $COMMONMAKEFILE"
+          echo "⚠️ Kernel Makefile Not Found : $COMMONMAKEFILE"
           exit 1
         }
-        echo "└─ 📂 Working Directory: $KERNELPLATFORM"
-        echo "└─ 📌 Using Makefile: $COMMONMAKEFILE"
+        
+        echo "└─ 📂 Working Directory : $KERNELPLATFORM"
+        echo "└─ 📌 Using Makefile    : $COMMONMAKEFILE"
+
         # Detect Android Kernel Module Branch
         KERNELMODULE=""
         for cfg in \
@@ -52,11 +72,13 @@ runs:
           "${COMMONKERNELFOLDER}/build.config.common"
         do
           [[ -f "$cfg" ]] || continue
+          # First Branch = Line; Strip CR (Windows Line Endings) and Quotes
           TMPBRANCH="$(
             sed -n 's/^BRANCH[[:space:]]*=[[:space:]]*//p' "$cfg" |
               head -n 1 |
-              tr -d '\r'
+              tr -d '\r"'"'"
           )"
+          
           if [[ -n "$TMPBRANCH" ]]; then
             KERNELMODULE="$TMPBRANCH"
             break
@@ -64,13 +86,14 @@ runs:
           
         done
 
-        # Fallback to ACK Metadata to Detect Kernel Module Branch
+        # Fallback: Derive the Branch From ACK Metadata
         if [[ -z "$KERNELMODULE" && -n "${KERNELREPOSITORY:-}" ]]; then
-          ACKSHA="${KERNELREPOSITORY}/android/ACK_SHA"
+          ACKSHA="${KERNELREPOSITORY}/android/ACK_SHA"         
+          # Relative Paths are Resolved Against the Kernel Platform Directory
           if [[ "$ACKSHA" != /* ]]; then
             ACKSHA="${KERNELPLATFORM}/${ACKSHA#./}"
           fi
-
+          
           if [[ -f "$ACKSHA" ]]; then
             KERNELMODULE="$(
               sed -n '2p' "$ACKSHA" |
@@ -79,21 +102,28 @@ runs:
           fi
         fi
 
-        # Parse Module Branch Information
-        if [[ "$KERNELMODULE" == *-* ]]; then
-          ANDROIDVERSION="${KERNELMODULE%-*}"
-          KERNELVERSION="${KERNELMODULE#*-}"
-          echo "└─ 🚀 Kernel Module    : $KERNELMODULE"
-          echo "└─ 📌 Android Version  : $ANDROIDVERSION"
-          echo "└─ 📌 Kernel Branch    : $KERNELVERSION"
-        else
-          echo "└─ ⚠️ Unable to Detect Kernel Module"
-          KERNELMODULE="Unknown"
-          ANDROIDVERSION="Unknown"
-          KERNELVERSION="Unknown"
-        fi
+        # Parse '<AndroidNN>-<Major.Minor>'
+        # Regex is Used Instead of '%-*' so Branches with Date Suffixes
+        case "$KERNELMODULE" in
+          android[0-9]*-[0-9]*.[0-9]*)
+            ANDROIDVERSION="${KERNELMODULE%%-*}"   # Before the First '-'
+            KERNELVERSION="${KERNELMODULE#*-}"     # After the First '-'
+            KERNELVERSION="${KERNELVERSION%%-*}"   # Drop Any Date Suffix
+            echo "└─ [Info] 🚀 Kernel Module    : $KERNELMODULE"
+            echo "└─ [Info] 📌 Android Version  : $ANDROIDVERSION"
+            echo "└─ [Info] 📌 Kernel Branch    : $KERNELVERSION"
+            ;;
+   
+          *)
+            echo "└─ [Warn] ⚠️ Unable to Detect Kernel Module"
+            KERNELMODULE="Unknown"
+            ANDROIDVERSION="Unknown"
+            KERNELVERSION="Unknown"
+            ;;
+            
+        esac
 
-        # Read Kernel Version Components
+        # Read Version / Patch Level / Sublevel From the Makefile
         readmakevalue() {
           awk -F'=' -v key="$1" '
             $1 ~ "^[[:space:]]*" key "[[:space:]]*$" {
@@ -103,6 +133,7 @@ runs:
             }
           ' "$COMMONMAKEFILE"
         }
+        
         VERSION="$(readmakevalue VERSION)"
         PATCHLEVEL="$(readmakevalue PATCHLEVEL)"
         ORIGINALSUBLEVEL="$(readmakevalue SUBLEVEL)"
@@ -110,70 +141,61 @@ runs:
         PATCHLEVEL="${PATCHLEVEL:-0}"
         ORIGINALSUBLEVEL="${ORIGINALSUBLEVEL:-0}"
         SUBLEVEL="$ORIGINALSUBLEVEL"
-        # Validate Original Kernel Version
+
+        # All Three Components must be Numeric
         for value in "$VERSION" "$PATCHLEVEL" "$ORIGINALSUBLEVEL"; do
           if [[ ! "$value" =~ ^[0-9]+$ ]]; then
-            echo "└─ ⚠️ Invalid Kernel Version Component: $value"
+            echo "└─ [Warn] ⚠️ Invalid Kernel Version Component: $value"
             exit 1
           fi
           
         done
 
         OGVERSION="${VERSION}.${PATCHLEVEL}.${ORIGINALSUBLEVEL}"
-        echo "└─ 📌 Kernel Version           : $VERSION.$PATCHLEVEL"
-        echo "└─ 📌 Kernel Sublevel          : $SUBLEVEL"
-        echo "└─ 📌 Original Kernel Version  : $OGVERSION"
-        # Apply Optional Sublevel Override        
+        echo "└─ [Info] 📌 Kernel Version           : $VERSION.$PATCHLEVEL"
+        echo "└─ [Info] 📌 Kernel Sublevel          : $SUBLEVEL"
+        echo "└─ [Info] 📌 Original Kernel Version  : $OGVERSION"
+
+        # Optional Sublevel Override
         if [[ -n "$SUBLVLINPUT" ]]; then
           if [[ ! "$SUBLVLINPUT" =~ ^[0-9]+$ ]]; then
-            echo "└─ ⚠️ Invalid Custom Sublevel: $SUBLVLINPUT"
+            echo "└─ [Warn] ⚠️ Invalid Custom Sublevel : $SUBLVLINPUT"
             exit 1
           fi
-
+          
           sed -i \
             "s/^\([[:space:]]*SUBLEVEL[[:space:]]*=[[:space:]]*\).*/\1${SUBLVLINPUT}/" \
             "$COMMONMAKEFILE"
           SUBLEVEL="$SUBLVLINPUT"
-          echo "└─ 📌 Kernel Sublevel Updated : $SUBLEVEL"
+          echo "└─ [Info] 📌 Kernel Sublevel Updated : $SUBLEVEL"
         else
-          echo "└─ 📌 No Custom Sublevel Provided"
+          echo "└─ [Info] 📌 No Custom Sublevel Provided"
         fi
 
-        # Read the Final Version From Makefile
+        # Re-Read the Final Version From the Makefile (Source of Truth)
         NEWVERSION="$(
           awk -F'=' '
-            /^[[:space:]]*VERSION[[:space:]]*=/ {
-              gsub(/[[:space:]]/, "", $2)
-              v=$2
-            }
-            /^[[:space:]]*PATCHLEVEL[[:space:]]*=/ {
-              gsub(/[[:space:]]/, "", $2)
-              p=$2
-            }
-            /^[[:space:]]*SUBLEVEL[[:space:]]*=/ {
-              gsub(/[[:space:]]/, "", $2)
-              s=$2
-            }
-            END {
-              if (v != "" && p != "" && s != "")
-                print v "." p "." s
-            }
+            /^[[:space:]]*VERSION[[:space:]]*=/    { gsub(/[[:space:]]/, "", $2); v=$2 }
+            /^[[:space:]]*PATCHLEVEL[[:space:]]*=/ { gsub(/[[:space:]]/, "", $2); p=$2 }
+            /^[[:space:]]*SUBLEVEL[[:space:]]*=/   { gsub(/[[:space:]]/, "", $2); s=$2 }
+            END { if (v != "" && p != "" && s != "") print v "." p "." s }
           ' "$COMMONMAKEFILE"
         )"
+        
         if [[ ! "$NEWVERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-          echo "└─ ⚠️ Unable to Determine Final Kernel Version"
+          echo "└─ [Warn] ⚠️ Unable to Determine Final Kernel Version"
           exit 1
         fi
 
         SUBLEVEL="${NEWVERSION##*.}"
-        echo "└─ 📌 Final Kernel Version     : $NEWVERSION"
+        echo "└─ [Info] 📌 Final Kernel Version     : $NEWVERSION"
         if [[ "$OGVERSION" != "$NEWVERSION" ]]; then
-          echo "└─ ⚙️ Kernel Version Modified: $OGVERSION → → → $NEWVERSION"
+          echo "└─ [Info] ⚙️ Kernel Version Modified : $OGVERSION → → → $NEWVERSION"
         else
-          echo "└─ ⚙️ Kernel Version Unchanged"
+          echo "└─ [Info] ⚙️ Kernel Version Unchanged"
         fi
 
-        # Export Shared Build Variables
+        # Export Variables For Later Steps in the Job
         {
           echo "SUBLEVEL=$SUBLEVEL"
           echo "KERNELMODULE=$KERNELMODULE"
@@ -186,6 +208,7 @@ runs:
           echo "KSHORTVERSION=${NEWVERSION%.*}"
           echo "KSHORTPATCHVERSION=$NEWVERSION"
         } >> "$GITHUB_ENV"
+
         # Export Action Outputs
         {
           echo "androidversion=$ANDROIDVERSION"
@@ -193,304 +216,264 @@ runs:
           echo "sublevel=$SUBLEVEL"
           echo "fullversion=$NEWVERSION"
         } >> "$GITHUB_OUTPUT"
+   
         echo "└─ 🎉 Kernel Version Setup Complete"
 
+    # Step 2: Inject Custom / Automatic Local Version Suffix into Set Local Version
+    # (ID Added: the `Suffix` Output Previously Pointed at a Non-Existent Step)
     - name: 🏷️ Configure Kernel Version Suffix
+      id: configure-kernel-suffix
       shell: bash
-      # Export Composite Action Input
       env:
         SUFFIX: ${{ inputs.SUFFIX }}
-      # Enable Strict Bash Error Handling
       run: |
         set -Eeuo pipefail
         : "${WORKDIR:?directory is not set}"
         : "${KERNELPLATFORM:?directory is not set}"
         : "${COMMONKERNELFOLDER:?directory is not set}"
         : "${ANDROIDVERSION:?android version is not set}"
-        # Navigate to Kernel Workspace
         cd "$WORKDIR"
-        # Android Version Is Already Determined by Kernel Version Setup
-        echo "└─ 🔧 Configuring Kernel Version Suffix..."
-        echo "└─ 📌 Android Version: ${ANDROIDVERSION}"
-        # Define Supported 'Set Local Version' Scripts
+        echo "└─ [Info] 🔧 Configuring Kernel Version Suffix..."
+        echo "└─ [Info] 📌 Android Version : ${ANDROIDVERSION}"
+
+        # Set Local Version Scripts to Patch; MSMKERNELFOLDER may be Unset
+        # (with `Set -U` a Bare Reference would Abort), so Default to Empty
         FILES=(
           "${COMMONKERNELFOLDER}/scripts/setlocalversion"
-          "${MSMKERNELFOLDER}/scripts/setlocalversion"
+          "${MSMKERNELFOLDER:+${MSMKERNELFOLDER}/scripts/setlocalversion}"
           "${KERNELPLATFORM}/external/dtc/scripts/setlocalversion"
         )
+
         # Resolve Custom or Automatic Suffix
         if [[ -n "$SUFFIX" ]]; then
-          # Custom Suffix Mode
           SUFFIXMODE="Custom"
-          echo "└─ 🚀 Custom Kernel Suffix Detected"
-          echo "└─ 📌 Suffix : ${SUFFIX}"
-          # Build Final Kernel Local Version
-          FINALSUFFIX="-${ANDROIDVERSION}-${SUFFIX}-4k"
-          echo "└─ 📌 Final Local Version : ${FINALSUFFIX}"          
-          # Track Injection Status
-          INJECTIONSUCCESS=true
-          # Process All Supported 'Set Local Version' Scripts
-          for path in "${FILES[@]}"; do
-            # Skip Missing 'Set Local Version' Scripts
-            [[ -f "$path" ]] || continue
-            echo "└─ 📂 Processing  : ${path}"
-            # Ensure Script Remains Executable
-            chmod +x "$path"
-            # Remove Existing Dirty Tags
-            sed -i 's/ -dirty//g' "$path"
-            # Remove Dirty Tags From Dynamically Generated Res Values
-            if ! grep -q 'res=$(echo "$res" | sed' "$path"; then
-              sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' "$path"
-            fi
-
-            # Detect 'Set Local Version' Scripts Format
-            if grep -q 'KERNELVERSION.*scm_version' "$path"; then
-              # New Format : Replace SCM Version Output Directly
-              echo "└─ 📌 New 'Set Local Version' Scripts Format Detected"
-              if ! sed -i \
-                "s|echo \"\${KERNELVERSION}.*scm_version}\"|echo \"\${KERNELVERSION}-${ANDROIDVERSION}-${SUFFIX}-4k\"|" \
-                "$path"; then
-                echo "└─ ⚠️ Failed to Modify : ${path}"
-                INJECTIONSUCCESS=false
-                break
-              fi              
-            
-            elif grep -q 'echo "\$res"' "$path"; then
-              # Inject Before the Final Result is Printed
-              # Old Format : Use Static Res Value
-              echo "└─ 📌 Old 'Set Local Version' Scripts Format Detected"
-              echo "└─ 📌 Using Static Res Value"
-              if ! sed -i \
-                "s/^res=.*/res=\"-${ANDROIDVERSION}-${SUFFIX}-4k\"/" \
-                "$path"; then
-                echo "└─ ⚠️ Failed to Modify : ${path}"
-                INJECTIONSUCCESS=false
-                break
-              fi              
-            
-            else
-              # Standard Format: Dynamically Inject Suffix
-              echo "🛠️ Standard 'Set Local Version' Scripts Format Detected"
-              # Warn About Bazel Version Handling
-              if [[ -f kernel_platform/build_with_bazel.py ]]; then
-                echo "└─ ⚠️ Bazel Build Detected"
-                echo "└─ 📌 Special Characters in Suffix may Require Adjustment"
-              fi
-      
-              # Inject Custom Suffix Before First Echo 'Res'
-              if ! tac "$path" |
-                sed \
-                  "0,/echo \"\\\$res\"/s//res=\\\$(echo \\\$res | cut -d- -f1-2)-${SUFFIX}-4k; echo \"\\\$res\";/" \
-                | tac > "${path}.tmp"; then
-                echo "└─ ⚠️ Failed to Inject Suffix : ${path}"
-                rm -f "${path}.tmp"
-                INJECTIONSUCCESS=false
-                break
-              fi
-           
-              # Replace Original Script
-              mv "${path}.tmp" "$path"
-            fi
-     
-            # Restore Executable Permission
-            chmod +x "$path"
-            echo "└─ 🎉 Finished : ${path}"
-            
-          done
-   
-          # Handle Custom Suffix Injection Result
-          if [[ "$INJECTIONSUCCESS" == "true" ]]; then
-            echo "└─ 🎉 Custom Kernel Suffix Injection Successful"
-            echo "└─ 📌 Local Version : ${FINALSUFFIX}"
-          else
-            # Custom Injection Failed — Use Environment Fallback
-            echo "└─ ⚠️ Custom Kernel Suffix Injection Failed"
-            echo "└─ 🔄 Activating Local Version Fallback"
-            {
-              echo "LOCALVERSION=${FINALSUFFIX}"
-              echo "KBUILDVERSION=${FINALSUFFIX}"
-            } >> "$GITHUB_ENV"
-            echo "└─ 🎉 Local Version Fallback Enabled"
-            echo "└─ 📌 LOCALVERSION=${FINALSUFFIX}"
-            echo "└─ 📌 KBUILDVERSION=${FINALSUFFIX}"
+          echo "└─ [Info] 🚀 Custom Kernel Suffix Detected"
+          # The suffix is embedded in sed expressions, so restrict the charset
+          if [[ ! "$SUFFIX" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "└─ [Warn] ⚠️ Invalid Suffix (allowed: A-Z a-z 0-9 . _ + -): $SUFFIX"
+            exit 1
           fi
-        else
-          # Automatic Suffix Mode
-          SUFFIXMODE="Automatic"
-          echo "└─ 🎲 No Custom Kernel Suffix Provided"
-          echo "└─ 🚀 Generating Random Kernel Suffix..."
-          # Generate Random Kernel Suffix
-          RANDOMDIGIT=$((RANDOM % 10))
-          RANDOMHASH="$(head -c 7 /dev/urandom | xxd -p)"
-          AUTOSUFFIX="${RANDOMDIGIT}-g${RANDOMHASH}"
-          SUFFIX="$AUTOSUFFIX"
-          FINALSUFFIX="-${ANDROIDVERSION}-${AUTOSUFFIX}-4k"
-          echo "└─ 🧾 Generated Suffix     : ${AUTOSUFFIX}"
-          echo "└─ 📌 Final Local Version  : ${FINALSUFFIX}"
-          # Process All Supported 'Set Local Version' Scripts
-          for path in "${FILES[@]}"; do
-            # Skip Missing 'Set Local Version' Scripts
-            [[ -f "$path" ]] || continue
-            echo "└─ 📂 Processing : ${path}"
-            # Ensure Script Remains Executable
-            chmod +x "$path"
-            # Remove Existing Dirty Markers
-            sed -i 's/ -dirty//g' "$path"
-            # Prevent Duplicate Automatic Injection
-            if grep -q "Kernel Auto Suffix Injection" "$path"; then
-              echo "└─ ℹ️ Auto Suffix Injection Already Present"
-              echo "└─ ⏭️ Skipping : ${path}"
-              continue
-            fi
-
-            # Append Automatic Suffix Logic
-            printf '%s\n' \
-              '' \
-              '# Kernel Auto Suffix Injection' \
-              'if [ -n "$res" ]; then' \
-              '  case "$res" in' \
-              "    *\"-${AUTOSUFFIX}\"*)" \
-              '      ;;' \
-              '    *)' \
-              "      res=\"\$res-${ANDROIDVERSION}-${AUTOSUFFIX}-4k\"" \
-              '      ;;' \
-              '  esac' \
-              'fi' >> "$path"
-            # Restore Executable Permission
-            chmod +x "$path"
-            echo "└─ 🎉 Auto Suffix Injection Applied"
-            
-          done
           
+        else
+          SUFFIXMODE="Automatic"
+          echo "└─ [Info] 🎲 No Custom Kernel Suffix Provided"
+          echo "└─ [Info] 🚀 Generating Random Kernel Suffix..."
+          RANDOMDIGIT=$((RANDOM % 10))
+          # OD Instead of XXD: OD is Always Available in Coreutils
+          RANDOMHASH="$(head -c 7 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          SUFFIX="${RANDOMDIGIT}-g${RANDOMHASH}"
         fi
 
-        echo "⚙️ Checking Kernel Version Changes..."
-        # Stage All Modified Files
-        git add -A
-        # Commit Only When Changes Exist
-        if git diff --cached --quiet; then
-          echo "└─ ℹ️ No Kernel Version Changes Detected"
-        else
-          if [[ "$SUFFIXMODE" == "Custom" ]]; then
-            git commit \
-              -m "└─ 🎉 Inject Custom Kernel Version Suffix"
-          else
-            git commit \
-              -m "└─ 🎉 Apply Auto-Generated Kernel Suffix"
+        FINALSUFFIX="-${ANDROIDVERSION}-${SUFFIX}-4k"
+        echo "└─ [Info] 📌 Suffix              : ${SUFFIX}"
+        echo "└─ [Info] 📌 Final Local Version : ${FINALSUFFIX}"
+
+        # Patch One Set Local Version Script (Supports 3 Known Formats)
+        # Returns Non-Zero When the Patch could Not be Applied / Verified
+        inject_suffix() {
+          local path="$1"
+          chmod +x "$path"
+          # Never Report the Tree as Dirty
+          sed -i 's/ -dirty//g' "$path"
+          
+          # Also Strip Dirty From Dynamically Generated Res Values (Once)
+          if ! grep -q 'res=$(echo "$res" | sed' "$path"; then
+            sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' "$path"
           fi
 
-          echo "└─ 🎉 Kernel Version Changes Committed Successfully"
+          if grep -q 'KERNELVERSION.*scm_version' "$path"; then
+            # New Format: Replace the SCM Version Echo Directly
+            echo "└─ [Info] 📌 New 'Set Local Version' Scripts Format Detected"
+            sed -i \
+              "s|echo \"\${KERNELVERSION}.*scm_version}\"|echo \"\${KERNELVERSION}-${ANDROIDVERSION}-${SUFFIX}-4k\"|" \
+              "$path" || return 1
+
+          elif grep -q 'echo "\$res"' "$path" && grep -q '^res=' "$path"; then
+            # Old Format: Static Res Value
+            echo "└─ [Info] 📌 Old 'Set Local Version' Scripts Format Detected"
+            sed -i "s/^res=.*/res=\"-${ANDROIDVERSION}-${SUFFIX}-4k\"/" "$path" || return 1
+
+          else
+            # Standard Format: Inject Before the Last `Echo "Res"`
+            echo "└─ [Info] 🛠️ Standard 'Set Local Version' Scripts Format Detected"
+            if [[ -f "${KERNELPLATFORM}/build_with_bazel.py" ]]; then
+              echo "└─ [Warn] ⚠️ Bazel Build Detected"
+              echo "└─ [Info] 📌 Special Characters in Suffix may Require Adjustment"
+            fi
+            
+            # Reverse File so it Matches the Last Occurrence, then Reverse Back
+            if ! tac "$path" |
+              sed \
+                "0,/echo \"\\\$res\"/s//res=\\\$(echo \\\$res | cut -d- -f1-2)-${SUFFIX}-4k; echo \"\\\$res\";/" \
+              | tac > "${path}.tmp"; then
+              rm -f "${path}.tmp"
+              return 1
+            fi
+            
+            mv "${path}.tmp" "$path"
+          fi
+
+          chmod +x "$path"
+          # Verify the Suffix Really Landed (Sed Silently No-Ops on No Match)
+          grep -qF -- "${SUFFIX}-4k" "$path"
+        }
+
+        INJECTIONSUCCESS=true
+        for path in "${FILES[@]}"; do
+          # Skip Unset Folders and Missing Scripts
+          [[ -n "$path" && -f "$path" ]] || continue
+          echo "└─ [Info] 📂 Processing  : ${path}"
+          if inject_suffix "$path"; then
+            echo "└─ [Info] 🎉 Finished : ${path}"
+          else
+            echo "└─ [Warn] ⚠️ Failed to Inject Suffix : ${path}"
+            INJECTIONSUCCESS=false
+            break
+          fi
+          
+        done
+
+        # Fallback: Force the Hersion through Environment Variables
+        if [[ "$INJECTIONSUCCESS" == "true" ]]; then
+          echo "└─ [Info] 🎉 Kernel Suffix Injection Successful"
+        else
+          echo "└─ [Info] 🔄 Activating Local Version Fallback"
+          {
+            echo "LOCALVERSION=${FINALSUFFIX}"
+            echo "KBUILDVERSION=${FINALSUFFIX}"
+          } >> "$GITHUB_ENV"
+          
+          echo "└─ [Info] 📌 LOCALVERSION=${FINALSUFFIX}"
         fi
 
+        # Commit Changes so the Tree State is Consistent
+        echo "[Info] ⚙️ Checking Kernel Version Changes..."
+        git add -A
+        if git diff --cached --quiet; then
+          echo "└─ [Info] ℹ️ No Kernel Version Changes Detected"
+        else
+          # Identity Passed Inline so the Commit Works on Clean Runners
+          git -c user.name="github-actions[bot]" \
+              -c user.email="github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Apply ${SUFFIXMODE} Kernel Version Suffix"
+          echo "└─ [Info] 🎉 Kernel Version Changes Committed Successfully"
+        fi
+
+        # Action Outputs
+        {
+          echo "suffix=${SUFFIX}"
+          echo "localversion=${FINALSUFFIX}"
+        } >> "$GITHUB_OUTPUT"
+
         echo "------------------------------"
-        echo "└─ 🎉 Kernel Version Suffix Configuration Complete"
-        echo "------------------------------"
-        echo "└─ 📌 Mode          : ${SUFFIXMODE}"
-        echo "└─ 📌 Android       : ${ANDROIDVERSION}"
-        echo "└─ 📌 Suffix        : ${SUFFIX}"
-        echo "└─ 📌 Local Version : ${FINALSUFFIX}"
+        echo "└─ [Info] 🎉 Kernel Version Suffix Configuration Complete"
+        echo "└─ [Info] 📌 Mode          : ${SUFFIXMODE}"
+        echo "└─ [Info] 📌 Android       : ${ANDROIDVERSION}"
+        echo "└─ [Info] 📌 Suffix        : ${SUFFIX}"
+        echo "└─ [Info] 📌 Local Version : ${FINALSUFFIX}"
         echo "------------------------------"
 
-    # Apply GLIBC 2.38 Compatibility Fixes For Older Kernel Versions
+    # Step 3: Patch Old Kernels so Host Tools Build with GLIBC >= 2.38
+    # (Runs After the Suffix Commit, so these Edits Stay Uncommitted)
     - name: 🩹 GLIBC 2.38 Compatibility Fixes
       shell: bash
+      # COMMONKERNELFOLDER Already Comes From Environment; Only Step Outputs are Needed here
       env:
-        COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
         ANDROIDVERSION: ${{ steps.kernel-version-setup.outputs.androidversion }}
         KERNELVERSION: ${{ steps.kernel-version-setup.outputs.kernelversion }}
         SUBLEVEL: ${{ steps.kernel-version-setup.outputs.sublevel }}
-      # Enable Strict Bash Error Handling
       run: |
         set -Eeuo pipefail
-        # Navigate to Common Kernel Source Directory
+        : "${COMMONKERNELFOLDER:?directory is not set}"
+        # Sublevel is Used in Numeric Tests Below
+        if [[ ! "$SUBLEVEL" =~ ^[0-9]+$ ]]; then
+          echo "└─ [Warn] ⚠️ Invalid Sublevel: '$SUBLEVEL'"
+          exit 1
+        fi
+
         cd "$COMMONKERNELFOLDER"
-        # Display Detected Kernel Information
-        echo "└─ 🩹 Checking GLIBC 2.38 Compatibility..."
-        echo "└─ 📱 Android Version : $ANDROIDVERSION"
-        echo "└─ 🐧 Kernel Version  : $KERNELVERSION"
-        echo "└─ 📌 Kernel Sublevel : $SUBLEVEL"
-        # Determine Whether Kernel Requires GLIBC Compatibility Fixes
+        echo "└─ [Info] 🩹 Checking GLIBC 2.38 Compatibility..."
+        echo "└─ [Info] 📱 Android Version : $ANDROIDVERSION"
+        echo "└─ [Info] 🐧 Kernel Version  : $KERNELVERSION"
+        echo "└─ [Info] 📌 Kernel Sublevel : $SUBLEVEL"
+
+        # Only these Kernel Ranges Need the Fixes
         GLIBCNEEDSFIX=false
         if [[ "$ANDROIDVERSION" == "android13" && "$KERNELVERSION" == "5.10" && "$SUBLEVEL" -le 186 ]] ||
            [[ "$ANDROIDVERSION" == "android13" && "$KERNELVERSION" == "5.15" && "$SUBLEVEL" -le 119 ]] ||
-           [[ "$ANDROIDVERSION" == "android14" && "$KERNELVERSION" == "6.1" && "$SUBLEVEL" -le 43 ]]; then
+           [[ "$ANDROIDVERSION" == "android14" && "$KERNELVERSION" == "6.1"  && "$SUBLEVEL" -le 43  ]]; then
           GLIBCNEEDSFIX=true
         fi
 
-        # Skip Kernels That Do Not Require Compatibility Fixes
         if [[ "$GLIBCNEEDSFIX" != "true" ]]; then
-          echo "└─ ℹ️ Current Kernel Does Not Require GLIBC Compatibility Fixes"
-          echo "└─ ⏭️ Skipping..."
+          echo "└─ [Info] ℹ️ Current Kernel Does Not Require GLIBC Compatibility Fixes"
+          echo "└─ [Info] ⏭️ Skipping..."
           exit 0
         fi
 
-        # Detect Installed GLIBC Version
+        # Skip When Host GLIBC is Older than 2.38
         GLIBCVERSION="$(getconf GNU_LIBC_VERSION | awk '{print $2}')"
-        echo "└─ 📦 Installed GLIBC : $GLIBCVERSION"
-        # Check Whether Installed GLIBC Version is 2.38 or Newer
+        echo "└─ [Info] 📦 Installed GLIBC : $GLIBCVERSION"
+        # Sort -V Puts the Smaller Version First; if that is Not 2.38, Host is Older
         if [[ "$(printf '%s\n' "2.38" "$GLIBCVERSION" | sort -V | head -n1)" != "2.38" ]]; then
-          echo "└─ ℹ️ GLIBC Version Below 2.38"
-          echo "└─ ⏭️ Compatibility Fix Not Required..."
+          echo "└─ [Info] ℹ️ GLIBC Version Below 2.38"
+          echo "└─ [Info] ⏭️ Compatibility Fix Not Required..."
           exit 0
         fi
 
-        # Apply GLIBC 2.38 Compatibility Fixes
-        echo "└─ ⚙️ Applying GLIBC 2.38 Compatibility Fixes..."
-        # Fix BPF Resolve-BTFIDS Makefile Compatibility
+        echo "└─ [Info] ⚙️ Applying GLIBC 2.38 Compatibility Fixes..."
+        # Fix 1: Pass Extra CFLAGS to Lib Sub-Command in Resolve BTFIDS
         BPFMAKEFILE="tools/bpf/resolve_btfids/Makefile"
         if [[ -f "$BPFMAKEFILE" ]] &&
-           grep -Fq 'OUTPUT=$(abspath $(dir $@))/' "$BPFMAKEFILE"; then
+           grep -Fq 'OUTPUT=$(abspath $(dir $@))/' "$BPFMAKEFILE" &&
+           ! grep -Fq 'EXTRA_CFLAGS="$(CFLAGS)"' "$BPFMAKEFILE"; then   # Idempotency Guard
           sed -i \
             '/\$(Q)\$(MAKE) -C \$(SUBCMD_SRC) OUTPUT=\$(abspath \$(dir \$@))\/ \$(abspath \$@)/s//$(Q)$(MAKE) -C $(SUBCMD_SRC) EXTRA_CFLAGS="$(CFLAGS)" OUTPUT=$(abspath $(dir $@))\/ $(abspath $@)/' \
             "$BPFMAKEFILE" 2>/dev/null || true
-          echo "└─ 🎉 BPF Resolve-BTFIDS Compatibility Updated"
+          echo "└─ [Info] 🎉 BPF Resolve-BTFIDS Compatibility Updated"
         else
-          echo "└─ ℹ️ BPF Resolve-BTFIDS Compatibility Already Applied or Not Required"
+          echo "└─ [Info] ℹ️ BPF Resolve-BTFIDS Compatibility Already Applied or Not Required"
         fi
 
-        # Fix C99 For-Loop Variable Declarations in Kernel 5.10 and 5.15
+        # Fix 2: Remove C99 `For (Int i...)` Loops (5.10 / 5.15 Only)
         if [[ "$KERNELVERSION" == "5.10" || "$KERNELVERSION" == "5.15" ]]; then
           PARSEOPTIONS="tools/lib/subcmd/parse-options.c"
-          # Check Whether Parse-Options Source Exists
           if [[ -f "$PARSEOPTIONS" ]]; then
-            # Declare Loop Variable Before the First C99 For-Loop
+            # Declare `Int i;` Once After `Char *BUF = NULL`
             if grep -Fq 'char *buf = NULL;' "$PARSEOPTIONS" &&
                ! grep -Fq 'for (i = 0; subcommands[i]; i++)' "$PARSEOPTIONS" &&
                ! grep -Eq '^[[:space:]]*int i;[[:space:]]*$' "$PARSEOPTIONS"; then
-              sed -i '/char \*buf = NULL;/a int i;' \
-                "$PARSEOPTIONS" 2>/dev/null || true
-              echo "└─ 🎉 First Loop Variable Declaration Added"
+              sed -i '/char \*buf = NULL;/a int i;' "$PARSEOPTIONS" 2>/dev/null || true
+              echo "└─ [Info] 🎉 First Loop Variable Declaration Added"
             fi
 
-            # Replace First C99 For-Loop Variable Declaration
+            # Convert the First C99 Loop to Use the Pre-Declared Variable
             if grep -Fq 'for (int i = 0; subcommands[i]; i++) {' "$PARSEOPTIONS"; then
               sed -i \
                 's/for (int i = 0; subcommands\[i\]; i++) {/for (i = 0; subcommands[i]; i++) {/' \
                 "$PARSEOPTIONS" 2>/dev/null || true
-              echo "└─ 🎉 First C99 For-Loop Declaration Replaced"
+              echo "└─ [Info] 🎉 First C99 For-Loop Declaration Replaced"
             fi
 
-            # Declare Loop Variable Inside Sub-Commands Condition
+            # Declare `Int i;` Inside the `if (Sub-Commands)` Block
             if grep -Fq 'if (subcommands) {' "$PARSEOPTIONS" &&
                ! grep -A1 -F 'if (subcommands) {' "$PARSEOPTIONS" |
                  grep -Eq '^[[:space:]]*int i;[[:space:]]*$'; then
-              sed -i '/if (subcommands) {/a int i;' \
-                "$PARSEOPTIONS" 2>/dev/null || true
-              echo "└─ 🎉 Sub-Commands Loop Variable Declared"
+              sed -i '/if (subcommands) {/a int i;' "$PARSEOPTIONS" 2>/dev/null || true
+              echo "└─ [Info] 🎉 Sub-Commands Loop Variable Declared"
             fi
 
-            # Replace Remaining C99 For-Loop Variable Declaration
+            # Convert Any Remaining C99 Loops
             if grep -Fq 'for (int i = 0; subcommands[i]; i++)' "$PARSEOPTIONS"; then
               sed -i \
                 's/for (int i = 0; subcommands\[i\]; i++)/for (i = 0; subcommands[i]; i++)/' \
                 "$PARSEOPTIONS" 2>/dev/null || true
-              echo "└─ 🎉 Remaining C99 For-Loop Declaration Replaced"
+              echo "└─ [Info] 🎉 Remaining C99 For-Loop Declaration Replaced"
             fi
-
+            
           else
-            echo "└─ ⚠️ Parse-Options Source Not Found : $PARSEOPTIONS"
+            echo "└─ [Warn] ⚠️ Parse-Options Source Not Found : $PARSEOPTIONS"
           fi
         fi
 
-        # Confirm GLIBC 2.38 Compatibility Fixes
-        echo "└─ 🎉 GLIBC 2.38 Compatibility Fixes Applied"
+        echo "└─ [Success] 🎉 GLIBC 2.38 Compatibility Fixes Applied"
