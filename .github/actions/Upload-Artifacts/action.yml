@@ -1,154 +1,214 @@
 # Kernel Artifact Upload Composite Action
+# Uploads:
+#   1. Flashable AnyKernel3 Package  -> Workflow Artifact
+#   2. NoMount Userspace Module      -> Workflow Artifact (Optional)
+#   3. Compiler Cache Tarball        -> GitHub Release Asset (Optional)
+# Caller Requirements:
+#   - Permissions: Contents: Write   (Needed For the Release Upload)
+#   - AnyKernel3 Exists in the Workspace Root
+#   - Tag Input, or the CPU Environment Variable, When Saving CCache
 name: 📤 Upload Kernel Artifacts
 description: Upload Flashable Kernel, NoMount Userspace and Compiler Cache Artifacts
-# Define Inputs Required by Composite Action
 inputs:
-  # Define Complete Kernel Version
   FULLVERSION:
     description: Complete Kernel Version
     required: true
-  # Define Root Engine Version
   KSUVERSION:
     description: Root Engine Version
     required: true
-  # Define Kernel Configuration
   FILE:
     description: Kernel Configuration
     required: true
-  # Define Kernel Build Suffix
   SUFFIX:
     description: Kernel Build Suffix
     required: true
-  # Define NoMount Configuration
   NOMOUNT:
-    description: NoMount Configuration
+    description: NoMount Configuration (Disabled, NoMount or NoMount-Dev)
     required: false
     default: Disabled
-  # Define NoMount Userspace ZIP Path
   NOMOUNTZIP:
-    description: NoMount Userspace Module ZIP Path
+    description: NoMount Module ZIP Path; Empty Yses Kernel Workspace Output
     required: false
     default: ''
-  # Define NoMount Repository Commit
   NOMOUNTSHA:
-    description: NoMount Commit SHA
+    description: NoMount Commit SHA (Shown in the Job Summary)
     required: false
     default: ''
-  # Define CCache Save Status
   CCACHESAVE:
-    description: Whether CCache Should Be Saved
+    description: Set to 'TRUE' to Save CCache
     required: false
     default: 'false'
-  # Define CCache Tarball Path
   TAR:
-    description: CCache Tarball
+    description: CCache Tarball Path
     required: false
     default: ''
+  TAG:
+    description: CCache Release Tag; Empty Uses CPU Environment Variable
+    required: false
+    default: ''
+  RETENTION:
+    description: Artifact Retention in Days
+    required: false
+    default: '7'
 runs:
   using: composite
   steps:
-    # Upload Flashable Kernel Artifact
-    # Package AnyKernel3 Files For Kernel Installation
-    # Retain Uploaded Artifact For 7 Days
+    # GitHub does Not Enforce 'Required: True' For Composite Actions
+    # Fail Early Instead of Creating Badly Named Artifacts
+    - name: 🔎 Validate Inputs
+      shell: bash
+      env:
+        FULLVERSION: ${{ inputs.FULLVERSION }}
+        KSUVERSION: ${{ inputs.KSUVERSION }}
+        FILE: ${{ inputs.FILE }}
+        SUFFIX: ${{ inputs.SUFFIX }}
+      run: |
+        set -Eeuo pipefail
+        for var in FULLVERSION KSUVERSION FILE SUFFIX; do
+          if [[ -z "${!var}" ]]; then
+            echo "::error::Required input $var is empty"
+            exit 1
+          fi
+          
+        done
+
+    # Hidden Files are Excluded by Default
     - name: 📤 Upload Flashable Kernel Artifact
       uses: actions/upload-artifact@v7
       with:
-        # Build Kernel Artifact Name
-        name: "${{ inputs.FULLVERSION }}-${{ inputs.KSUVERSION }}-${{ inputs.FILE }}-${{ inputs.SUFFIX }}"
-        # Upload Flashable Kernel Files
+        name: ${{ inputs.FULLVERSION }}-${{ inputs.KSUVERSION }}-${{ inputs.FILE }}-${{ inputs.SUFFIX }}
         path: ./AnyKernel3/*
-        # Retain Artifact For 7 Days
-        retention-days: 7
+        if-no-files-found: error
+        retention-days: ${{ inputs.RETENTION }}
 
-    # Upload NoMount Userspace Module ZIP
-    # Only Upload When NoMount or NoMount-Dev is Selected
+    # If No Files Found Only Fails When Nothing Matches, so Check
+    # ZIP and its Checksum Explicitly
+    - name: 🔐 Verify NoMount Checksum
+      if: ${{ inputs.NOMOUNT == 'NoMount' || inputs.NOMOUNT == 'NoMount-Dev' }}
+      shell: bash
+      env:
+        ZIPPATTERN: ${{ inputs.NOMOUNTZIP || format('{0}/kernel_workspace/output/NoMount-MetaModule-*.zip', github.workspace) }}
+      run: |
+        set -Eeuo pipefail
+        mapfile -t zips < <(compgen -G "$ZIPPATTERN" || true)
+        if (( ${#zips[@]} == 0 )); then
+          echo "::error::NoMount ZIP Not Found: $ZIPPATTERN"
+          exit 1
+        fi
+        
+        for zip in "${zips[@]}"; do
+          if [[ ! -f "$zip.sha256" ]]; then
+            echo "::error::Checksum File Missing : $zip.sha256"
+            exit 1
+          fi
+          
+          # Compare Hashes Only, so Paths Inside the SHA256 File Don't Matter
+          expected=$(awk 'NR==1 {print tolower($1)}' "$zip.sha256")
+          actual=$(sha256sum < "$zip" | awk '{print $1}')
+          if [[ "$expected" != "$actual" ]]; then
+            echo "::error::Checksum Mismatch : $zip"
+            exit 1
+          fi
+          
+          echo "└─ [Info] 🎉 Checksum Verified : $zip"
+          
+        done
+
+    # Full Build Identity in the Name Prevents Matrix Collisions
     - name: 📤 Upload NoMount Userspace
       if: ${{ inputs.NOMOUNT == 'NoMount' || inputs.NOMOUNT == 'NoMount-Dev' }}
       uses: actions/upload-artifact@v7
       with:
-        # Build NoMount Artifact Name
-        name: Package-NoMount-${{ inputs.FULLVERSION }}
-        # Upload Only Module ZIP and its SHA-256 Checksum
+        name: Package-NoMount-${{ inputs.FULLVERSION }}-${{ inputs.KSUVERSION }}-${{ inputs.FILE }}-${{ inputs.SUFFIX }}
         path: |
-          ${{ github.workspace }}/kernel_workspace/output/NoMount-MetaModule-*.zip
-          ${{ github.workspace }}/kernel_workspace/output/NoMount-MetaModule-*.zip.sha256
-        # Exclude Parent Directory Structure
-        include-hidden-files: true
+          ${{ inputs.NOMOUNTZIP || format('{0}/kernel_workspace/output/NoMount-MetaModule-*.zip', github.workspace) }}
+          ${{ format('{0}.sha256', inputs.NOMOUNTZIP || format('{0}/kernel_workspace/output/NoMount-MetaModule-*.zip', github.workspace)) }}
+        # The Files are Already ZIPs, so Skip Re-Compression
+        compression-level: 0
         if-no-files-found: error
-        retention-days: 7
+        retention-days: ${{ inputs.RETENTION }}
 
-    # Upload Compiler Cache Tarball
-    # Upload CCache Tarball to GitHub Release
+    # Release Assets Persist Beyond the Artifact Retention Period
     - name: 📤 Upload Compiler Cache Tarball
-      # Run Only When CCache Saving is Enabled and Tarball Path is Provided
       if: ${{ inputs.CCACHESAVE == 'true' && inputs.TAR != '' }}
       shell: bash
-      # Export and Import Required Environment Variables
       env:
-        OWNER: ${{ github.repository }}
+        REPO: ${{ github.repository }}
         GH_TOKEN: ${{ github.token }}
         TAR: ${{ inputs.TAR }}
-        TAG: ${{ env.CPU }}
-      # Enable Strict Bash Error Handling
+        TAG: ${{ inputs.TAG || env.CPU }}
       run: |
         set -Eeuo pipefail
-        # Validate Compiler Cache Tarball
-        echo "└─ 📦 CCache Tarball :"
-        echo "└─    $TAR"
-        # Check Whether Compiler Cache Tarball Exists
+        # A Missing Cache Should Not Fail a Successful Kernel Build
         if [[ ! -f "$TAR" ]]; then
-          # Report Missing CCache Tarball
-          echo "└─ ⚠️ CCache Tarball Not Found :"
-          echo "└─    $TAR"
-          echo "└─ ⏭️ Skipping Compiler Cache Tarball Upload..."
-        else
-          # Validate GitHub Release Tag
-          if [[ -z "$TAG" ]]; then
-            echo "└─ ⚠️ GitHub Release Tag is Empty"
+          echo "::warning::CCache Tarball Not Found, Skipping Upload : $TAR"
+          exit 0
+        fi
+        
+        if [[ -z "$TAG" ]]; then
+          echo "::error::Release Tag is Empty (Set Tag or  Environment CPU)"
+          exit 1
+        fi
+        
+        # Each Release Asset must be Smaller than 2 GiB
+        if (( $(stat -c %s "$TAR") >= 2147483648 )); then
+          echo "::warning::CCache Tarball is 2 GiB or Larger, Skipping Upload"
+          exit 0
+        fi
+        
+        ls -lh "$TAR"
+
+        TIMESTAMP=$(TZ='Asia/Manila' date '+%Y-%m-%d %H:%M:%S GMT+0800')
+        NOTES=$(printf '%s\n' \
+          "📦 Compiler Cache Tarball" \
+          "└─ [Info] 🏷️ Tag      : $TAG" \
+          "└─ [Info] 🤖 Workflow : $GITHUB_WORKFLOW" \
+          "└─ [Info] 📅 Updated  : $TIMESTAMP")
+
+        # Latest = False Keeps Cache Releases From Replacing your Real
+        # 'Latest' Release; Second Check Handles Parallel Jobs that
+        # Try to Create the Same Release at Once
+        if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+          echo "└─ [Info] 🚀 Creating GitHub Release : $TAG"
+          gh release create "$TAG" --repo "$REPO" --latest=false \
+            --title "CCache - $TAG" --notes "$NOTES" \
+            || gh release view "$TAG" --repo "$REPO" >/dev/null
+        fi
+
+        # Retry Temporary Network or API Failures
+        for attempt in 1 2 3; do
+          if gh release upload "$TAG" "$TAR" --repo "$REPO" --clobber; then
+            break
+          fi
+          
+          if (( attempt == 3 )); then
+            echo "::error::CCache Upload Failed After 3 Attempts"
             exit 1
           fi
+          
+          echo "└─ [Info] 🔁 Upload Failed, Retrying ($attempt/3)..."
+          sleep $(( attempt * 10 ))
+          
+        done
 
-          # Display Compiler Cache Tarball Details
-          echo "└─ 📌 Tarball Found :"
-          ls -lh "$TAR"
-          # Get Current Date and Time (UTC+8)
-          TIMESTAMP=$(TZ='Asia/Manila' date '+%Y-%m-%d %H:%M:%S GMT+0800')
-          # Check Whether GitHub Release Already Exists
-          echo "└─ 🔎 Checking GitHub Release :"
-          echo "└─    $TAG"
-          if ! gh release view "$TAG" --repo "$OWNER" >/dev/null 2>&1; then
-            # Report if Requested Release Does Not Exist
-            echo "└─ ⚠️ GitHub Release Not Found :"
-            echo "└─    $TAG"
-            # Create New GitHub Release For Detected CPU Tag
-            echo "└─ 🚀 Creating GitHub Release..."
-            gh release create "$TAG" \
-              --repo "$OWNER" \
-              --title "CCache - $TAG" \
-              --notes "$(cat <<EOF
-        📦 Compiler Cache Tarball
-        └─ 🏷️ Tag      : $TAG
-        └─ 🤖 Workflow : ${GITHUB_WORKFLOW}
-        └─ 📅 Updated  : ${TIMESTAMP}
-        EOF
-        )"
-            # Confirm Successful Release Creation
-            echo "└─ 🎉 GitHub Release Created Successfully"
-          else
-            # Reuse Existing Release if it Already Exists
-            echo "└─ 📌 GitHub Release Found : $TAG"
+        # Refresh the 'Updated' Time (Failure Here is Not Critical)
+        gh release edit "$TAG" --repo "$REPO" --notes "$NOTES" \
+          || echo "::warning::Could Not Update Release Notes"
+        echo "└─ [Info] 🎉 CCache Uploaded : $TAG ($TIMESTAMP)"
+
+    - name: 📝 Write Job Summary
+      shell: bash
+      env:
+        BUILD: ${{ inputs.FULLVERSION }}-${{ inputs.KSUVERSION }}-${{ inputs.FILE }}-${{ inputs.SUFFIX }}
+        NOMOUNT: ${{ inputs.NOMOUNT }}
+        NOMOUNTSHA: ${{ inputs.NOMOUNTSHA }}
+      run: |
+        {
+          echo "### 📤 Kernel Upload"
+          echo "└─ Build : \`$BUILD\`"
+          echo "└─ NoMount : $NOMOUNT"
+          if [[ -n "$NOMOUNTSHA" ]]; then
+            echo "└─ NoMount Commit : \`$NOMOUNTSHA\`"
           fi
-
-          # Upload Compiler Cache Tarball to GitHub Release
-          # Replace Existing Asset With the Same File Name if Present
-          echo "└─ 🚀 Uploading Compiler Cache Tarball..."
-          gh release upload \
-            "$TAG" \
-            "$TAR" \
-            --repo "$OWNER" \
-            --clobber
-          # Report Successful Compiler Cache Tarball Upload
-          echo "└─ 🎉 CCache Tarball Uploaded Successfully"
-          echo "└─ 📦 Release Tag : $TAG"
-          echo "└─ 🕒 Timestamp   : $TIMESTAMP"
-        fi
+          
+        } >> "$GITHUB_STEP_SUMMARY"
