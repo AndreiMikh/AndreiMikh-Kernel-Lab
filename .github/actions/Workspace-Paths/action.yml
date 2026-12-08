@@ -1,5 +1,12 @@
 # Workspace Paths Configuration Composite Action
 # Configure and Validate All Required directories For Android Kernel Build Environment
+# Usage Order (Why this Matters)
+#   1  Checkout the AndreiMikh-Kernel-Lab Repository Into <workspace>/kernel_workspace/AndreiMikh-Kernel-Lab
+#   2  Run This Action: Validates the Lab, Then Exports WORKDIR, KERNELPLATFORM and Other Paths to Environment
+#   3  Run the Manifest Action: Reads WORKDIR and KERNELPLATFORM From the Environment Exported Here
+#   Kernel Platform, Common and MSM Folders Do Not Exist Until the Manifest Action Has Synchronized the
+#   Sources, So they are Defined Here but Deliberately Not Validated
+# Requirements : Linux Runner with Bash and GNU Coreutils
 name: 📂 Workspace Paths
 description: Configure, Validate and Export Kernel Build Workspace Paths
 # Define Composite Action Outputs
@@ -25,6 +32,19 @@ outputs:
   patchdir:
     description: Kernel Lab Patches Directory
     value: ${{ steps.workspace.outputs.patchdir }}
+  # Added Outputs: Existing Output Names Above are Untouched so Current Workflows do Not Break
+  # Kernel Lab Repository Directory
+  labdir:
+    description: Kernel Lab Repository Directory
+    value: ${{ steps.workspace.outputs.labdir }}
+  # Kernel Lab Scripts Directory
+  scriptsdir:
+    description: Kernel Lab Scripts Directory
+    value: ${{ steps.workspace.outputs.scriptsdir }}
+  # Kernel Build Output Directory
+  outdir:
+    description: Kernel Build Output Directory
+    value: ${{ steps.workspace.outputs.outdir }}
 # Define Composite Action Execution
 runs:
   using: composite
@@ -35,24 +55,41 @@ runs:
       shell: bash
       # Enable Strict Bash Error Handling
       run: |
+        # Strict Mode: Stop on Errors, Unset Variables and Failed Pipelines
         set -Eeuo pipefail
+
+        # Print a GitHub Error Annotation and Stop
+        # Annotations Appear on the Workflow Summary Page, Not Only Inside the Raw Log
+        die() { echo "::error::$*"; exit 1; }
+
+        # Fail Early if the Runner did Not Provide a Workspace
+        # Without it Every Path Below Would Silently Resolve From the File System Root
+        [[ -n "${GITHUB_WORKSPACE:-}" ]] || die "GITHUB_WORKSPACE is Not Set"
+
         # Define GitHub Actions Workspace
         # Use Runner-Provided Workspace as Root Directory
         WORKSPACEDIR="${GITHUB_WORKSPACE}"
+
         # Define Kernel Build Workspace
-        # Store Kernel Sources and Build-Related Repositories Under This Directory
+        # Store Kernel Sources and Build-Related Repositories Under this Directory
+        # Manifest Action Reads this Value as its Source Workspace
         WORKDIR="${WORKSPACEDIR}/kernel_workspace"
+
         # Define Kernel Lab Repository
         # Contains Kernel Patches, Scripts, Libraries and Build Utilities
         LABDIR="${WORKDIR}/AndreiMikh-Kernel-Lab"
+
         # Define Kernel Platform Source Directories
         # Separate Common Kernel Source From Qualcomm MSM Kernel Source
+        # Created by Repository Synchronization Later, so they are Not Checked For Existence Here
         KERNELPLATFORM="${WORKDIR}/kernel_platform"
         COMMONKERNELFOLDER="${KERNELPLATFORM}/common"
         MSMKERNELFOLDER="${KERNELPLATFORM}/msm-kernel"
+
         # Define Kernel GKI Default Configuration
         # Use Common Kernel Architecture Configuration as Build Configuration
         DEFCONFIG="${COMMONKERNELFOLDER}/arch/arm64/configs/gki_defconfig"
+
         # Define Kernel Lab Resource Directories
         # PATCHDIR: Kernel Patch Collections
         # SCRIPTSDIR: Kernel Build and Maintenance Scripts
@@ -60,32 +97,37 @@ runs:
         PATCHDIR="${LABDIR}/patches"
         SCRIPTSDIR="${LABDIR}/scripts"
         LIBDIR="${LABDIR}/lib"
+
         # Define Kernel Build Output Directory
         # Contains Generated Configuration Files and Compiled Kernel Artifacts
         OUTDIR="${COMMONKERNELFOLDER}/out"
+
         # Define Common Kernel Lab Utilities
         # RejectChecker Detects Rejected or Unsuccessfully Applied Kernel Patches
         REJECTCHECKER="${SCRIPTSDIR}/RejectChecker.sh"
-        # Verify Reject Checker Availability
-        # Grant Execution Permission When Script Exists
-        if [[ -f "$REJECTCHECKER" ]]; then
-          chmod +x "$REJECTCHECKER"
-        else
-          echo "└─ ⚠️ Reject Checker Not Found    : $REJECTCHECKER"
-        fi
 
         # Validate Kernel Lab Repository Checkout
         # Stop Execution if Expected Repository Directory is Unavailable
-        test -d "$LABDIR" || {
-          echo "└─ ⚠️ Kernel Lab Not Found        : $LABDIR"
-          exit 1
-        }
+        # The Lab Must Be Checked Out Before this Action Runs
+        [[ -d "$LABDIR" ]] || die "Kernel Lab Not Found : $LABDIR (Checkout the Repository Before this Action)"
+
         # Validate Kernel Lab Scripts Directory
         # Ensure Required Scripts Directory Exists Before Continuing
-        test -d "$SCRIPTSDIR" || {
-          echo "└─ ⚠️ Scripts Directory Not Found : $SCRIPTSDIR"
-          exit 1
-        }
+        [[ -d "$SCRIPTSDIR" ]] || die "Scripts Directory Not Found : $SCRIPTSDIR"
+
+        # Warn Early When Patches are Missing, Because a Later Patch Step Would Fail Far From the Cause
+        # Not Fatal, Since Some Builds Run Without Patches
+        [[ -d "$PATCHDIR" ]] || echo "::warning::Patches Directory Not Found : $PATCHDIR"
+
+        # Verify Reject Checker Availability
+        # Grant Execution Permission When Script Exists
+        # Missing Checker is Only a Warning: Builds can Run Without it, but Rejected Patches Will Go Unnoticed
+        if [[ -f "$REJECTCHECKER" ]]; then
+          chmod +x "$REJECTCHECKER"
+        else
+          echo "::warning::Reject Checker Not Found : $REJECTCHECKER"
+        fi
+
         # Export Workspace Paths to GitHub Environment
         # Github Environment Makes These Variables Available to Subsequent Workflow Steps
         {
@@ -102,6 +144,7 @@ runs:
           echo "OUTDIR=${OUTDIR}"
           echo "REJECTCHECKER=${REJECTCHECKER}"
         } >> "$GITHUB_ENV"
+
         # Export Composite Action Outputs
         # Github Output Exposes Selected Paths Through Calling Workflow Step ID
         {
@@ -110,12 +153,15 @@ runs:
           echo "kernelplatform=${KERNELPLATFORM}"
           echo "commonkernelfolder=${COMMONKERNELFOLDER}"
           echo "patchdir=${PATCHDIR}"
+          echo "labdir=${LABDIR}"
+          echo "scriptsdir=${SCRIPTSDIR}"
+          echo "outdir=${OUTDIR}"
         } >> "$GITHUB_OUTPUT"
+
         # Display Configured Workspace Information
         # Print Resolved Paths For Build Environment Verification and Troubleshooting
-        echo "------------------------------"
-        echo "└─ 📂 Workspace Paths"
-        echo "------------------------------"
+        # Collapse the Listing in the Workflow Log, Because it Rarely Needs Reading on a Passing Run
+        echo "::group::📂 Workspace Paths"
         echo "└─ 📂 Workspace       : ${WORKSPACEDIR}"
         echo "└─ 📂 Work            : ${WORKDIR}"
         echo "└─ 📂 Kernel Lab      : ${LABDIR}"
@@ -127,4 +173,6 @@ runs:
         echo "└─ 📂 Libraries       : ${LIBDIR}"
         echo "└─ 📂 Output          : ${OUTDIR}"
         echo "└─ 📂 Reject Checker  : ${REJECTCHECKER}"
-        echo "------------------------------"
+        echo "::endgroup::"
+        
+        echo "└─ [Result] 🎉 Workspace Paths Ready"
