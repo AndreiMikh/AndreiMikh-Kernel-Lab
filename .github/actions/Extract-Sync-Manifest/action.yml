@@ -1,0 +1,528 @@
+# GitHub Composite Action : Kernel Manifest Pipeline
+#   Step 1  Locate, Validate and Parse the Requested Device Manifest
+#   Step 2  Initialize and Synchronize the Kernel Source Repositories
+#   Step 3  Remove ABI Protected Exports and Disable Default Configuration Checks
+#   Step 4  Write a Job Summary
+# Requirements : Linux Runner with Bash, Curl, Git, Python3, GNU Coreutils / Sed
+name: 🧬 Initialize, Extract, Synchronize and Clean Manifest
+description: Locate and Parse Device Manifest, Synchronize Kernel Sources, Clean ABI Protected Exports and Disable Default Configuration Checks
+# Values the Calling Workflow can Pass to this Action
+inputs:
+  FILE:
+    description: Device Manifest File Name Without XML Extension
+    required: true
+  GITHUBREPOSITORY:
+    description: Optional Extra Manifest Repository (URL, Owner / Repository or Owner) Searched After Built-in Repositories
+    required: false
+    default: ""
+  SYNCTIMEOUT:
+    description: Total Synchronization Time Budget in Minutes (Shared by All Attempts)
+    required: false
+    default: "120"
+  SYNCRETRIES:
+    description: Maximum Number of Synchronization Attempts
+    required: false
+    default: "3"
+  SYNCJOBS:
+    description: Parallel Sync Jobs (Empty Uses CPU Count)
+    required: false
+    default: ""
+  WORKDIR:
+    description: Source Workspace (Empty Uses Environment Variables WORKDIR, WORKSPACEDIR, then WORKSPACE)
+    required: false
+    default: ""
+  KERNELPLATFORM:
+    description: Kernel Platform Directory (Empty Uses Environment Variable KERNELPLATFORM, then Auto Detection)
+    required: false
+    default: ""
+# Existing Output Names are Kept so Current Workflows do Not Break
+outputs:
+  manifestbasefile:
+    description: Normalized Manifest Base Name
+    value: ${{ steps.extract-info.outputs.manifestbasefile }}
+  cpu:
+    description: CPU Platform Identifier
+    value: ${{ steps.extract-info.outputs.cpu }}
+  value:
+    description: Android Version Identity
+    value: ${{ steps.extract-info.outputs.value }}
+  androidmajor:
+    description: Android Major Version
+    value: ${{ steps.extract-info.outputs.androidmajor }}
+  manifestrepository:
+    description: Owner / Repository that Provided the Manifest
+    value: ${{ steps.extract-info.outputs.manifestrepository }}
+  manifestbranch:
+    description: Branch That Provided the Manifest
+    value: ${{ steps.extract-info.outputs.manifestbranch }}
+  kernelrepository:
+    description: Detected Kernel Source Directory, Relative to Workspace
+    value: ${{ steps.sync.outputs.kernelrepository }}
+  kernelplatform:
+    description: Absolute Kernel Platform Directory
+    value: ${{ steps.sync.outputs.kernelplatform }}
+# Composite Steps Run in Order on the Caller's Runner
+runs:
+  using: composite
+  steps:
+    # Step 1 : Locate and Parse the Manifest
+    - name: 🧬 Extract Manifest Information
+      id: extract-info
+      shell: bash
+      env:
+        FILE: ${{ inputs.FILE }}
+        GITREPOSITORYINPUT: ${{ inputs.GITHUBREPOSITORY }}
+        WORKDIRINPUT: ${{ inputs.WORKDIR || env.WORKDIR || env.WORKSPACEDIR }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        # Strict Mode: Stop on Errors, Unset Variables and Failed Pipelines
+        set -Eeuo pipefail
+
+        # Print a GitHub Error Annotation and Stop
+        die() { echo "::error::$*"; exit 1; }
+
+        # Resolve the Workspace Once and Share it with Later Steps
+        WORKSPACE="${WORKDIRINPUT:-$GITHUB_WORKSPACE}"
+        mkdir -p "$WORKSPACE"
+        WORKSPACE=$(cd "$WORKSPACE" && pwd)
+
+        # Fail Early if a Required Command is Missing
+        for TOOL in curl git sed grep awk python3; do
+          command -v "$TOOL" >/dev/null 2>&1 || die "Required Tool Not Installed: $TOOL"
+
+        done
+
+        # Strict Allow-list: Blocks Path Traversal, URL Tricks and Newline Injection
+        [[ "$FILE" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && "$FILE" != *..* ]] \
+          || die "Invalid Manifest Configuration Name"
+
+        # Strip a Single-letter Variant Suffix (Example: _b)
+        MANIFESTFILECONFIG="$FILE"
+        [[ "$FILE" == ?*_[a-zA-Z] ]] && MANIFESTFILECONFIG="${FILE%_*}"
+
+        # Convert Vendor and Configuration Identifiers into Display Format
+        MANIFESTBASEFILE=$(sed -E '
+          s/_aosp/AOSP/g;
+          s/_custom/Custom/g;
+          s/_([a-zA-Z0-9])/\U\1/g;
+          s/^oneplus/1+/;
+          s/^realme/RealMe/;
+          s/^oppo/Oppo/
+        ' <<< "$MANIFESTFILECONFIG")
+
+        # Keep Downloads Outside the Source Tree; Start Clean so No Stale Files Remain
+        FALLBACKDIR="${RUNNER_TEMP}/fallbackmanifests"
+        rm -rf "$FALLBACKDIR"
+        mkdir -p "$FALLBACKDIR"
+        XMLPATH="${FALLBACKDIR}/${FILE}.xml"
+        READMEPATH="${FALLBACKDIR}/README.md"
+
+        # Repository Search Priority (Owner/Name)
+        # Built-in Repositories are Always Searched First
+        REPOS=("AndreiMikh/Kernel-Manifest" "AndreiMikh/AndreiMikh-Kernel-Lab")
+
+        # Normalize and Append the Optional Repository
+        if [[ -n "$GITREPOSITORYINPUT" ]]; then
+          INPUT="${GITREPOSITORYINPUT#https://github.com/}"
+          INPUT="${INPUT#http://github.com/}"
+          INPUT="${INPUT%/}"
+          INPUT="${INPUT%.git}"
+          # An Owner on Its Own Defaults to Kernel-Manifest
+          [[ "$INPUT" == */* ]] || INPUT="${INPUT}/Kernel-Manifest"
+          [[ "$INPUT" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "Invalid Dynamic Repository"
+          REPOS+=("$INPUT")
+        fi
+
+        # Curl Options Shared by Every Request
+        CURLOPTS=(--connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2
+                  --fail --silent --show-error --location)
+
+        # Authenticate Downloads Only When a Token is Available
+        AUTH=()
+        [[ -n "${GITHUB_TOKEN:-}" ]] && AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+
+        # List Branches with the Git Protocol: One Request, No Pagination, No API Rate Limit
+        getbranches() {
+          GIT_TERMINAL_PROMPT=0 timeout 60s \
+            git ls-remote --heads "https://github.com/$1.git" 2>/dev/null \
+            | sed 's|.*refs/heads/||'
+        }
+
+        # Succeeds Only For Well-formed XML Whose Root Element is <Manifest>
+        validmanifest() {
+          python3 -c 'import sys, xml.etree.ElementTree as E; sys.exit(E.parse(sys.argv[1]).getroot().tag != "manifest")' "$1" 2>/dev/null
+        }
+
+        # These Stay Empty Until a Valid Manifest is Found
+        FOUNDREPO=""
+        FOUNDBRANCH=""
+        # Check Every Branch of Each Repository, Stopping at the First Match
+        for REPOSITORY in "${REPOS[@]}"; do
+          # Collapse the Search Output in the Workflow Log
+          echo "::group::🔎 Searching ${REPOSITORY}"
+          BRANCHES=$(getbranches "$REPOSITORY" || true)
+          while IFS= read -r BRANCH; do
+            [[ -z "$BRANCH" ]] && continue
+            RAW="https://raw.githubusercontent.com/${REPOSITORY}/${BRANCH}"
+
+            # Download to a Temporary File so Partial Downloads are Never Used
+            curl "${CURLOPTS[@]}" "${AUTH[@]}" "${RAW}/${FILE}.xml" \
+              -o "${XMLPATH}.tmp" 2>/dev/null || continue
+            if ! validmanifest "${XMLPATH}.tmp"; then
+              echo "::warning::Invalid Manifest in ${REPOSITORY}@${BRANCH}"
+              continue
+            fi
+
+            mv "${XMLPATH}.tmp" "$XMLPATH"
+
+            # README is Optional
+            curl "${CURLOPTS[@]}" "${AUTH[@]}" "${RAW}/README.md" \
+              -o "$READMEPATH" 2>/dev/null || rm -f "$READMEPATH"
+            FOUNDREPO="$REPOSITORY"
+            FOUNDBRANCH="$BRANCH"
+            break
+
+          done <<< "$BRANCHES"
+          echo "::endgroup::"
+          [[ -n "$FOUNDREPO" ]] && break
+
+        done
+
+        # Stop the Action if Every Repository was Searched Without Success
+        [[ -n "$FOUNDREPO" ]] || die "${FILE}.xml not found in any repository"
+        echo "└─ [Info] 📂 Found in ${FOUNDREPO} @ ${FOUNDBRANCH}"
+
+        # Print a Banner Showing Where the Manifest was Found
+        echo "------ Manifest Located ------"
+        echo "└─ [Info] 📂 Repository : ${FOUNDREPO}"
+        echo "└─ [Info] 🌿 Branch     : ${FOUNDBRANCH}"
+        echo "------------------------------"
+        # Prefer the First Revision Shaped Like vendor/cpu..., Ignoring refs/heads/
+        # And refs/tags/ Prefixes; Otherwise Use the First Revision Present
+        REVISION=$(python3 - "$XMLPATH" <<'PY'
+        import re, sys, xml.etree.ElementTree as ET
+        root = ET.parse(sys.argv[1]).getroot()
+        revs = [re.sub(r"^refs/(heads|tags)/", "", p.get("revision"))
+                for p in root.iter("project") if p.get("revision")]
+        best = next((r for r in revs if "/" in r), revs[0] if revs else "")
+        print(best)
+        PY
+        )
+
+        # CPU Comes from the Revision, with the Branch Name as Fallback
+        CPU=""
+        [[ "$REVISION" == */* ]] && CPU=$(cut -d/ -f2 <<< "$REVISION" | cut -d_ -f1)
+        # Branch Must Be Exactly oneplus/<cpu>, with No Further Slashes
+        if [[ -z "$CPU" && "$FOUNDBRANCH" == oneplus/?* && "$FOUNDBRANCH" != oneplus/*/* ]]; then
+          CPU="${FOUNDBRANCH#oneplus/}"
+        fi
+
+        # Reject an Empty or Unsafe CPU Value Before Exporting it
+        [[ "$CPU" =~ ^[A-Za-z0-9.-]+$ ]] || die "CPU Could Not Be Determined (Revision: ${REVISION:-none})"
+
+        # First Dotted Number in the Revision is Treated as the Android Version
+        VANDROID=$(grep -oP '\d+\.\d+(\.\d+)?' <<< "$REVISION" | head -n1 || true)
+        ASHORTVERSION="${VANDROID%%.*}"
+
+        # Optional Build Arguments: Last Two Fields of the First Build Script Line
+        CPUD=""
+        BUILDMETHOD=""
+        if [[ -s "$READMEPATH" ]]; then
+          # Remove Windows Line Endings and Markdown Backticks Before Parsing
+          BUILDLINE=$(tr -d '\r`' < "$READMEPATH" | grep -m1 'oplus_build_kernel\.sh' || true)
+          if [[ -n "$BUILDLINE" ]]; then
+            CPUD=$(awk '{print $(NF-1)}' <<< "$BUILDLINE")
+            BUILDMETHOD=$(awk '{print $NF}' <<< "$BUILDLINE")
+          fi
+        fi
+
+        {
+          # Variables Written to Environment are Visible to Later Steps
+          echo "KERNELWORKDIR=$WORKSPACE"
+          echo "FALLBACKMANIFEST=$XMLPATH"
+          echo "MANIFESTFILECONFIG=$MANIFESTFILECONFIG"
+          echo "MANIFESTBASEFILE=$MANIFESTBASEFILE"
+          echo "MANIFESTREPO=${FOUNDREPO%%/*}"
+          echo "MANIFESTREPONAME=${FOUNDREPO#*/}"
+          echo "MANIFESTBRANCH=$FOUNDBRANCH"
+          echo "CPU=$CPU"
+          echo "VANDROID=$VANDROID"
+          echo "ASHORTVERSION=$ASHORTVERSION"
+          if [[ -n "$BUILDMETHOD" ]]; then
+            echo "CPUD=$CPUD"
+            echo "BUILDMETHOD=$BUILDMETHOD"
+          fi
+
+        } >> "$GITHUB_ENV"
+
+        {
+          # Values Written to Output Become the Action Outputs
+          echo "manifestbasefile=$MANIFESTBASEFILE"
+          echo "cpu=$CPU"
+          echo "value=Android${VANDROID:-Unknown}"
+          echo "androidmajor=$ASHORTVERSION"
+          echo "manifestrepository=$FOUNDREPO"
+          echo "manifestbranch=$FOUNDBRANCH"
+        } >> "$GITHUB_OUTPUT"
+
+    # Step 2 : Initialize and Synchronize Sources
+    - name: 🔄 Initialize and Synchronize Repository
+      id: sync
+      shell: bash
+      env:
+        FILE: ${{ inputs.FILE }}
+        SYNCTIMEOUT: ${{ inputs.SYNCTIMEOUT }}
+        SYNCRETRIES: ${{ inputs.SYNCRETRIES }}
+        SYNCJOBS: ${{ inputs.SYNCJOBS }}
+        PLATFORMINPUT: ${{ inputs.KERNELPLATFORM || env.KERNELPLATFORM }}
+      run: |
+        # Strict Mode: Stop on Errors, Unset Variables and Failed Pipelines
+        set -Eeuo pipefail
+
+        die() { echo "::error::$*"; exit 1; }
+
+        # UTC+8 Timestamps (POSIX Etc/GMT Signs are Inverted)
+        export TZ="Etc/GMT-8"
+        now() { date '+%Y-%m-%d %H:%M:%S UTC%z'; }
+        echo "└─ [Info] 🕒 Start Time : $(now)"
+        cd "$KERNELWORKDIR"
+
+        # Validate Numeric Inputs
+        JOBS="${SYNCJOBS:-$(nproc)}"
+        for NUMBER in "$SYNCTIMEOUT" "$SYNCRETRIES" "$JOBS"; do
+          [[ "$NUMBER" =~ ^[1-9][0-9]*$ ]] || die "Expected a Positive Integer, Got: $NUMBER"
+
+        done
+
+        # Install the Repository Launcher When the Runner does Not Provide It
+        if ! command -v repo >/dev/null 2>&1; then
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://storage.googleapis.com/git-repo-downloads/repo -o "$RUNNER_TEMP/bin/repo"
+          chmod +x "$RUNNER_TEMP/bin/repo"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+        fi
+
+        # Repository Needs a Git Identity; Only Set One When Missing
+        git config --global user.name >/dev/null || git config --global user.name "github-actions"
+        git config --global user.email >/dev/null || git config --global user.email "github-actions@users.noreply.github.com"
+        git config --global color.ui false
+
+        # Performance Settings
+        git config --global fetch.parallel 16
+        git config --global core.compression 0
+        git config --global protocol.version 2
+        export GIT_TERMINAL_PROMPT=0
+
+        # Abort Transfers Stalled Below 1 KB/s for 10 Minutes so they can be Retried
+        export GIT_HTTP_LOW_SPEED_LIMIT=1000
+        export GIT_HTTP_LOW_SPEED_TIME=600
+
+        # Always Run Initialize (Safe to Repeat) so a Cached Tree Follows the Right Repository and Branch
+        initrepo() {
+          repo init \
+            -u "https://github.com/${MANIFESTREPO}/${MANIFESTREPONAME}.git" \
+            -b "$MANIFESTBRANCH" -m "${FILE}.xml" \
+            --depth=1 --no-clone-bundle --no-tags
+        }
+        # Discard Edits Made by an Earlier Run
+        if [[ -d .repo/manifests ]]; then
+          git -C .repo/manifests checkout -- . 2>/dev/null || true
+        fi
+
+        if ! initrepo; then
+          echo "::warning::Repo Init Failed, Resetting Manifest Metadata and Retrying"
+          rm -rf .repo/manifests .repo/manifests.git .repo/manifest.xml
+          initrepo
+        fi
+
+        # Apply the Validated Manifest Downloaded in Step 1
+        MANIFESTFILE=".repo/manifests/${FILE}.xml"
+        cp "$FALLBACKMANIFEST" "$MANIFESTFILE"
+
+        # Drop Unwanted Ks-kernel Prebuilt Entries (Single-line <project> Entries)
+        sed -i \
+          -e '/prebuilts\/asuite"/{/ks-kernel\.lnx\.5\.0\.r3-rel/d;}' \
+          -e '/tools\/tradefederation\/prebuilts"/{/ks-kernel\.lnx\.5\.0\.r3-rel/d;}' \
+          "$MANIFESTFILE"
+
+        # Make Sure the Edit Did Not Break the XML
+        python3 -c 'import sys, xml.etree.ElementTree as E; E.parse(sys.argv[1])' "$MANIFESTFILE" \
+          || die "Manifest Became Invalid After Cleanup"
+
+        # List the Projects that will be Synchronized
+        echo "::group::📃 Configured Projects"
+        repo list || true
+        echo "::endgroup::"
+
+        # Diagnostic Only: Never Blocks the Sync
+        if timeout --kill-after=10s 60s git ls-remote --heads \
+          https://git.codelinaro.org/clo/la/kernel/prebuilts/build-tools >/dev/null 2>&1; then
+          echo "└─ [Info] CodeLinaro Git : 🟢 Accessible"
+        else
+          echo "::warning::CodeLinaro Git is Not Responding, Continuing Anyway"
+        fi
+
+        # Options Shared by Every Synchronization Attempt
+        SYNCFLAGS=(
+          -c --force-sync --no-clone-bundle --no-tags
+          --optimized-fetch --prune --retry-fetches=5 --verbose
+          --no-manifest-update   # Keep the edited manifest as it is
+        )
+
+        # Heartbeat; Trap Also Stops the Pending Sleep so No Process is Orphaned
+        (
+          trap 'kill "${SLEEPPID:-}" 2>/dev/null; exit 0' TERM
+          while true; do
+            sleep 60 & SLEEPPID=$!
+            wait "$SLEEPPID"
+            echo "└─ [Info] ⏳ Synchronizing... $(now)"
+
+          done
+
+        ) &
+
+        # Remember the Heartbeat PID and Stop it When the Step Exits
+        WATCHDOGPID=$!
+        trap 'kill "$WATCHDOGPID" 2>/dev/null || true' EXIT
+
+        # Retry with Fewer Jobs Each Time, Inside One Shared Time Budget
+        DEADLINE=$(( SECONDS + SYNCTIMEOUT * 60 ))
+        SYNCED=false
+        for (( ATTEMPT = 1; ATTEMPT <= SYNCRETRIES; ATTEMPT++ )); do
+          REMAINING=$(( DEADLINE - SECONDS ))
+          (( REMAINING > 0 )) || break
+          echo "└─ [Info] 📁 Sync Attempt ${ATTEMPT}/${SYNCRETRIES} with ${JOBS} jobs"
+          if timeout --kill-after=60s "${REMAINING}s" repo sync "${SYNCFLAGS[@]}" -j"$JOBS"; then
+            SYNCED=true
+            break
+          else
+            STATUS=$?
+          fi
+
+          echo "::warning::Sync Attempt ${ATTEMPT} failed (exit code ${STATUS})"
+          JOBS=$(( JOBS > 1 ? JOBS / 2 : 1 ))
+          (( ATTEMPT < SYNCRETRIES )) && sleep 15
+
+        done
+
+        # Fail the Step if No Attempt Succeeded
+        [[ "$SYNCED" == true ]] || die "Repository Synchronization Failed or Exceeded ${SYNCTIMEOUT} Minutes"
+
+        # Show Repository Metadata for Troubleshooting (Never Fails the Step)
+        echo "------------ Root ------------"
+        ls -la .repo/ || true
+        echo "---------- Manifest ----------"
+        ls -la .repo/manifests/ || true
+        echo "------------ Tool ------------"
+        ls -la .repo/repo || true
+
+        # Show the Size of Each Metadata Directory, Then the Total
+        du -sh .repo/* 2>/dev/null || true
+        du -sh .repo 2>/dev/null || true
+
+        # Resolve the Kernel Platform Directory to an Absolute Path
+        PLATFORM="$PLATFORMINPUT"
+        if [[ -z "$PLATFORM" ]]; then
+          if [[ -d kernel_platform ]]; then PLATFORM="kernel_platform"; else PLATFORM="."; fi
+        fi
+
+        [[ -d "$PLATFORM" ]] || die "Kernel Platform Directory Not Found: $PLATFORM"
+        PLATFORM=$(cd "$PLATFORM" && pwd)
+
+        # Prefer Known Kernel Directories, Then Fall Back to a Sorted Search
+        CONFIG=""
+        for CANDIDATE in "$PLATFORM/common" "$PLATFORM/msm-kernel"; do
+          [[ -d "$CANDIDATE" ]] || continue
+          CONFIG=$(find "$CANDIDATE/" -maxdepth 1 -name 'build.config*' | sort | sed -n 1p)
+          [[ -n "$CONFIG" ]] && break
+
+        done
+
+        if [[ -z "$CONFIG" ]]; then
+          CONFIG=$(find . -path ./.repo -prune -o -type f -name 'build.config*' -print | sort | sed -n 1p)
+        fi
+
+        [[ -n "$CONFIG" ]] || die "No Kernel Build Configuration Found"
+        KERNELREPOSITORY=$(realpath --relative-to="$KERNELWORKDIR" "$(dirname "$CONFIG")")
+        echo "└─ [Info] 📂 Kernel Repository : $KERNELREPOSITORY"
+
+        {
+          echo "KERNELREPOSITORY=$KERNELREPOSITORY"
+          echo "KERNELPLATFORM=$PLATFORM"
+        } >> "$GITHUB_ENV"
+
+        {
+          echo "kernelrepository=$KERNELREPOSITORY"
+          echo "kernelplatform=$PLATFORM"
+        } >> "$GITHUB_OUTPUT"
+
+    # Step 3 : Source Cleanup
+    - name: 🧹 Cleanup Kernel Repository
+      shell: bash
+      run: |
+        # Strict Mode: Stop on Errors, Unset Variables and Failed Pipelines
+        set -Eeuo pipefail
+
+        # ABI Cleanup Paths are Relative to the Kernel Platform Directory
+        cd "$KERNELPLATFORM"
+
+        echo "└─ [Info] 🧹 Cleaning ABI Protected Exports..."
+        # Remove Protected Export Lists
+        if [[ -d common/android ]]; then
+          find common/android -maxdepth 1 -type f -name 'abi_gki_protected_exports_*' -print -delete
+        fi
+
+        # Empty the Protected Modules List (Single-line Definitions Only)
+        if [[ -f common/modules.bzl ]]; then
+          sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl
+        fi
+
+        # Remove Protected Export References From Bazel Build Files
+        for DIRECTORY in common msm-kernel; do
+          if [[ -f "$DIRECTORY/BUILD.bazel" ]]; then
+            sed -i '/protected_exports_list/d' "$DIRECTORY/BUILD.bazel"
+          fi
+
+        done
+
+        cd "$KERNELWORKDIR"
+        echo "└─ [Info] 🧹 Disabling Default Configuration Checks..."
+
+        # Delete Every Line Mentioning Default Configuration Checks in GKI Build Configuration
+        while IFS= read -r -d '' FILEPATH; do
+          if grep -q 'check_defconfig' "$FILEPATH"; then
+            sed -i '/check_defconfig/d' "$FILEPATH"
+            echo "└─ [Info] 📌 Updated : $FILEPATH"
+          fi
+
+        done < <(find . -path ./.repo -prune -o -type f -name 'build.config.gki' -print0)
+
+        # Disable the Kleaf Default Check
+        while IFS= read -r -d '' FILEPATH; do
+          sed -i \
+            -e 's/check_defconfig[[:space:]]*=[[:space:]]*None,/check_defconfig = "disabled",/g' \
+            -e 's/if check_defconfig == None:/if False:  # Disabled by CI/' \
+            "$FILEPATH"
+          echo "└─ [Info] 📌 Processed : $FILEPATH"
+        done < <(find . -path ./.repo -prune -o -type f -name 'common_kernels.bzl' -print0)
+        echo "└─ [Result] 🎉 Cleanup Complete"
+
+    # Step 4 : Job Summary
+    - name: 📊 Write Job Summary
+      shell: bash
+      env:
+        FILE: ${{ inputs.FILE }}
+      run: |
+        {
+          # Build a Markdown Table Shown on the Workflow Run Page
+          echo "### 🧬 Kernel Source Ready"
+          echo "| Item | Value |"
+          echo "|---|---|"
+          echo "| Manifest | \`${FILE}.xml\` |"
+          echo "| Source | \`${MANIFESTREPO}/${MANIFESTREPONAME}@${MANIFESTBRANCH}\` |"
+          echo "| CPU | \`${CPU}\` |"
+          echo "| Android | \`${VANDROID:-Unknown}\` |"
+          echo "| Kernel Directory | \`${KERNELREPOSITORY}\` |"
+        } >> "$GITHUB_STEP_SUMMARY"
