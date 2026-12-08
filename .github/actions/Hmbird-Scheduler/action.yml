@@ -1,4 +1,7 @@
 # Hmbird Scheduler Setup
+# WINDSPEED Off + Kernel 6.6        : Generic Hmbird Scheduler Conversion
+# WINDSPEED On  + Supported CPU     : Device-Specific Fengchi Patch
+# Any Other Combination             : Nothing is Patched and a Notice is Printed
 name: ⚡ Hmbird Scheduler Setup
 description: Configure Hmbird Scheduler with Generic Conversion and Device-Specific Fengchi Patches
 inputs:
@@ -19,208 +22,209 @@ inputs:
     description: Enable Windspeed Scheduler Integration
     required: false
     default: "false"
+  # Optional Full Commit SHA to Pin the Fengchi Patch Repository
+  # Leave Empty to Use the Latest Commit of the CPU Branch
+  PATCHCOMMIT:
+    description: Optional Fengchi Patch Repository Commit SHA
+    required: false
+    default: ""
+# Result Values : Applied, Present, or Empty When the Stage did Not Run
+outputs:
+  conversion:
+    description: Generic Conversion Result
+    value: ${{ steps.convert.outputs.result }}
+  fengchi:
+    description: Fengchi Patch Result
+    value: ${{ steps.fengchi.outputs.result }}
 runs:
   using: composite
   steps:
     # Convert the Kernel Scheduler to Hmbird
     - name: 🔄 Apply Scheduler Conversion
+      id: convert
       if: ${{ inputs.KERNELVERSION == '6.6' && inputs.WINDSPEED != 'true' }}
       shell: bash
-      # Export and Import Environment Variables
       env:
         COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
         PATCHDIR: ${{ env.PATCHDIR }}
         KERNELVERSION: ${{ inputs.KERNELVERSION }}
         REJECTCHECKER: ${{ env.REJECTCHECKER }}
-      # Enable Strict Bash Error Handling
       run: |
+        # Enable Strict Bash Error Handling
         set -Eeuo pipefail
-        # Define Hmbird Scheduler Conversion Patch
-        SCHEDCONVERTPATCH="${PATCHDIR}/HMBIRD.patch"
-        # Display Scheduler Conversion Information
+        
+        # Print a GitHub Error Annotation and Stop
+        die() { echo "::error::$*"; exit 1; }
+
+        # An Empty Directory Variable Would Silently Patch the Wrong Folder
+        [[ -d "$COMMONKERNELFOLDER" ]] || die "Kernel Common Directory Not Found : ${COMMONKERNELFOLDER:-<Empty>}"
+        [[ -f "${PATCHDIR}/HMBIRD.patch" ]] || die "Hmbird Conversion Patch Not Found : ${PATCHDIR}/HMBIRD.patch"
+        [[ -f "$REJECTCHECKER" ]] || die "Reject Checker Not Found : ${REJECTCHECKER:-<Empty>}"
+
+        # Resolve Absolute Paths Before Changing Directory
+        SCHEDCONVERTPATCH=$(realpath "${PATCHDIR}/HMBIRD.patch")
+        REJECTCHECKER=$(realpath "$REJECTCHECKER")
+
         echo "└─ 🚀 Scheduler Conversion Stage"
         echo "└─ 📂 Kernel Version   : ${KERNELVERSION}"
         echo "└─ 📄 Conversion Patch : ${SCHEDCONVERTPATCH}"
-        # Validate Hmbird Conversion Patch
-        if [[ ! -f "$SCHEDCONVERTPATCH" ]]; then
-          echo "└─ ⚠️ Hmbird Conversion Patch Not Found : $SCHEDCONVERTPATCH"
-          exit 1
-        fi
-
-        # Validate Shared Patch Rejection Checker
-        if [[ ! -f "$REJECTCHECKER" ]]; then
-          echo "└─ ⚠️ Reject Checker Not Found : $REJECTCHECKER"
-          exit 1
-        fi
-
-        # Navigate to Kernel Common Source Directory
         cd "$COMMONKERNELFOLDER"
-        # Check Whether Hmbird Scheduler is Already Integrated
-        if [[ -d "kernel/sched/hmbird" ]] || \
-           [[ -d "vendor/oplus/kernel/cpu/sched_ext/hmbird" ]]; then
-          echo "└─ ℹ️ Hmbird Scheduler Already Present"
-          echo "└─ ⏭️ Skipping Conversion Stage"
+
+        # Skip Sources that Already Ship the Hmbird Scheduler
+        if [[ -d kernel/sched/hmbird || -d vendor/oplus/kernel/cpu/sched_ext/hmbird ]]; then
+          echo "└─ ⏭️ Hmbird Scheduler Already Present, Skipping Conversion"
+          echo "result=present" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
-        # Validate Drivers Makefile Required For Hmbird Build
-        if [[ ! -f "drivers/Makefile" ]]; then
-          echo "└─ ⚠️ Drivers Makefile Not Found"
-          exit 1
-        fi
+        [[ -f drivers/Makefile ]] || die "Drivers Makefile Not Found"
 
-        # Check Whether Hmbird Conversion Patch can be Applied
-        echo "└─ 🔍 Checking Hmbird Conversion Patch..."
-        # Initialize Patch Application Status
-        patchstatus=0
-        if patch -p1 --dry-run -F3 < "$SCHEDCONVERTPATCH" >/dev/null 2>&1; then
-          # Confirm Patch Applicability
-          echo "└─ 📌 Hmbird Patch is Applicable"
-          # Check Whether the Required Hmbird Build Rule Already Exists
-          if grep -qE '^[[:space:]]*obj-y[[:space:]]*\+=.*hmbird_patch\.o' drivers/Makefile; then
-            echo "└─ 📌 Hmbird Build Rule Already Present"
-          else
-            # Insert Missing Hmbird Build Rule at the Beginning
-            echo "└─ 🛠️ Injecting Hmbird Build Rule"
-            sed -i '1iobj-y += hmbird_patch.o' drivers/Makefile
-          fi
-
-          # Apply Hmbird Scheduler Conversion Patch
-          echo "└─ 🚀 Applying Scheduler Conversion Patch..."
-          if patch -p1 -F3 < "$SCHEDCONVERTPATCH"; then
-            echo "└─ 📌 Scheduler Conversion Applied Successfully"
-          else
-            patchstatus=$?
-            echo "└─ ⚠️ Scheduler Conversion Patch Failed with Status ${patchstatus}"
-          fi
-
-        # Check Whether the Conversion Patch has Already been Applied
-        elif patch -p1 -R --dry-run -F3 < "$SCHEDCONVERTPATCH" >/dev/null 2>&1; then
-          # Skip Reapplying an Already-Applied Patch
+        # Check for an Already Applied Patch First, so Fuzz Cannot Apply it Twice
+        # Force Mode Stops Patch From Asking Interactive Questions
+        if patch -p1 -R --force --dry-run -F3 < "$SCHEDCONVERTPATCH" >/dev/null 2>&1; then
           echo "└─ 📌 Hmbird Conversion Patch is Already Applied"
-          echo "└─ ⏭️ Skipping Conversion"
-          # Restore Required Hmbird Build Rule if Missing
-          if grep -qE '^[[:space:]]*obj-y[[:space:]]*\+=.*hmbird_patch\.o' drivers/Makefile; then
-            echo "└─ 📌 Hmbird Build Rule Already Present"
-          else
-            echo "└─ 🛠️ Restoring Hmbird Build Rule"
-            sed -i '1iobj-y += hmbird_patch.o' drivers/Makefile
-          fi
-
+          RESULT=present
+        # Forward Mode Rejects Reversed or Previously Applied Patches
+        elif patch -p1 --forward --dry-run -F3 < "$SCHEDCONVERTPATCH" >/dev/null 2>&1; then
+          echo "└─ 🚀 Applying Scheduler Conversion Patch..."
+          patchstatus=0
+          patch -p1 --forward --no-backup-if-mismatch -F3 < "$SCHEDCONVERTPATCH" || patchstatus=$?
+          # Report Rejected Hunks Before Failing
+          source "$REJECTCHECKER"
+          checkrejects .
+          [[ "$patchstatus" -eq 0 ]] || die "Scheduler Conversion Failed with Status ${patchstatus}"
+          RESULT=applied
         else
-          # Reject Patches That are Neither Applicable Nor Already Applied
-          echo "└─ ⚠️ Hmbird Patch is Not Applicable"
-          echo "└─ ⚠️ Patch is Neither Applicable Nor Already Applied"
-          echo "└─ 🛑 Scheduler Conversion Failed"
-          exit 1
+          # Show Which Hunks Fail; the Source Tree is Left Untouched
+          patch -p1 --forward --dry-run -F3 < "$SCHEDCONVERTPATCH" || true
+          die "Hmbird Patch is Neither Applicable Nor Already Applied"
         fi
 
-        # Load Shared Patch Rejection Checker
-        source "$REJECTCHECKER"
-        # Detect and Report Rejected Patch Hunks
-        checkrejects .
-        # Validate Hmbird Conversion Patch Application
-        if [[ "$patchstatus" -ne 0 ]]; then
-          echo "└─ ⚠️ Scheduler Conversion Failed with Status ${patchstatus}"
-          exit "$patchstatus"
+        # Add the Build Rule After Patching, in Case the Patch Already Provides it
+        if grep -qE '^[[:space:]]*obj-y[[:space:]]*\+=.*hmbird_patch\.o' drivers/Makefile; then
+          echo "└─ 📌 Hmbird Build Rule Already Present"
+        else
+          echo "└─ 🛠️ Injecting Hmbird Build Rule"
+          sed -i '1iobj-y += hmbird_patch.o' drivers/Makefile
         fi
 
-        # Report Successful Hmbird Scheduler Conversion
+        echo "result=${RESULT}" >> "$GITHUB_OUTPUT"
         echo "└─ 🎉 Scheduler Conversion Stage Completed"
 
     # Apply the Device-Specific Hmbird Scheduler Patch
     - name: ⚡ Apply Fengchi Scheduler Patch
-      if: ${{ contains(fromJSON('["sm8750", "sm8735", "mt6991"]'), inputs.CPU) && inputs.WINDSPEED == 'true' }}
+      id: fengchi
+      # CPUD is Used Only When the CPU Input is Empty
+      if: ${{ inputs.WINDSPEED == 'true' && contains(fromJSON('["sm8750", "sm8735", "mt6991"]'), inputs.CPU || env.CPUD) }}
       shell: bash
-      # Export Composite Action Inputs and Import Environment Variables
       env:
-        # Kernel Common Source Directory
         COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
-        # 📄 Resolved Kernel Manifest File
         FILE: ${{ inputs.FILE }}
-        # Primary CPU Identifier
-        CPU: ${{ inputs.CPU }}
-        # Fallback CPU Identifier
-        CPUD: ${{ env.CPUD }}
-        # Patch Reject Checker Script
+        CPU: ${{ inputs.CPU || env.CPUD }}
+        PATCHCOMMIT: ${{ inputs.PATCHCOMMIT }}
         REJECTCHECKER: ${{ env.REJECTCHECKER }}
-      # Enable Strict Bash Error Handling
       run: |
+        # Enable Strict Bash Error Handling
         set -Eeuo pipefail
-        # Navigate to Kernel Common Directory
-        cd "$COMMONKERNELFOLDER"
-        # Resolve CPU Branch and Normalize Manifest Filename
-        CPU="${CPU:-${CPUD:-}}"
-        CFILE="${FILE//_bak/}"
-        # Validate CPU Branch
-        if [[ -z "$CPU" ]]; then
-          echo "└─ ⚠️ CPU Branch is Empty"
-          echo "└─ ⚠️ Unable to Select Fengchi Scheduler Patch"
-          exit 1
-        fi
+        
+        die() { echo "::error::$*"; exit 1; }
 
-        # Check Whether Hmbird Scheduler Already Exists
+        # Validate Everything Before Touching the Source Tree
+        [[ -d "$COMMONKERNELFOLDER" ]] || die "Kernel Common Directory Not Found : ${COMMONKERNELFOLDER:-<Empty>}"
+        [[ -f "$REJECTCHECKER" ]] || die "Reject Checker Not Found : ${REJECTCHECKER:-<Empty>}"
+        [[ "$FILE" =~ ^[A-Za-z0-9._+-]+$ ]] || die "Invalid Manifest File Name"
+        [[ -z "$PATCHCOMMIT" || "$PATCHCOMMIT" =~ ^[0-9a-f]{40}$ ]] || die "PATCHCOMMIT Must be a Full Commit SHA"
+
+        REJECTCHECKER=$(realpath "$REJECTCHECKER")
+        cd "$COMMONKERNELFOLDER"
+
+        # Branch Names are Lowercase
+        CPU="${CPU,,}"
+        # Backup Manifests Share the Patch of the Main Manifest
+        CFILE="${FILE//_bak/}"
+
+        # Skip Sources that Already Ship the Hmbird Scheduler
         for p in ./kernel/sched/hmbird* ./vendor/oplus/kernel/cpu/sched_ext/hmbird*; do
-          [[ -e "$p" ]] && {
-            echo "└─ 🎉 Hmbird Scheduler Already Exists"
-            echo "└─ ⏭️ Skipping Patch..."
+          if [[ -e "$p" ]]; then
+            echo "└─ ⏭️ Hmbird Scheduler Already Exists, Skipping Patch"
+            echo "result=present" >> "$GITHUB_OUTPUT"
             exit 0
-          }
-          
+          fi
+
         done
 
-        # Clone Hmbird Scheduler Patch Repository
-        rm -rf SCHEDPATCH
-        echo "└─ 📥 Cloning Hmbird Patch Repository..."
-        if ! git clone --depth=1 \
-          https://github.com/AndreiMikh/Kernel-Hmbird-Patch.git \
-          -b "$CPU" SCHEDPATCH; then
-          echo "└─ ⚠️ CPU Branch '$CPU' Does Not Exist or Cannot be Cloned"
-          echo "└─ ⚠️ Fengchi may Not Support Selected Device Yet"
-          rm -rf SCHEDPATCH
+        # Download Outside the Kernel Tree and Always Clean Up on Exit
+        WORKTEMP=$(mktemp -d "${RUNNER_TEMP}/hmbird.XXXXXX")
+        trap 'rm -rf "$WORKTEMP"' EXIT
+        REPOURL="https://github.com/AndreiMikh/Kernel-Hmbird-Patch.git"
+
+        # Exit Code 2 Means the Branch is Missing; Other Failures are Network Errors
+        lsstatus=0
+        git ls-remote --exit-code --heads "$REPOURL" "refs/heads/${CPU}" >/dev/null || lsstatus=$?
+        if [[ "$lsstatus" -eq 2 ]]; then
+          echo "::error::CPU Branch '${CPU}' Does Not Exist, Device may Not be Supported Yet"
           exit 11
         fi
 
-        # Locate Device-Specific Hmbird Patch
+        [[ "$lsstatus" -eq 0 ]] || die "Cannot Reach the Hmbird Patch Repository"
+
+        # Retry the Clone to Survive Short Network Problems
+        echo "└─ 📥 Cloning Hmbird Patch Repository..."
+        for ATTEMPT in 1 2 3; do
+          rm -rf "$WORKTEMP/repo"
+          git clone --depth=1 -b "$CPU" "$REPOURL" "$WORKTEMP/repo" && break
+          [[ "$ATTEMPT" -lt 3 ]] || die "Failed to Clone the Hmbird Patch Repository"
+          sleep 5
+
+        done
+
+        # Switch to the Pinned Commit When One is Supplied
+        if [[ -n "$PATCHCOMMIT" ]]; then
+          git -C "$WORKTEMP/repo" fetch --depth=1 origin "$PATCHCOMMIT"
+          git -C "$WORKTEMP/repo" checkout --detach "$PATCHCOMMIT"
+        fi
+
+        # Record the Exact Patch Revision for Reproducing the Build
+        echo "└─ 📌 Patch Commit : $(git -C "$WORKTEMP/repo" rev-parse HEAD)"
+
         FENGCHIPATCH="fengchi_${CFILE}.patch"
-        FENGCHIPATH="./SCHEDPATCH/${FENGCHIPATCH}"
-        if [[ ! -f "$FENGCHIPATH" ]]; then
-          echo "└─ ⚠️ Patch '$FENGCHIPATCH' Not Found"
-          echo "└─ ⚠️ Hmbird may Not Support Selected Device Yet"
-          rm -rf SCHEDPATCH
+        if [[ ! -f "$WORKTEMP/repo/$FENGCHIPATCH" ]]; then
+          echo "::error::Patch '${FENGCHIPATCH}' Not Found, Device may Not be Supported Yet"
           exit 12
         fi
 
-        # Apply Hmbird Scheduler Patch with Fuzz Factor 3
+        # Convert Windows Line Endings Without Needing DOS2UNIX
+        sed 's/\r$//' "$WORKTEMP/repo/$FENGCHIPATCH" > "$WORKTEMP/fengchi.patch"
+        PATCHFILE="$WORKTEMP/fengchi.patch"
+
+        if patch -p1 -R --force --dry-run -F3 < "$PATCHFILE" >/dev/null 2>&1; then
+          echo "└─ ⏭️ Fengchi Patch is Already Applied"
+          echo "result=present" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Test First so a Bad Patch Never Leaves a Half-Patched Tree
+        if ! patch -p1 --forward --dry-run -F3 < "$PATCHFILE"; then
+          die "Fengchi Patch Does Not Apply to this Source"
+        fi
+
         echo "└─ 🔧 Applying Hmbird Scheduler Patch..."
-        cp "$FENGCHIPATH" ./
-        dos2unix "$FENGCHIPATCH" 2>/dev/null || true
-        # Track Patch Application Status
         patchstatus=0
-        if patch -p1 --forward -F3 < "$FENGCHIPATCH"; then
-          echo "└─ 🎉 Hmbird Scheduler Patch Command Completed"
-        else
-          patchstatus=$?
-          echo "└─ ⚠️ Hmbird Scheduler Patch Command Failed"
-        fi
-
-        # Remove Temporary Patch Files and Repository
-        rm -f "$FENGCHIPATCH"
-        rm -rf SCHEDPATCH
-        # Validate Patch Reject Checker
-        if [[ ! -f "$REJECTCHECKER" ]]; then
-          echo "└─ ⚠️ Reject Checker Script Not Found : $REJECTCHECKER"
-          exit 1
-        fi
-
-        # Load Reject Checker and Inspect Patched Files
+        patch -p1 --forward --no-backup-if-mismatch -F3 < "$PATCHFILE" || patchstatus=$?
         source "$REJECTCHECKER"
         checkrejects .
-        # Fail if Patch Application was Unsuccessful
-        if [[ "$patchstatus" -ne 0 ]]; then
-          echo "└─ ⚠️ Hmbird Scheduler Patch Failed"
-          exit "$patchstatus"
-        fi
+        [[ "$patchstatus" -eq 0 ]] || die "Hmbird Scheduler Patch Failed with Status ${patchstatus}"
 
-        # Complete Hmbird Scheduler Integration
+        echo "result=applied" >> "$GITHUB_OUTPUT"
         echo "└─ 🎉 Hmbird Scheduler Patch Applied Successfully"
+
+    # Explain Why Nothing Ran Instead of Skipping Silently
+    - name: ℹ️ Report Skipped Scheduler Setup
+      if: ${{ steps.convert.outcome == 'skipped' && steps.fengchi.outcome == 'skipped' }}
+      shell: bash
+      env:
+        KERNELVERSION: ${{ inputs.KERNELVERSION }}
+        CPU: ${{ inputs.CPU || env.CPUD }}
+        WINDSPEED: ${{ inputs.WINDSPEED }}
+      run: |
+        echo "::notice::No Hmbird Stage Matched (Kernel ${KERNELVERSION}, CPU ${CPU}, Windspeed / Hmbird ${WINDSPEED})"
