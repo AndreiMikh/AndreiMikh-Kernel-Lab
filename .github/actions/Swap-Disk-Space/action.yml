@@ -1,84 +1,132 @@
-# Swap Disk Space and Setup Swap File
-name: 🔄 Swap Disk Space
-description: Inspect Disk Usage and Create and Enable a 4G Swap File
+# Disk Diagnostics and Swap Setup Composite Action
+# Requirements:
+#   - Linux Runner with Passwordless Sudo
+#   - Permission to run swapon (Often Blocked Inside Containers)
+# Swap Helps Avoid Out-of-Memory Failures; does Not Add Disk
+# Space (it Uses Some) and it does Not Make Builds Faster
+name: 🔄 Setup Swap
+description: Inspect Disk Usage and Create and Enable a Swap File
+# Defaults Keep the Original Path and 4 GiB Size
+inputs:
+  SWAPSIZE:
+    description: Swap Size in GiB (Whole Number)
+    required: false
+    default: '4'
+  SWAPFILE:
+    description: Absolute Path of the Swap File (will be Overwritten)
+    required: false
+    default: /swapfile
+  RESERVE:
+    description: Free Disk Space in GiB to Keep After Creating Swap
+    required: false
+    default: '5'
 runs:
   using: composite
   steps:
-    # Inspect Disk Usage and Workspace Size
-    - name: 🔄 Swap Disk Space
+    # Diagnostics Only: Nothing is Changed or Deleted
+    - name: 🔎 Inspect Disk Usage
       shell: bash
-      # Import Environment Variable
-      env:
-        # Workspace Directory
-        WORKSPACEDIR: ${{ env.WORKSPACEDIR }}
-      # Enable Strict Error Handling
       run: |
-        set -euo pipefail
-        # Display Filesystem Disk Usage
-        echo "└─ 📌 Filesystem Disk Usage      :"
+        set -Eeuo pipefail
+        # Fall Back to the GitHub Workspace if WORKSPACEDIR is Unset
+        DIR="${WORKSPACEDIR:-$GITHUB_WORKSPACE}"
+        echo "└─ 📌 Filesystem Disk Usage :"
         df -hT
-        # Display Workspace Directory Size
-        echo "└─ 📌 Workspace Directory Size   :"
-        du -sh "$WORKSPACEDIR" 2>/dev/null || true
-        # Display 10 Largest Workspace Directories
-        echo "└─ 🔎 Top 10 Largest Directories :"
-        du -h --max-depth=1 "$WORKSPACEDIR" 2>/dev/null | sort -hr | head -n 10 || true
-        # Confirm Disk Diagnostics are Complete
-        echo "└─ 🎉 Done..."
+        
+        if [[ ! -d "$DIR" ]]; then
+          echo "::warning::Workspace Directory Not Found : $DIR"
+          exit 0
+        fi
+        
+        echo "└─ 📌 Workspace Total and Largest Directories :"
+        
+        # One Scan; the First Line is Normally the Workspace Total
+        du -h --max-depth=1 "$DIR" 2>/dev/null | sort -hr | head -n 11 || true
 
-    # Create and Enable Swap File
     - name: 💾 Setup Swap File
       shell: bash
-      # Enable Strict Error Handling
+      # Pass Inputs Through Environment to Avoid Script Injection
+      env:
+        SIZEGB: ${{ inputs.SWAPSIZE }}
+        SWAPFILE: ${{ inputs.SWAPFILE }}
+        RESERVEGB: ${{ inputs.RESERVE }}
       run: |
-        set -euo pipefail
-        # Define Swap File Path and Size
-        SWAPFILE="/swapfile"
-        SWAPSIZE="4G"
-        # Check Whether Swap is Already Active
-        echo "└─ 🔍 Checking Existing Swap..."
-        if swapon --show=NAME --noheadings | grep -Fxq "$SWAPFILE"; then
-          echo "└─ ℹ️ Swap Already Active : $SWAPFILE"
+        set -Eeuo pipefail
+        # Validate Inputs
+        if [[ ! "$SIZEGB" =~ ^[1-9][0-9]*$ || ! "$RESERVE_GB" =~ ^(0|[1-9][0-9]*)$ ]]; then
+          echo "::error::SWAPSIZE and RESERVE must be whole numbers"
+          exit 1
+        fi
+        
+        if [[ "$SWAPFILE" != /* ]] || [[ -e "$SWAPFILE" && ! -f "$SWAPFILE" ]]; then
+          echo "::error::SWAPFILE must be an Absolute Path to a regular File"
+          exit 1
+        fi
+        
+        GIB=$(( 1024 * 1024 * 1024 ))
+        WANTED=$(( SIZE_GB * GIB ))
+
+        # Reuse Active Swap Only if it is Large Enough
+        ACTIVE=$(swapon --show=NAME,SIZE --bytes --noheadings |
+          awk -v f="$SWAPFILE" '$1 == f {print $2}')
+          
+        # Usable Swap is Slightly Smaller than the File (Header Page)
+        if [[ -n "$ACTIVE" ]] && (( ACTIVE + 1048576 >= WANTED )); then
+          echo "└─ [Info] ℹ️ Swap Already Active and Large Enough : $SWAPFILE"
           free -h
           exit 0
         fi
 
-        # Create the Swap File
-        echo "└─ 📦 Creating $SWAPSIZE Swap at $SWAPFILE..."
-        # Remove Stale Swap File if It Exists but Is Not Active
-        if [ -e "$SWAPFILE" ]; then
-          echo "└─ 🧹 Removing Stale Swap File..."
-          sudo swapoff "$SWAPFILE" 2>/dev/null || true
-          sudo rm -f "$SWAPFILE"
+        # Check Disk Space Before Removing Anything
+        AVAIL=$(df --output=avail -B1 "$(dirname "$SWAPFILE")" | tail -n 1)
+        OLD=0
+        if [[ -f "$SWAPFILE" ]]; then
+          OLD=$(sudo stat -c %s "$SWAPFILE")
+        fi
+        
+        if (( AVAIL + OLD < WANTED + RESERVEGB * GIB )); then
+          echo "::error::Not Enough Disk Space For ${SIZEGB} GiB Swap Plus ${RESERVEGB} GiB Reserve"
+          exit 1
         fi
 
-        # Try Fallocate First
-        if sudo fallocate -l "$SWAPSIZE" "$SWAPFILE"; then
-          echo "└─ 🎉 Fallocate Succeeded"
-        else
-          # Fall Back to DD if Fallocate Fails
-          echo "└─ ⚠️ Fallocate Failed → Falling Back to DD"
-          sudo dd \
-            if=/dev/zero \
-            of="$SWAPFILE" \
-            bs=1M \
-            count=4096 \
-            status=progress
+        # Remove the Old or Undersized Swap File
+        if [[ -n "$ACTIVE" ]]; then
+          echo "└─ [Info] ♻️ Replacing Undersized Swap..."
+          sudo swapoff "$SWAPFILE"
+        fi
+        
+        sudo rm -f "$SWAPFILE"
+
+        # Create and Enable
+        # Allocation Method : Fallocate or DD
+        createswap() {
+          sudo rm -f "$SWAPFILE" &&
+          
+          # Create with Secure Permissions Before Writing Data
+          sudo install -m 600 /dev/null "$SWAPFILE" &&
+          if [[ "$1" == fallocate ]]; then
+            sudo fallocate -l "$WANTED" "$SWAPFILE"
+          else
+            sudo dd if=/dev/zero of="$SWAPFILE" bs=1M count=$(( SIZEGB * 1024 )) status=progress
+          fi &&
+          
+          sudo mkswap "$SWAPFILE" &&
+          sudo swapon "$SWAPFILE"
+        }
+
+        # Fallocate is Fast, but Swapon Rejects its Files on some
+        # File Systems, so Retry the Whole Sequence with DD
+        if ! createswap fallocate; then
+          echo "└─ [Warn] ⚠️ Fallocate Method Failed → Falling Back to DD"
+          if ! createswap dd; then
+            sudo rm -f "$SWAPFILE"
+            echo "::error::Could Not Enable Swap"
+            exit 1
+          fi
         fi
 
-        # Set Secure Swap File Permissions
-        sudo chmod 600 "$SWAPFILE"
-        # Initialize Swap
-        echo "└─ 🔧 Initializing Swap..."
-        sudo mkswap "$SWAPFILE"
-        # Enable Swap
-        echo "└─ 🚀 Enabling Swap..."
-        sudo swapon "$SWAPFILE"
-        # Confirm Swap is Enabled Successfully
-        echo "└─ 🎉 Swap Enabled Successfully"
-        # Display Swap Status
-        echo "------------ Swap ------------"
+        # Report the Result
+        echo "└─ [Info] 🎉 Swap Enabled Successfully"
         swapon --show
-        # Display Memory Status
-        echo "----------- Memory -----------"
         free -h
+        df -h "$(dirname "$SWAPFILE")"
