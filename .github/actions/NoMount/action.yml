@@ -1,26 +1,25 @@
 name: NoMount Kernel Integration and Package
 description: Integrate NoMount Into Kernel, Compile Userspace Binaries and Package Module
-# Define Inputs Passed From Calling Workflow
+# Inputs Passed From the Calling Workflow
 inputs:
-  # Select NoMount Source Branch to Integrate
+  # Which NoMount Branch to Integrate (NoMount = Master, NoMount-Dev = Dev)
   NOMOUNT:
     description: Selected NoMount Branch
     required: true
-# Expose Verified NoMount Source Metadata and Generated Package Paths
+# Values Handed Back to the Calling Workflow
 outputs:
-  # Return Short SHA of Verified NoMount Commit
+  # Short SHA of the Verified NoMount Commit
   nomountsha:
     description: Verified NoMount Source Commit (Short SHA)
     value: ${{ steps.nomount.outputs.nomountsha }}
-  # Return Absolute Path of Generated NoMount ZIP
+  # Absolute Path of the Generated Module Zip
   nomountzip:
-    description: Generated NoMount Userspace Module ZIP
+    description: Generated NoMount Userspace Module Zip
     value: ${{ steps.nomount.outputs.nomountzip }}
-  # Return Absolute Path of Generated NoMount ZIP Checksum
+  # Absolute Path of the Generated Zip Checksum File
   nomountchecksum:
-    description: Generated NoMount ZIP SHA-256 Checksum
+    description: Generated NoMount Zip SHA-256 Checksum
     value: ${{ steps.nomount.outputs.nomountchecksum }}
-# Configure Composite Action and Run NoMount Integration
 runs:
   using: composite
   steps:
@@ -33,229 +32,224 @@ runs:
         KERNELVERSION: ${{ env.KERNELVERSION }}
         NOMOUNT: ${{ inputs.NOMOUNT }}
       run: |
+        # Fail on Any Error, Unset Variable or Failed Pipe Stage
         set -Eeuo pipefail
 
-        # Define NoMount Source, Binary, Module and Output Paths
+        # Report the Exact Line that Failed so Broken Runs are Easy to Debug
+        trap 'rc=$?; echo "└─ ⛔ [Error] Step Failed at Line ${LINENO} (Exit Code ${rc})"; Exit "$rc"' ERR
+
+        # Track Total Runtime For the Final Report
+        SECONDS=0
+
+        # Helper Functions (Keep the Main Flow Short and Readable)
+        # Print an Informational Line
+        info() { echo "└─ 📌 [Info] $*"; }
+
+        # Print an Error (Also as a GitHub Annotation) and Stop the Step
+        fail() {
+          echo "└─ ⛔ [Warn] $*"
+          echo "::error::$*"
+          exit 1
+        }
+
+        # Open a Collapsible Log Group, Closing the Previous One First
+        OPENGROUP=0
+        section() {
+          if (( OPENGROUP )); then echo "::endgroup::"; fi
+          echo "::group::$1"
+          OPENGROUP=1
+        }
+
+        # Close the Current Log Group so the Final Report Stays Expanded
+        close_section() {
+          if (( OPENGROUP )); then echo "::endgroup::"; OPENGROUP=0; fi
+        }
+
+        # Fail unless a regular file exists
+        require_file() { [[ -f "$1" ]] || fail "$2"; }
+
+        # Fail Unless a Non-Empty Executable File Exists
+        require_exec() { [[ -s "$1" && -x "$1" ]] || fail "$2"; }
+
+        # Retry a Flaky Network Command up to 3 Times with Growing Delay
+        retry() {
+          local attempt
+          for attempt in 1 2 3; do
+            if "$@"; then return 0; fi
+            echo "└─ ⚠️ [Info] Attempt ${attempt}/3 failed : $1 $2"
+            sleep $(( attempt * 5 ))
+          done
+          return 1
+        }
+
+        # Paths and Constants
+        NOMOUNTREPO="https://github.com/maxsteeel/nomount.git"
         NOMOUNTBRANCH="$NOMOUNT"
         NOMOUNTSOURCE="${WORKDIR}/nomount-source"
         NOMOUNTBIN="${WORKDIR}/nomount-bin"
         NOMOUNTMODULEDIR="${WORKDIR}/nomount-userspace"
         NOMOUNTOUTDIR="${WORKDIR}/output"
-        # Validate Required Workflow Environment Variables
+        BASEDESCRIPTION="Replaces Overlay File System and Magic Mount with Virtual File System-Based Path Redirection"
+
+        section "NoMount Validation"
+
+        # Make Sure Every Variable the Workflow must Provide is Set
         for VARIABLE in WORKDIR COMMONKERNELFOLDER KERNELVERSION NOMOUNT; do
-          if [[ -z "${!VARIABLE:-}" ]]; then
-            echo "└─ ⛔ [Warn] Required Environment Variable Missing : $VARIABLE"
-            exit 1
-          fi
-          
+          [[ -n "${!VARIABLE:-}" ]] || fail "Required Environment Variable Missing : $VARIABLE"
         done
 
-        # Verify Required Build Directories Exist
-        [[ -d "$WORKDIR" ]] || {
-          echo "└─ ⛔ [Warn] Work Directory Missing : $WORKDIR"
-          exit 1
-        }
-        [[ -d "$COMMONKERNELFOLDER" ]] || {
-          echo "└─ ⛔ [Warn] Kernel Common Directory Missing : $COMMONKERNELFOLDER"
-          exit 1
-        }
-        # Verify Required Build Utilities Exist
-        for TOOL in git awk sed grep readlink zig zip unzip sha256sum cat ls; do
-          command -v "$TOOL" >/dev/null 2>&1 || {
-            echo "└─ ⛔ [Warn] Required Build Utility Missing : $TOOL"
-            exit 1
-          }
-          
+        # Kernel Version Ends up in a File Name, so Only Allow Safe Characters
+        [[ "$KERNELVERSION" =~ ^[A-Za-z0-9._+-]+$ ]] || fail "Unsafe Characters in Kernel Version : $KERNELVERSION"
+
+        # Make Sure the Build Directories Exist
+        [[ -d "$WORKDIR" ]] || fail "Work Directory Missing : $WORKDIR"
+        [[ -d "$COMMONKERNELFOLDER" ]] || fail "Kernel Common Directory Missing : $COMMONKERNELFOLDER"
+
+        # Check Every Tool up Front so the Run Fails Early, Not Halfway Through
+        for TOOL in git awk sed grep readlink find touch timeout zig sstrip file wc install zip unzip sha256sum cat ls; do
+          command -v "$TOOL" >/dev/null 2>&1 || fail "Required Build Utility Missing : $TOOL"
         done
-   
-        # Display Initial Integration Information
+
         echo "NoMount Kernel Integration and Package"
         echo "└─ 📂 [Info] Work Directory : $WORKDIR"
         echo "└─ 📂 [Info] Kernel Source  : $COMMONKERNELFOLDER"
         echo "└─ 📦 [Info] NoMount Branch : $NOMOUNTBRANCH"
         echo "└─ 📌 [Info] Kernel Version : $KERNELVERSION"
-        # Enter Kernel Common Source Directory
-        cd "$COMMONKERNELFOLDER"
-        # Resolve Selected NoMount Source Branch
+
+        # Map the Griendly Input Name to the Real Git Branch
         case "$NOMOUNTBRANCH" in
           NoMount)
             NOMOUNTGITBRANCH="master"
             ;;
+            
           NoMount-Dev)
             NOMOUNTGITBRANCH="dev"
             ;;
+            
           *)
-            echo "└─ ⛔ [Warn] Invalid NoMount Branch : $NOMOUNTBRANCH"
-            echo "└─ ⚠️ [Info] Supported Branches     : NoMount, NoMount-Dev"
-            exit 1
+            echo "└─ ⚠️ [Info] Supported Branches : NoMount, NoMount-Dev"
+            fail "Invalid NoMount Branch : $NOMOUNTBRANCH"
             ;;
+            
         esac
-        # Display Resolved NoMount Branch
         echo "└─ 📌 [Info] Selected Branch : $NOMOUNTBRANCH"
         echo "└─ 📌 [Info] Git Branch      : $NOMOUNTGITBRANCH"
-        # Verify Remote NoMount Source Revision
+
+        section "NoMount Source Verification"
+
+        # Work From the Kernel Tree Because Setup Script Expects it as Current Directory
+        cd "$COMMONKERNELFOLDER"
+
+        # Ask the Remote Which Commit the Branch Points to (with a Timeout so it Cannot Hang)
         echo "└─ 🔎 [Info] Verifying NoMount Remote Branch..."
         REMOTECOMMIT="$(
-          git ls-remote \
-            "https://github.com/maxsteeel/nomount.git" \
-            "refs/heads/${NOMOUNTGITBRANCH}" |
+          retry timeout 60 git ls-remote "$NOMOUNTREPO" "refs/heads/${NOMOUNTGITBRANCH}" |
           awk 'NR == 1 { print $1 }'
         )"
-        [[ -n "$REMOTECOMMIT" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Remote Branch Not Found"
-          echo "└─ 📌 [Info] Expected Reference : refs/heads/${NOMOUNTGITBRANCH}"
-          exit 1
+        [[ -n "$REMOTECOMMIT" ]] || fail "NoMount Remote Branch Not Found : Refs / Heads / ${NOMOUNTGITBRANCH}"
+        info "Remote Commit : $REMOTECOMMIT"
+
+        # Clone Helper so the Retry Wrapper can Start From a Clean Directory Each Time
+        clone_nomount() {
+          rm -rf "$NOMOUNTSOURCE"
+          timeout 300 git clone \
+            --depth=1 \
+            --branch "$NOMOUNTGITBRANCH" \
+            --single-branch \
+            "$NOMOUNTREPO" \
+            "$NOMOUNTSOURCE"
         }
-        echo "└─ 📌 [Info] Remote Commit : $REMOTECOMMIT"
-        # Clone Verified NoMount Source
+
         echo "└─ 📥 [Info] Cloning NoMount Source..."
-        rm -rf "$NOMOUNTSOURCE"
-        git clone \
-          --depth=1 \
-          --branch "$NOMOUNTGITBRANCH" \
-          --single-branch \
-          "https://github.com/maxsteeel/nomount.git" \
-          "$NOMOUNTSOURCE"
-        # Detect Actual Checked-Out Branch and Commit SHA
-        ACTUALBRANCH="$(
-          git -C "$NOMOUNTSOURCE" branch --show-current
-        )"
-        ACTUALCOMMIT="$(
-          git -C "$NOMOUNTSOURCE" rev-parse HEAD
-        )"
-        # Display Source Checkout Details
-        echo "└─ 📂 [Info] NoMount Source    : $NOMOUNTSOURCE"
+        retry clone_nomount || fail "NoMount Clone Failed After 3 Attempts"
+
+        # Read Back what was Really Checked Out
+        ACTUALBRANCH="$(git -C "$NOMOUNTSOURCE" branch --show-current)"
+        ACTUALCOMMIT="$(git -C "$NOMOUNTSOURCE" rev-parse HEAD)"
+        # Commit Timestamp is Used Later to Make the Zip Reproducible
+        COMMITEPOCH="$(git -C "$NOMOUNTSOURCE" log -1 --format=%ct)"
+
+        echo "└─ 📂 [Info] NoMount Source   : $NOMOUNTSOURCE"
         echo "└─ 📌 [Info] Requested Branch : $NOMOUNTGITBRANCH"
         echo "└─ 📌 [Info] Checked-Out      : $ACTUALBRANCH"
         echo "└─ 📌 [Info] NoMount Commit   : $ACTUALCOMMIT"
-        # Verify Checked-Out Branch Matches Requested Branch
-        [[ "$ACTUALBRANCH" == "$NOMOUNTGITBRANCH" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Branch Verification Failed"
-          echo "└─ 📌 [Info] Expected : $NOMOUNTGITBRANCH"
-          echo "└─ 📌 [Info] Actual   : $ACTUALBRANCH"
-          exit 1
-        }
-        # Verify Checked-Out Commit Matches Remote Reference
-        [[ "$ACTUALCOMMIT" == "$REMOTECOMMIT" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Commit Verification Failed"
-          echo "└─ 📌 [Info] Expected : $REMOTECOMMIT"
-          echo "└─ 📌 [Info] Actual   : $ACTUALCOMMIT"
-          exit 1
-        }
-        echo "└─ 📌 [Info] NoMount Branch Verified"
-        echo "└─ 📌 [Info] NoMount Commit Verified"
-        # Generate Short Commit SHA
+
+        # Branch and Commit must Match what the Remote Reported (Guards Against Races or Tampering)
+        [[ "$ACTUALBRANCH" == "$NOMOUNTGITBRANCH" ]] ||
+          fail "NoMount Branch Verification Failed (expected $NOMOUNTGITBRANCH, got $ACTUALBRANCH)"
+        [[ "$ACTUALCOMMIT" == "$REMOTECOMMIT" ]] ||
+          fail "NoMount Commit Verification Failed (expected $REMOTECOMMIT, got $ACTUALCOMMIT)"
+        info "NoMount Branch Verified"
+        info "NoMount Commit Verified"
+
         NOMOUNTSHA="${ACTUALCOMMIT:0:7}"
-        echo "└─ 📌 [Info] Full Commit SHA  : $ACTUALCOMMIT"
-        echo "└─ 📌 [Info] Short Commit SHA : $NOMOUNTSHA"
-        # Export Verified Short SHA For Calling Workflow
+        info "Full Commit SHA  : $ACTUALCOMMIT"
+        info "Short Commit SHA : $NOMOUNTSHA"
+
+        # Hand the short SHA to the calling workflow right away
         echo "nomountsha=$NOMOUNTSHA" >> "$GITHUB_OUTPUT"
-        # Verify Required NoMount Repository Files
-        [[ -f "$NOMOUNTSOURCE/kernel/setup.sh" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Setup Script Missing"
-          exit 1
-        }
-        [[ -f "$NOMOUNTSOURCE/userspace/src/nm.c" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Userspace Source Missing"
-          exit 1
-        }
-        [[ -f "$NOMOUNTSOURCE/module/module.prop" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Module.prop Missing"
-          exit 1
-        }
-        [[ -f "$NOMOUNTSOURCE/module/common.sh" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Common Configuration Missing"
-          exit 1
-        }
-        echo "└─ 📌 [Info] NoMount Repository Verified"
-        # Integrate NoMount Into Kernel Source
+
+        # Make Sure the Upstream Layout Still Looks the Way this Action Expects
+        require_file "$NOMOUNTSOURCE/kernel/setup.sh"        "NoMount Setup Script Missing"
+        require_file "$NOMOUNTSOURCE/userspace/src/nm.c"     "NoMount Userspace Source Missing"
+        require_file "$NOMOUNTSOURCE/userspace/src/nm.h"     "NoMount Userspace Header Missing"
+        require_file "$NOMOUNTSOURCE/module/module.prop"     "NoMount Module.prop Missing"
+        require_file "$NOMOUNTSOURCE/module/common.sh"       "NoMount Common Configuration Missing"
+        info "NoMount Repository Verified"
+
+        section "NoMount Kernel Integration"
+
+        # Let the Official Setup Script Wire NoMount into the Kernel Tree
         echo "└─ 🚀 [Info] Running Official NoMount Method 1 Setup..."
         bash "$NOMOUNTSOURCE/kernel/setup.sh" "$NOMOUNTGITBRANCH"
-        # Verify Setup Created Expected Kernel Integration
+
+        # Setup Script must have Created the File System / NoMount Symlink
         echo "└─ 🔎 [Info] Verifying NoMount Kernel Integration..."
-        [[ -L "$COMMONKERNELFOLDER/fs/nomount" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Symlink Missing"
-          exit 1
-        }
-        NOMOUNTKDIR="$(
-          readlink -f "$COMMONKERNELFOLDER/fs/nomount"
-        )"
-        [[ -d "$NOMOUNTKDIR" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Kernel Source Target Missing"
-          exit 1
-        }
+        [[ -L "$COMMONKERNELFOLDER/fs/nomount" ]] || fail "NoMount Symlink Missing"
+        NOMOUNTKDIR="$(readlink -f "$COMMONKERNELFOLDER/fs/nomount")"
+        [[ -d "$NOMOUNTKDIR" ]] || fail "NoMount Kernel Source Target Missing (Broken Symlink)"
         echo "└─ 📂 [Info] Kernel Source  : $COMMONKERNELFOLDER"
         echo "└─ 📂 [Info] NoMount Kernel : $NOMOUNTKDIR"
-        # Verify Required NoMount Kernel Source Files
+
+        # Core Kernel files must be Reachable Through the Symlink
         for FILE in Kconfig Makefile nomount.c; do
-          [[ -f "$COMMONKERNELFOLDER/fs/nomount/$FILE" ]] || {
-            echo "└─ ⛔ [Warn] NoMount Kernel Source File Missing : $FILE"
-            exit 1
-          }
-          
+          require_file "$COMMONKERNELFOLDER/fs/nomount/$FILE" "NoMount Kernel Source File Missing : $FILE"
         done
 
-        # Verify NoMount Kernel Configuration is Registered
-        grep -qF 'source "fs/nomount/Kconfig"' \
-          "$COMMONKERNELFOLDER/fs/Kconfig" || {
-          echo "└─ ⛔ [Warn] NoMount Kconfig Registration Missing"
-          exit 1
-        }
-        # Verify NoMount Kernel Makefile is Registered
-        grep -qF 'obj-$(CONFIG_NOMOUNT) += nomount/' \
-          "$COMMONKERNELFOLDER/fs/Makefile" || {
-          echo "└─ ⛔ [Warn] NoMount Makefile Registration Missing"
-          exit 1
-        }
-        echo "└─ 📌 [Info] NoMount Symlink Verified"
-        echo "└─ 📌 [Info] NoMount Source Files Verified"
-        echo "└─ 📌 [Info] NoMount Kernel Integration Verified"
-        # Verify Original NoMount Source Revision was Preserved
-        SETUPCOMMIT="$(
-          git -C "$NOMOUNTSOURCE" rev-parse HEAD
-        )"
-        [[ "$SETUPCOMMIT" == "$ACTUALCOMMIT" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Source Commit Changed During Setup"
-          echo "└─ 📌 [Info] Original : $ACTUALCOMMIT"
-          echo "└─ 📌 [Info] Current  : $SETUPCOMMIT"
-          exit 1
-        }
-        echo "└─ 📌 [Info] NoMount Source Revision Preserved"
-        # Compile NoMount Userspace Binaries
+        # Kernel Configuration and Makefile Hooks must be Registered or CONFIG NOMOUNT Never Builds
+        grep -qF 'source "fs/nomount/Kconfig"' "$COMMONKERNELFOLDER/fs/Kconfig" ||
+          fail "NoMount Kernel Configuration Registration Missing"
+        grep -qF 'obj-$(CONFIG_NOMOUNT) += nomount/' "$COMMONKERNELFOLDER/fs/Makefile" ||
+          fail "NoMount Makefile Registration Missing"
+        info "NoMount Symlink Verified"
+        info "NoMount Source Files Verified"
+        info "NoMount Kernel Integration Verified"
+
+        # Setup must Not Move the Userspace Source to Another Commit
+        SETUPCOMMIT="$(git -C "$NOMOUNTSOURCE" rev-parse HEAD)"
+        [[ "$SETUPCOMMIT" == "$ACTUALCOMMIT" ]] ||
+          fail "NoMount Source Commit Changed During Setup (was $ACTUALCOMMIT, Now $SETUPCOMMIT)"
+        info "NoMount Source Revision Preserved"
+
+        section "NoMount Userspace Compilation"
+
         NOMOUNTUSERDIR="${NOMOUNTSOURCE}/userspace"
-        NOMOUNTUSERSRC="${NOMOUNTUSERDIR}/src/nm.c"
-        NOMOUNTHDR="${NOMOUNTUSERDIR}/src/nm.h"
         echo "NoMount Userspace Compilation"
-        echo "└─ 📂 [Info] Source : $NOMOUNTUSERSRC"
+        echo "└─ 📂 [Info] Source : ${NOMOUNTUSERDIR}/src/nm.c"
         echo "└─ 📌 [Info] Branch : $NOMOUNTGITBRANCH"
-        [[ -f "$NOMOUNTUSERSRC" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Userspace Source Not Found"
-          exit 1
-        }
-        [[ -f "$NOMOUNTHDR" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Userspace Header Not Found"
-          exit 1
-        }
-        # Verify Required Userspace Build Utilities
-        for TOOL in zig sstrip file wc install; do
-          command -v "$TOOL" >/dev/null 2>&1 || {
-            echo "└─ ⛔ [Warn] Required Build Utility Missing : $TOOL"
-            exit 1
-          }
-          
-        done
 
-        # Recreate Clean Binary Directory
+        # Start From a Clean Binary Directory Every Run
         rm -rf "$NOMOUNTBIN"
         mkdir -p "$NOMOUNTBIN"
-        # Enter NoMount Userspace Source Directory
+
+        # Compile From the SRC Directory so Includes Resolve Like Upstream
         cd "${NOMOUNTUSERDIR}/src"
-        # Select Compilation Method According to Source Branch
+
+        # Dev and Master Branches use Different Upstream Build Methods
         if [[ "$NOMOUNTGITBRANCH" == "dev" ]]; then
-          # NoMount-Dev Uses Standard POSIX and libc Functions
+          # Dev Uses Standard POSIX and LIBC, so Link Statically Against MUSL
           echo "└─ 📌 [Info] Build Mode : Static MUSL LIBC"
-          echo "└─ 🔧 [Info] Preparing NoMount-Dev ARM64 Build..."
-          # Compile ARM64 Userspace Binary with MUSL LIBC
+
           echo "└─ 🔨 [Info] Building NoMount-ARM64..."
           zig cc \
             -target aarch64-linux-musl \
@@ -266,7 +260,7 @@ runs:
             nm.c \
             -lc \
             -o "${NOMOUNTBIN}/nm-arm64"
-          # Compile ARM32 Userspace Binary with MUSL LIBC
+
           echo "└─ 🔨 [Info] Building NoMount-ARM..."
           zig cc \
             -target arm-linux-musleabihf \
@@ -278,10 +272,9 @@ runs:
             -lc \
             -o "${NOMOUNTBIN}/nm-arm"
         else
-          # Stable NoMount Master Uses Official Upstream Freestanding Build Method
+          # Master Uses the Official Upstream Freestanding Flags (No LIBC at All)
           echo "└─ 📌 [Info] Build Mode : Official Freestanding"
-          echo "└─ 🔧 [Info] Preparing NoMount Master Build..."
-          # Compile ARM64 Userspace Binary Using Official Upstream Flags
+
           echo "└─ 🔨 [Info] Building NoMount-ARM64..."
           zig cc \
             -target aarch64-linux \
@@ -298,7 +291,7 @@ runs:
             -mllvm -enable-machine-outliner=always \
             nm.c \
             -o "${NOMOUNTBIN}/nm-arm64"
-          # Compile ARM32 Userspace Binary Using Official Upstream Flags
+
           echo "└─ 🔨 [Info] Building NoMount-ARM..."
           zig cc \
             -target arm-linux \
@@ -317,228 +310,169 @@ runs:
             -o "${NOMOUNTBIN}/nm-arm"
         fi
 
-        # Verify Both Compiled Binaries Exist and are Executable
+        # Both Binaries must Exist Before Stripping
         for BINARY in nm-arm64 nm-arm; do
-          [[ -s "${NOMOUNTBIN}/${BINARY}" && -x "${NOMOUNTBIN}/${BINARY}" ]] || {
-            echo "└─ ⛔ [Warn] NoMount Binary Compilation Failed : $BINARY"
-            exit 1
-          }
-          
+          require_exec "${NOMOUNTBIN}/${BINARY}" "NoMount Binary Compilation Failed : $BINARY"
         done
 
-        # Display Binary Sizes Before Stripping
         echo "└─ 📊 [Info] Binary Sizes Before Stripping"
         wc -c "${NOMOUNTBIN}/nm-arm64" "${NOMOUNTBIN}/nm-arm"
-        # Strip Binaries Using Original SStrip Method
+
+        # Shrink the Binaries with SStrip (Same Method as Upstream)
         echo "└─ 🧹 [Info] Stripping NoMount Binaries..."
         sstrip -z "${NOMOUNTBIN}/nm-arm64" "${NOMOUNTBIN}/nm-arm"
-        # Display Binary Sizes After Stripping
+
         echo "└─ 📊 [Info] Binary Sizes After Stripping"
         wc -c "${NOMOUNTBIN}/nm-arm64" "${NOMOUNTBIN}/nm-arm"
-        # Inspect Compiled Binary Architectures
+
+        # Show and Check the Real Architectures so a Wrong Target Cannot Ship Silently
         echo "└─ 🔎 [Info] Inspecting NoMount Binaries..."
-        file "${NOMOUNTBIN}/nm-arm64" "${NOMOUNTBIN}/nm-arm"
-        # Verify Compiled Binaries After Stripping
+        ARM64INFO="$(file "${NOMOUNTBIN}/nm-arm64")"
+        ARMINFO="$(file "${NOMOUNTBIN}/nm-arm")"
+        echo "$ARM64INFO"
+        echo "$ARMINFO"
+        grep -Eq 'ELF 64-bit.*(aarch64|ARM)' <<<"$ARM64INFO" || fail "NM-ARM64 is Not an ARM64 ELF Binary"
+        grep -Eq 'ELF 32-bit.*ARM' <<<"$ARMINFO" || fail "NM-ARM is Not an ARM32 ELF Binary"
+
+        # Stripping must Not have Emptied or Broken the Binaries
         for BINARY in nm-arm64 nm-arm; do
-          [[ -s "${NOMOUNTBIN}/${BINARY}" && -x "${NOMOUNTBIN}/${BINARY}" ]] || {
-            echo "└─ ⛔ [Warn] NoMount Binary Verification Failed : $BINARY"
-            exit 1
-          }
-          
+          require_exec "${NOMOUNTBIN}/${BINARY}" "NoMount Binary Verification Failed : $BINARY"
         done
 
-        # Report Successful Compilation
         echo "└─ 🎉 [Result] NoMount-ARM64 Compiled Successfully"
         echo "└─ 🎉 [Result] NoMount-ARM Compiled Successfully"
-        # Prepare NoMount Userspace Module Package
+
+        section "NoMount Userspace Packaging"
+
         echo "NoMount Userspace Packaging"
-        # Recreate Clean Module Package Directory
+
+        # Fresh Package Directory; the Output Directory is Kept Because Other Steps Use it
         rm -rf "$NOMOUNTMODULEDIR"
         mkdir -p "${NOMOUNTMODULEDIR}/bin"
-        # Create Output Directory Without Removing Other Workflow Assets
         mkdir -p "$NOMOUNTOUTDIR"
-        # Copy Original NoMount Module Files Into Package
-        cp -a "$NOMOUNTSOURCE/module/." \
-          "$NOMOUNTMODULEDIR/"
-        # Define NoMount Base Description
-        BASEDESCRIPTION="Replaces Overlay File System and Magic Mount with Virtual File System-Based Path Redirection"
-        # Customize NoMount Module Metadata
+
+        # Start From the Untouched Upstream Module Files
+        cp -a "$NOMOUNTSOURCE/module/." "$NOMOUNTMODULEDIR/"
+
         echo "└─ 📝 [Info] Updating NoMount Module Metadata and Configuration..."
-        # Update Module Version, Author and Description
+
+        # Keep Only the VX.Y Version, Set Author and Description, Drop the Update URL
         sed -i \
           -e 's/^version=\(v[0-9.]*\).*/version=\1/' \
           -e 's/^author=.*/author=Andrei/' \
           -e "s|^description=.*|description=${BASEDESCRIPTION}|" \
           -e '/^updateJson=/d' \
           "$NOMOUNTMODULEDIR/module.prop"
-        # Normalize Version Code to 1 When Property Exists
+
+        # Force Version Code to 1 (Add it if Upstream does Not have One)
         if grep -q '^versionCode=' "$NOMOUNTMODULEDIR/module.prop"; then
-          sed -i 's/^versionCode=.*/versionCode=1/' \
-            "$NOMOUNTMODULEDIR/module.prop"
+          sed -i 's/^versionCode=.*/versionCode=1/' "$NOMOUNTMODULEDIR/module.prop"
         else
           printf '%s\n' 'versionCode=1' >> "$NOMOUNTMODULEDIR/module.prop"
         fi
 
-        # Replace Only Exact Original Base Description Assignment
+        # Replace Only the Exact Original Base Description Line in Common Script
         sed -i \
           's|^BASE_DESC="A metamodule that replaces OverlayFS/MagicMount with VFS path redirection\."$|BASE_DESC="'"${BASEDESCRIPTION}"'"|' \
           "$NOMOUNTMODULEDIR/common.sh"
-        # Verify Updated Module Metadata
-        grep -E '^(name|version|versionCode|author|description)=' \
-          "$NOMOUNTMODULEDIR/module.prop"
-        # Verify Exact Updated Base Description Assignment
-        grep -Fx "BASE_DESC=\"${BASEDESCRIPTION}\"" \
-          "$NOMOUNTMODULEDIR/common.sh" || {
-          echo "└─ ⛔ [Warn] NoMount Base Description Update Verification Failed"
-          exit 1
-        }
-        # Verify Original Base Description Assignment No Longer Exists
-        if grep -Fq \
-          'BASE_DESC="A metamodule that replaces OverlayFS/MagicMount with VFS path redirection."' \
+
+        # Show the Final Metadata in the Log
+        grep -E '^(name|version|versionCode|author|description)=' "$NOMOUNTMODULEDIR/module.prop"
+
+        # New Description must be Present and the Old One Gone
+        grep -Fx "BASE_DESC=\"${BASEDESCRIPTION}\"" "$NOMOUNTMODULEDIR/common.sh" ||
+          fail "NoMount Base Description Update Verification Failed"
+        if grep -Fq 'BASE_DESC="A metamodule that replaces OverlayFS/MagicMount with VFS path redirection."' \
           "$NOMOUNTMODULEDIR/common.sh"; then
-          echo "└─ ⛔ [Warn] Original Base Description Assignment Still Exists"
-          exit 1
+          fail "Original Base Description Assignment Still Exists"
+        fi
+        info "NoMount Module Metadata Updated"
+        info "Exact Base Description Assignment Updated"
+
+        # Windows Line Endings Break Shell Scripts on Android, so Flag them Early
+        if grep -rlU $'\r' --include='*.sh' --include='module.prop' "$NOMOUNTMODULEDIR" >/dev/null 2>&1; then
+          echo "└─ ⚠️ [Info] CRLF Line Endings Found in Module Scripts (may Break Installation)"
         fi
 
-        echo "└─ 📌 [Info] NoMount Module Metadata Updated"
-        echo "└─ 📌 [Info] Exact Base Description Assignment Updated"
-        # Install Compiled Userspace Binaries Into Module
-        install -m 0755 \
-          "${NOMOUNTBIN}/nm-arm64" \
-          "${NOMOUNTMODULEDIR}/bin/nm-arm64"
-        install -m 0755 \
-          "${NOMOUNTBIN}/nm-arm" \
-          "${NOMOUNTMODULEDIR}/bin/nm-arm"
-        # Verify All Packaged Binaries
+        # Put the Compiled Binaries into the Module
+        install -m 0755 "${NOMOUNTBIN}/nm-arm64" "${NOMOUNTMODULEDIR}/bin/nm-arm64"
+        install -m 0755 "${NOMOUNTBIN}/nm-arm"   "${NOMOUNTMODULEDIR}/bin/nm-arm"
         for BINARY in nm-arm64 nm-arm; do
-          [[ -s "${NOMOUNTMODULEDIR}/bin/${BINARY}" && -x "${NOMOUNTMODULEDIR}/bin/${BINARY}" ]] || {
-            echo "└─ ⛔ [Warn] NoMount Module Binary Missing : $BINARY"
-            exit 1
-          }
-          
+          require_exec "${NOMOUNTMODULEDIR}/bin/${BINARY}" "NoMount Module Binary Missing : $BINARY"
         done
+        info "NoMount Userspace Binaries Installed"
 
-        echo "└─ 📌 [Info] NoMount Userspace Binaries Installed"
-        # Store Verified NoMount Source Commit Metadata
-        printf '%s\n' "$ACTUALCOMMIT" \
-          > "$NOMOUNTMODULEDIR/nm-commit-src"
-        printf '%s\n' "$NOMOUNTSHA" \
-          > "$NOMOUNTMODULEDIR/nm-commit"
-        # Verify Packaged Full Commit SHA Matches Source
-        [[ "$(cat "$NOMOUNTMODULEDIR/nm-commit-src")" == "$ACTUALCOMMIT" ]] || {
-          echo "└─ ⛔ [Warn] Full Commit Metadata Verification Failed"
-          exit 1
-        }
-        # Verify Packaged Short Commit SHA Matches Source
-        [[ "$(cat "$NOMOUNTMODULEDIR/nm-commit")" == "$NOMOUNTSHA" ]] || {
-          echo "└─ ⛔ [Warn] Short Commit Metadata Verification Failed"
-          exit 1
-        }
-        echo "└─ 📌 [Info] Full Commit Metadata Verified"
-        echo "└─ 📌 [Info] Short Commit Metadata Verified"
-        # Generate NoMount Userspace Package File Name
+        # Record Which Upstream Commit this Module was Built From
+        printf '%s\n' "$ACTUALCOMMIT" > "$NOMOUNTMODULEDIR/nm-commit-src"
+        printf '%s\n' "$NOMOUNTSHA"   > "$NOMOUNTMODULEDIR/nm-commit"
+        [[ "$(cat "$NOMOUNTMODULEDIR/nm-commit-src")" == "$ACTUALCOMMIT" ]] ||
+          fail "Full Commit Metadata Verification Failed"
+        [[ "$(cat "$NOMOUNTMODULEDIR/nm-commit")" == "$NOMOUNTSHA" ]] ||
+          fail "Short Commit Metadata Verification Failed"
+        info "Full Commit Metadata Verified"
+        info "Short Commit Metadata Verified"
+
+        # Make File Timestamps Match the Upstream Commit so Identical Input Gives an Identical Zip
+        find "$NOMOUNTMODULEDIR" -exec touch -h -d "@${COMMITEPOCH}" {} +
+
+        # Build the File Names (Names are Unchanged so Callers Keep Working)
         NOMOUNTMODULEZIP="${NOMOUNTOUTDIR}/NoMount-MetaModule-${KERNELVERSION}(${NOMOUNTSHA}).zip"
-        # Define SHA-256 Checksum File Name
         NOMOUNTMODULECHECKSUM="${NOMOUNTMODULEZIP}.sha256"
-        # Remove Only Previous NoMount Assets with Same File Name
+
+        # Remove Only Older Assets that Use Exactly the Same Names
         rm -f "$NOMOUNTMODULEZIP" "$NOMOUNTMODULECHECKSUM"
-        # Create NoMount Userspace ZIP Package
+
+        # '-X' Drops Extra File Attributes (UID / GID) For a Cleaner, Reproducible Archive
         echo "└─ 📦 [Info] Creating NoMount Userspace ZIP..."
         (
           cd "$NOMOUNTMODULEDIR"
-          zip -qr "$NOMOUNTMODULEZIP" .
+          zip -qrX "$NOMOUNTMODULEZIP" .
         )
-        # Verify ZIP Exists and is Not Empty
-        [[ -s "$NOMOUNTMODULEZIP" ]] || {
-          echo "└─ ⛔ [Warn] NoMount Userspace ZIP was Not Created"
-          exit 1
-        }
-        # Generate SHA-256 Checksum File For ZIP Package
-        sha256sum "$NOMOUNTMODULEZIP" \
-          > "$NOMOUNTMODULECHECKSUM"
-        [[ -s "$NOMOUNTMODULECHECKSUM" ]] || {
-          echo "└─ ⛔ [Warn] NoMount ZIP Checksum was Not Created"
-          exit 1
-        }
-        # Verify NoMount ZIP Package Integrity
-        echo "└─ 🔎 [Info] Verifying NoMount ZIP Integrity..."
-        unzip -tq "$NOMOUNTMODULEZIP" || {
-          echo "└─ ⛔ [Warn] NoMount ZIP Integrity Check Failed"
-          exit 1
-        }
-        # Verify ZIP Contains Required Module Metadata
-        unzip -Z1 "$NOMOUNTMODULEZIP" |
-          grep -Fxq 'module.prop' || {
-          echo "└─ ⛔ [Warn] Module.prop Missing From NoMount ZIP"
-          exit 1
-        }
-        # Verify ZIP Contains Common Module Configuration
-        unzip -Z1 "$NOMOUNTMODULEZIP" |
-          grep -Fxq 'common.sh' || {
-          echo "└─ ⛔ [Warn] Common.sh Missing From NoMount ZIP"
-          exit 1
-        }
-        # Verify ARM64 Userspace Binary is Included
-        unzip -Z1 "$NOMOUNTMODULEZIP" |
-          grep -Fxq 'bin/nm-arm64' || {
-          echo "└─ ⛔ [Warn] NoMount-ARM64 Missing From NoMount ZIP"
-          exit 1
-        }
-        # Verify ARM32 Userspace Binary is Included
-        unzip -Z1 "$NOMOUNTMODULEZIP" |
-          grep -Fxq 'bin/nm-arm' || {
-          echo "└─ ⛔ [Warn] NoMount-ARM Missing From NoMount ZIP"
-          exit 1
-        }
-        # Verify Full Source Commit Metadata is Included
-        unzip -Z1 "$NOMOUNTMODULEZIP" |
-          grep -Fxq 'nm-commit-src' || {
-          echo "└─ ⛔ [Warn] Full Commit Metadata Missing From NoMount ZIP"
-          exit 1
-        }
-        # Verify Short Source Commit Metadata is Included
-        unzip -Z1 "$NOMOUNTMODULEZIP" |
-          grep -Fxq 'nm-commit' || {
-          echo "└─ ⛔ [Warn] Short Commit Metadata Missing From NoMount ZIP"
-          exit 1
-        }
-        # Verify ZIP Contains Updated Base Description
-        unzip -p "$NOMOUNTMODULEZIP" common.sh |
-          grep -Fxq "BASE_DESC=\"${BASEDESCRIPTION}\"" || {
-          echo "└─ ⛔ [Warn] Updated Base Description Missing From NoMount ZIP"
-          exit 1
-        }
-        # Verify Generated Checksum
-        sha256sum --check "$NOMOUNTMODULECHECKSUM" || {
-          echo "└─ ⛔ [Warn] NoMount ZIP SHA-256 Verification Failed"
-          exit 1
-        }
-        # Resolve Absolute NoMount ZIP Path
-        NOMOUNTMODULEZIP="$(
-          cd "$(dirname "$NOMOUNTMODULEZIP")" &&
-          printf '%s/%s\n' "$PWD" "$(basename "$NOMOUNTMODULEZIP")"
-        )"
-        # Resolve Absolute NoMount Checksum Path
-        NOMOUNTMODULECHECKSUM="$(
-          cd "$(dirname "$NOMOUNTMODULECHECKSUM")" &&
-          printf '%s/%s\n' "$PWD" "$(basename "$NOMOUNTMODULECHECKSUM")"
-        )"
-        # Verify Both Exported Release Assets Exist
-        [[ -s "$NOMOUNTMODULEZIP" ]] || {
-          echo "└─ ⛔ [Warn] Exported NoMount ZIP Missing"
-          exit 1
-        }
-        [[ -s "$NOMOUNTMODULECHECKSUM" ]] || {
-          echo "└─ ⛔ [Warn] Exported NoMount Checksum Missing"
-          exit 1
-        }
-        # Export Generated NoMount ZIP Path
+        
+        [[ -s "$NOMOUNTMODULEZIP" ]] || fail "NoMount Userspace ZIP was Not Created"
+
+        # Store Only the File Name in the Checksum so Users can Verify it After Download
+        (
+          cd "$NOMOUNTOUTDIR"
+          sha256sum "$(basename "$NOMOUNTMODULEZIP")" > "$(basename "$NOMOUNTMODULECHECKSUM")"
+        )
+        
+        [[ -s "$NOMOUNTMODULECHECKSUM" ]] || fail "NoMount Zip Checksum was Not Created"
+
+        echo "└─ 🔎 [Info] Verifying NoMount Zip Integrity..."
+        unzip -tq "$NOMOUNTMODULEZIP" || fail "NoMount Zip Integrity Check Failed"
+
+        # Read the Zip File List Once and Check Every Required Entry Against it
+        ZIPLIST="$(unzip -Z1 "$NOMOUNTMODULEZIP")"
+        for ENTRY in module.prop common.sh bin/nm-arm64 bin/nm-arm nm-commit-src nm-commit; do
+          grep -Fxq -- "$ENTRY" <<<"$ZIPLIST" || fail "$ENTRY Missing From NoMount ZIP"
+        done
+
+        # The Packaged Common Script must Carry the Updated Description
+        unzip -p "$NOMOUNTMODULEZIP" common.sh | grep -Fxq "BASE_DESC=\"${BASEDESCRIPTION}\"" ||
+          fail "Updated Base Description Missing From NoMount ZIP"
+
+        # Verify the Checksum Grom Inside the Output Directory
+        (
+          cd "$NOMOUNTOUTDIR"
+          sha256sum --check "$(basename "$NOMOUNTMODULECHECKSUM")"
+        ) || fail "NoMount ZIP SHA-256 Verification Failed"
+
+        # Resolve Absolute Paths so Later Workflow Steps can Find the Files From Anywhere
+        NOMOUNTMODULEZIP="$(readlink -f "$NOMOUNTMODULEZIP")"
+        NOMOUNTMODULECHECKSUM="$(readlink -f "$NOMOUNTMODULECHECKSUM")"
+        [[ -s "$NOMOUNTMODULEZIP" ]] || fail "Exported NoMount ZIP Missing"
+        [[ -s "$NOMOUNTMODULECHECKSUM" ]] || fail "Exported NoMount Checksum Missing"
+
         echo "nomountzip=$NOMOUNTMODULEZIP" >> "$GITHUB_OUTPUT"
-        # Export Generated NoMount Checksum Path
         echo "nomountchecksum=$NOMOUNTMODULECHECKSUM" >> "$GITHUB_OUTPUT"
-        echo "└─ 📌 [Info] NoMount ZIP Path Exported"
-        echo "└─ 📌 [Info] NoMount Checksum Path Exported"
-        # Print Final NoMount Integration and Packaging Report
+        info "NoMount ZIP Path Exported"
+        info "NoMount Checksum Path Exported"
+
+        # Leave the Log Group so the Final Report is Always Visible
+        close_section
+
+        # Final Report in the Build Log
         echo "------------------------------"
         echo "└─ [Result] NoMount Integration Complete"
         echo "------------------------------"
@@ -551,11 +485,9 @@ runs:
         echo "└─ 📦 [Result] ARM32 Binary    : ${NOMOUNTBIN}/nm-arm"
         echo "└─ 📦 [Result] Userspace ZIP   : $NOMOUNTMODULEZIP"
         echo "└─ 🔐 [Result] SHA-256         : $NOMOUNTMODULECHECKSUM"
-        # Display Contents of Completed NoMount ZIP
-        echo "└─ 📋 [Result] NoMount ZIP Contents:"
+        echo "└─ ⏱️ [Result] Elapsed Time    : ${SECONDS}s"
+        echo "└─ 📋 [Result] NoMount ZIP Contents :"
         unzip -l "$NOMOUNTMODULEZIP"
-        # Display Final Package File Sizes
-        ls -lh \
-          "$NOMOUNTMODULEZIP" \
-          "$NOMOUNTMODULECHECKSUM"
+        ls -lh "$NOMOUNTMODULEZIP" "$NOMOUNTMODULECHECKSUM"
+
         echo "└─ 🎉 [Result] NoMount Kernel Integration and Packaging Completed Successfully"
