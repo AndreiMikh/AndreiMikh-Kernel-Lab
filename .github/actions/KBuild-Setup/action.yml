@@ -1,11 +1,20 @@
-# 🛠️ Kernel Build Setup Composite Action
+# Kernel Build Setup Composite Action
+# Required Environment (Set by the Calling Workflow Before this Action Runs):
+#   ANDROIDVERSION     : Android Release Name
+#   KERNELVERSION      : Kernel Version
+#   KERNELPLATFORM     : Kernel Platform Source Directory
+#   COMMONKERNELFOLDER : Common Kernel Source Directory (Relative to KERNELPLATFORM)
+#   MSMKERNELFOLDER    : MSM Kernel Source Directory (Relative to KERNELPLATFORM)
+#   CPU                : SoC Identifier (MediaTek Targets Start With 'MT')
 name: 🛠️ Kernel Build Setup
 description: Configure Custom Kernel Build Timestamp and Disable MediaTek GPU Embedded Bridge Compatibility
 # Define Inputs Required by Composite Action
 inputs:
   # Custom Kernel Build Timestamp or UTC Fallback
   BUILDTIME:
-    description: Custom Kernel Build Timestamp
+    description: >-
+      Custom Kernel Build Timestamp; Leave Empty or Set to F to Use Current UTC Time
+      Allowed Characters: Letters, Digits, Space and : + , . _ / -
     required: false
     default: F
 # Define Composite Action Execution Steps
@@ -25,9 +34,18 @@ runs:
         KERNELPLATFORM: ${{ env.KERNELPLATFORM }}
         COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
         MSMKERNELFOLDER: ${{ env.MSMKERNELFOLDER }}
-      # Enable Strict Bash Error Handling
       run: |
+        # Enable Strict Bash Error Handling
         set -Eeuo pipefail
+        echo "----------------------------------------"
+        echo "🕒 Custom Build Time Setup"
+        echo "----------------------------------------"
+
+        # Validate Required Environment Variables Before Doing Any Work
+        : "${KERNELPLATFORM:?KERNELPLATFORM is not set}"
+        : "${COMMONKERNELFOLDER:?COMMONKERNELFOLDER is not set}"
+        : "${MSMKERNELFOLDER:?MSMKERNELFOLDER is not set}"
+
         # Resolve Custom Build Timestamp or Use UTC Fallback
         TIMEINPUT="$BUILDTIME"
         if [[ -n "$TIMEINPUT" && ! "$TIMEINPUT" =~ ^[Ff]$ ]]; then
@@ -38,13 +56,32 @@ runs:
           echo "└─ 🛠️ Using UTC Time as Fallback : $DATESTR"
         fi
 
+        # Reject Unsafe Timestamps
+        # Value is Written to Environment and Embedded into a Shell Script and a C Header
+        # Newlines, Quotes, Dollar Signs and Backticks Could Inject Variables or Commands
+        ALLOWEDCHARS='^[A-Za-z0-9 :+,._/-]+$'
+        if [[ ! "$DATESTR" =~ $ALLOWEDCHARS ]]; then
+          echo "::error::BUILDTIME Contains Unsupported Characters : $DATESTR"
+          exit 1
+        fi
+
+        # Export Timestamp For Perl Replacements Below (Read Through Environment, Never Interpolated)
+        export DATESTR
+
         # Export Kernel Build Timestamp and Build Version to Subsequent Steps
         {
           echo "KBUILD_BUILD_TIMESTAMP=$DATESTR"
           echo "KBUILD_BUILD_VERSION=1"
         } >> "$GITHUB_ENV"
-        # Move Into Kernel Platform Source Directory
+
+        # Move into Kernel Platform Source Directory
+        [[ -d "$KERNELPLATFORM" ]] || {
+          echo "::error::Kernel Platform Directory Not Found : $KERNELPLATFORM"
+          exit 1
+        }
+        
         cd "$KERNELPLATFORM"
+
         # Skip MKCompile Heredoc Modification For Android 16 / Kernel 6.12
         if [[ "$ANDROIDVERSION" == "android16" && "$KERNELVERSION" == "6.12" ]]; then
           echo "└─ ℹ️ Android 16 / 6.12 Detected"
@@ -56,8 +93,10 @@ runs:
             "${COMMONKERNELFOLDER}/scripts/mkcompile_h"
             "${MSMKERNELFOLDER}/scripts/mkcompile_h"
           )
+          
           # Initialize Successfully Patched Script Counter
           PATCHED=0
+
           # Iterate Through Available MKCompile Heredoc Scripts
           for SCRIPT in "${SCRIPTS[@]}"; do
             # Skip Missing MKCompile Heredoc Scripts
@@ -67,16 +106,18 @@ runs:
             fi
 
             echo "└─ 🚀 Patching MKCompile Heredoc Script : $SCRIPT"
-            # 🔧 Replace Existing UTS Version Assignment
+
+            # Replace Existing UTS Version Assignment
             if grep -q '^UTS_VERSION=' "$SCRIPT"; then
               perl -pi -e \
-                "s{^UTS_VERSION=.*}{UTS_VERSION=\"#1 SMP PREEMPT $DATESTR\"}" \
+                's{^UTS_VERSION=.*}{UTS_VERSION="#1 SMP PREEMPT $ENV{DATESTR}"}' \
                 "$SCRIPT"
               echo "└─ ✔ Replaced Existing UTS Version"
-            # Inject UTS Version Definition Into MKCompile Heredoc
+              
+            # Inject UTS Version Definition into MKCompile Heredoc (First Match Only)
             elif grep -q 'cat <<EOF' "$SCRIPT"; then
               perl -0777 -pi -e \
-                "s{(cat <<EOF)}{\$1\n#undef UTS_VERSION\n#define UTS_VERSION \"#1 SMP PREEMPT $DATESTR\"}ms" \
+                's{(cat <<EOF)}{$1\n#undef UTS_VERSION\n#define UTS_VERSION "#1 SMP PREEMPT $ENV{DATESTR}"}ms' \
                 "$SCRIPT"
               echo "└─ ✔ Injected UTS Version Definition"
             else
@@ -85,9 +126,15 @@ runs:
               continue
             fi
 
+            # Verify the Timestamp Actually Landed in the Script
+            if ! grep -qF -- "$DATESTR" "$SCRIPT"; then
+              echo "::error::Patch Verification Failed : $SCRIPT"
+              exit 1
+            fi
+
             # Increment Successfully Patched Script Counter
             PATCHED=$((PATCHED + 1))
-
+            
           done
 
           # Report MKCompile Heredoc Modification Results
@@ -100,10 +147,12 @@ runs:
         fi
 
         # Display Final Kernel Build Environment
+        echo "----------------------------------------"
         echo "└─ 🔍 Build Environment :"
         echo "└─ Build Timestamp=$DATESTR"
         echo "└─ Build Version=1"
         echo "└─ 🎉 Custom Build Time Setup Completed"
+        echo "----------------------------------------"
 
     # Disable MediaTek GPU Embedded Bridge / Engine For Kernel 5.10
     - name: 🚫 Disable GPU Embedded Bridge / Engine
@@ -112,23 +161,42 @@ runs:
       env:
         # Import Common Kernel Source Directory
         COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
-      # Enable Strict Bash Error Handling
       run: |
+        # Enable Strict Bash Error Handling
         set -Eeuo pipefail
+        echo "----------------------------------------"
+        echo "🚫 GPU Embedded Bridge / Engine"
+        echo "----------------------------------------"
+
         # Resolve MediaTek GPU Embedded Bridge Makefile
         MAKEFILEGPUEB="${COMMONKERNELFOLDER}/drivers/gpu/mediatek/Makefile"
         echo "└─ 📂 GPU Makefile : $MAKEFILEGPUEB"
+
         # Verify GPU Embedded Bridge Makefile Exists
         [[ -f "$MAKEFILEGPUEB" ]] || {
           echo "└─ ⚠️ GPU Embedded Bridge Makefile Not Found"
           echo "└─ 📁 Expected Path : $MAKEFILEGPUEB"
           exit 0
         }
+
+        # Define Build Entry Pattern (Extended Regex, Shared by Grep and Sed)
+        GPUEBPATTERN='obj-y.*gpueb|obj-\+=.*gpueb'
+
         # Remove GPU Embedded Bridge / Engine Build Entries
-        if grep -qE 'obj-y.*gpueb|obj-\+=.*gpueb' "$MAKEFILEGPUEB"; then
-          sed -i '/obj-y.*gpueb/d;/obj-\+=.*gpueb/d' "$MAKEFILEGPUEB"
+        if grep -qE "$GPUEBPATTERN" "$MAKEFILEGPUEB"; then
+          sed -E -i "/${GPUEBPATTERN}/d" "$MAKEFILEGPUEB"
+
+          # Verify All Matching Entries were Removed
+          if grep -qE "$GPUEBPATTERN" "$MAKEFILEGPUEB"; then
+            echo "::error::GPU Embedded Bridge Entries Still Present After Removal"
+            exit 1
+          fi
+          
           echo "└─ 🚫 GPU Embedded Bridge / Engine Disabled"
         else
           # Report When GPU Embedded Bridge is Already Disabled
           echo "└─ ☘️ GPU Embedded Bridge / Engine Already Disabled"
         fi
+        
+        echo "----------------------------------------"
+        
