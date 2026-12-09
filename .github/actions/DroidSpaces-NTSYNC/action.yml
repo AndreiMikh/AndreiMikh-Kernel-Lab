@@ -1,4 +1,3 @@
-
 # DroidSpaces / NT Synchronization Primitives Composite Action
 name: 🧩 DroidSpaces / NT Synchronization Primitives
 description: Apply DroidSpaces System V IPC ABI Fixes and NT Synchronization Patches
@@ -14,7 +13,8 @@ runs:
     - name: 🧩 DroidSpaces / NT Synchronization Primitives
       if: ${{ inputs.LINUXCNTSYNC == 'DroidSpaces+NTSync' }}
       shell: bash
-      # Export Composite Action Inputs and Import Environment Variables
+      # Declare the Environment Contract Used by this Composite Action
+      # (Values are Inherited From the Calling Workflow Job)
       env:
         KERNELMODULE: ${{ env.KERNELMODULE }}
         COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
@@ -25,188 +25,253 @@ runs:
       # Enable Strict Error Handling
       run: |
         set -euo pipefail
-        # Move to Kernel Common Directory
-        cd "$COMMONKERNELFOLDER"
-        # Function: Apply Patch With Already-Applied Detection
-        apply() {
-          local patchfile="$1"
-          # Detect Whether Patch has Already been Applied
-          if patch -R -p1 --dry-run < "$patchfile" >/dev/null 2>&1; then
-            echo "└─ 🎉 Already Applied : $(basename "$patchfile")"
-            return
-          fi
-
-          # Verify Patch Applicability Before Applying
-          if patch -p1 --dry-run < "$patchfile" >/dev/null 2>&1; then
-            # Apply the Patch Forward
-            patch -p1 --forward < "$patchfile"
-            echo "└─ 📌 Applied         : $(basename "$patchfile")"
-          else
-            # Stop if Patch Cannot be Applied
-            echo "└─ ⚠️ Failed Applying : $(basename "$patchfile")"
-            exit 1
-          fi
+        # Function: Print Error Annotation, Log Line and Exit
+        # Usage: Fail 'Message' [Exit-Code]
+        fail() {
+          echo "::error::$1"
+          echo "└─ ⚠️ $1"
+          exit "${2:-1}"
         }
+
+        echo "------------------------------"
+        echo "🧩 DroidSpaces / NT Synchronization Primitives"
+        echo "------------------------------"
+
+        # Validate Required Environment Variables Before Doing Any Work
+        # (Done First so Every Later Step can Trust these Values)
+        for requiredvar in KERNELMODULE COMMONKERNELFOLDER PATCHDIR WORKDIR REJECTCHECKER; do
+          if [[ -z "${!requiredvar:-}" ]]; then
+            fail "Required Environment Variable is Not Set : $requiredvar"
+          fi
+          
+        done
+
+        # Normalize Optional Rust Toolchain Flag (Defaults to Disabled)
+        ENABLERUSTC="${ENABLERUSTC:-false}"
+        echo "└─ 🔄 Target Kernel Module Version : $KERNELMODULE"
+        echo "└─ 🦀 Rust Toolchain Enabled       : $ENABLERUSTC"
+
+        # Verify Kernel Common Directory Exists, then Move Into it
+        [[ -d "$COMMONKERNELFOLDER" ]] || fail "Kernel Common Folder Missing : $COMMONKERNELFOLDER"
+        cd "$COMMONKERNELFOLDER"
+
         # Define Kernel Scheduler and User Header Paths
         SCHEDFILE="include/linux/sched.h"
         USERFILE="include/linux/sched/user.h"
-        # Verify Scheduler Header Exists
-        if [[ ! -f "$SCHEDFILE" ]]; then
-          echo "└─ ⚠️ Missing Scheduler Header File : $SCHEDFILE"
-          exit 1
-        fi
 
-        # Disable Original System V IPC Structure Fields
-        echo "└─ ⚙️ Disabling Original System V IPC (SYSVIPC) Struct Fields..."
-        sed -i 's/^\(\t\)struct sysv_sem\b.*sysvsem;/\1\/\/ struct sysv_sem\t\t\tsysvsem;/' "$SCHEDFILE"
-        sed -i 's/^\(\t\)struct sysv_shm\b.*sysvshm;/\1\/\/ struct sysv_shm\t\t\tsysvshm;/' "$SCHEDFILE"
-        # Android 12.5.10 Special ABI Handling
-        if [ "${KERNELMODULE:-}" = "android12-5.10" ]; then
-          echo "└─ 🔧 Fixing System V IPC Kernel ABI + POSIX MQUEUE ABI Padding For Android12-5.10..."
-          # Restore System V IPC Fields Outside genksyms Processing
-          sed -i '/^\tconst struct sched_class\t\*sched_class;/a \\n#ifndef __GENKSYMS__\n\tstruct sysv_sem\t\t\tsysvsem;\n\tstruct sysv_shm\t\t\tsysvshm;\n#endif\n' "$SCHEDFILE"
-          # Comment Out Original POSIX Message Queue Field
-          sed -i 's/^\tunsigned long mq_bytes;/\/\/unsigned long mq_bytes;/' "$USERFILE"
-          # Preserve Kernel ABI Padding When POSIX MQUEUE is Disabled
-          sed -i '/struct ratelimit_state ratelimit;/,/ANDROID_OEM_DATA_ARRAY(1, 2);/{/^\tANDROID_KABI_RESERVE(1);/{N;N;s/^\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);/#if defined(CONFIG_POSIX_MQUEUE)\n\tANDROID_KABI_USE(1, unsigned long mq_bytes);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);\n#else\n\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);\n#endif/}}' "$USERFILE"
-        # Detect and Handle Other Kernel ABI Layouts
-        elif grep -q "sched_dl_entity.*\*dl_server" "$SCHEDFILE"; then
-          # Use Packed Union Strategy For DL Server Pointer Layouts
-          echo "└─ ♻️ Detected DL Server Pointer — ☘️ Using Packed Union Strategy"
-          sed -i 's|\tstruct sched_entity\t\tse;|#ifdef CONFIG_SYSVIPC\n\tunion {\n\t\tchar __kabi_ignored_0;\n\t\tstruct sysv_sem\t\t\tsysvsem;\n\t}__attribute__((packed));\n\tunion {\n\t\tchar __kabi_ignored_1;\n\t\tstruct sysv_shm\t\t\tsysvshm;\n\t}__attribute__((packed));\n#endif\n\n\tstruct sched_entity\t\tse;|' "$SCHEDFILE"
-        elif grep -q "ANDROID_KABI_USE(1," "$SCHEDFILE"; then
-          # Use ABI Slots 6, 7, and 8
-          echo "└─ ♻️ Detected Kernel ABI USE(1) — ☘️ Using Slots 6, 7 and 8"
-          sed -i -e '/ANDROID_KABI_RESERVE(6);/{N;N;s|\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(6, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);\n#endif|;}' "$SCHEDFILE"
-        elif grep -q "ANDROID_KABI_RESERVE(1);" "$SCHEDFILE"; then
-          # Use Legacy ABI Slots 1, 2, and 3
-          echo "└─ ♻️ Detected Legacy Kernel ABI — ☘️ Using Slots 1, 2 and 3"
-          sed -i -e '/ANDROID_KABI_RESERVE(1);/{N;N;N;N;N;N;N;s|\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(1, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(2); ANDROID_KABI_RESERVE(3), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_KABI_RESERVE(3);\n#endif\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|;}' "$SCHEDFILE"
-        elif grep -q "ANDROID_KABI_RESERVE(3);" "$SCHEDFILE"; then
-          # Use Fallback ABI Slots 3, 4, and 5
-          echo "└─ ♻️ Fallback Kernel ABI Detected — ☘️ Using Slots 3, 4 and 5"
-          sed -i -e '/ANDROID_KABI_RESERVE(3);/{N;N;N;s|\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(3, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(4); ANDROID_KABI_RESERVE(5), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n#endif\n\tANDROID_KABI_RESERVE(6);|;}' "$SCHEDFILE"
+        # Verify Scheduler Header Exists
+        [[ -f "$SCHEDFILE" ]] || fail "Missing Scheduler Header File : $SCHEDFILE"
+
+        # Rollback Protection: Back up Headers so a Failed Injection Never
+        # Leaves a Half-Modified Kernel Tree Behind
+        RESTORE=1
+        BACKUPDIR="$(mktemp -d)"
+        cp -p "$SCHEDFILE" "$BACKUPDIR/sched.h"
+        [[ -f "$USERFILE" ]] && cp -p "$USERFILE" "$BACKUPDIR/user.h"
+
+        # Function: Restore Header Backups On Failure and Always Clean Up
+        cleanup() {
+          local exitcode=$?
+          if [[ "$exitcode" -ne 0 && "$RESTORE" -eq 1 ]]; then
+            echo "└─ ⏪ Failure Detected — Restoring Original Kernel Headers..."
+            cp -pf "$BACKUPDIR/sched.h" "$SCHEDFILE"
+            [[ -f "$BACKUPDIR/user.h" ]] && cp -pf "$BACKUPDIR/user.h" "$USERFILE"
+          fi
+          rm -rf "$BACKUPDIR"
+          exit "$exitcode"
+        }
+        
+        trap cleanup EXIT
+
+        # Function: Apply Patch with Already-Applied Detection
+        # Usage: Apply / Full / Path to Patch File
+        apply() {
+          local patchfile="$1"
+
+          # Fail Early if the Patch File Does Not Exist
+          [[ -f "$patchfile" ]] || fail "Patch File Not Found : $patchfile"
+
+          # Detect Whether Patch has Already been Applied (Reverse Dry Run)
+          if patch -R -p1 --dry-run < "$patchfile" >/dev/null 2>&1; then
+            echo "└─ 🎉 Already Applied : $(basename "$patchfile")"
+            return 0
+          fi
+
+          # Verify Patch Applicability Before Touching Any File
+          if patch -p1 --dry-run < "$patchfile" >/dev/null 2>&1; then
+            # Apply the Patch Forward Without Leaving Backup Files Behind
+            patch -p1 --forward --no-backup-if-mismatch < "$patchfile"
+            echo "└─ 📌 Applied         : $(basename "$patchfile")"
+          else
+            # Stop if Patch Cannot be Applied Cleanly
+            fail "Failed Applying : $(basename "$patchfile")"
+          fi
+        }
+
+        # Idempotency Guard: if the Original SYSVSEM Field is Already Commented
+        # Out, a Previous Run Injected the ABI Fix and it Must Not be Repeated
+        if grep -Eq '^[[:space:]]*//[[:space:]]*struct sysv_sem' "$SCHEDFILE"; then
+          echo "└─ 🎉 System V IPC Injection Already Present — Skipping Injection"
         else
-          # Abort if No Supported ABI Layout Can be Detected
-          echo "└─ ⚠️ Unable to Determine Compatible Kernel ABI Layout — Aborting..."
-          exit 9
+          # Disable Original System V IPC Structure Fields
+          echo "└─ ⚙️ Disabling Original System V IPC (SYSVIPC) Struct Fields..."
+          sed -i 's/^\(\t\)struct sysv_sem\b.*sysvsem;/\1\/\/ struct sysv_sem\t\t\tsysvsem;/' "$SCHEDFILE"
+          sed -i 's/^\(\t\)struct sysv_shm\b.*sysvshm;/\1\/\/ struct sysv_shm\t\t\tsysvshm;/' "$SCHEDFILE"
+
+          # Confirm the Original Fields Were Really Disabled
+          # (Otherwise the Kernel Layout Is Unexpected and Injection Would Duplicate Fields)
+          grep -Eq '^[[:space:]]*//[[:space:]]*struct sysv_sem' "$SCHEDFILE" || fail "Original sysvsem Field Not Found in $SCHEDFILE"
+          grep -Eq '^[[:space:]]*//[[:space:]]*struct sysv_shm' "$SCHEDFILE" || fail "Original sysvshm Field Not Found in $SCHEDFILE"
+
+          # Android 12 5.10 Special ABI Handling
+          if [ "${KERNELMODULE:-}" = "android12-5.10" ]; then
+            echo "└─ 🔧 Fixing System V IPC Kernel ABI + POSIX MQUEUE ABI Padding For Android12-5.10..."
+
+            # Branch Also Edits the User Header, so it must Exist
+            [[ -f "$USERFILE" ]] || fail "Missing User Header File : $USERFILE"
+
+            # Restore System V IPC Fields Outside GENKSYMS Processing
+            sed -i '/^\tconst struct sched_class\t\*sched_class;/a \\n#ifndef __GENKSYMS__\n\tstruct sysv_sem\t\t\tsysvsem;\n\tstruct sysv_shm\t\t\tsysvshm;\n#endif\n' "$SCHEDFILE"
+
+            # Comment Out Original POSIX Message Queue Field
+            sed -i 's/^\tunsigned long mq_bytes;/\/\/unsigned long mq_bytes;/' "$USERFILE"
+
+            # Preserve Kernel ABI Padding When POSIX MQUEUE is Disabled
+            sed -i '/struct ratelimit_state ratelimit;/,/ANDROID_OEM_DATA_ARRAY(1, 2);/{/^\tANDROID_KABI_RESERVE(1);/{N;N;s/^\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);/#if defined(CONFIG_POSIX_MQUEUE)\n\tANDROID_KABI_USE(1, unsigned long mq_bytes);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);\n#else\n\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_OEM_DATA_ARRAY(1, 2);\n#endif/}}' "$USERFILE"
+
+            # Verify the POSIX MQUEUE ABI Padding was Really Injected
+            grep -q "ANDROID_KABI_USE(1, unsigned long mq_bytes)" "$USERFILE" || fail "Missing POSIX MQUEUE ABI Padding Injection in $USERFILE"
+
+          # Detect and Handle Other Kernel ABI Layouts
+          elif grep -q "sched_dl_entity.*\*dl_server" "$SCHEDFILE"; then
+            # Use Packed Union Strategy For DL Server Pointer Layouts
+            echo "└─ ♻️ Detected DL Server Pointer — ☘️ Using Packed Union Strategy"
+            sed -i 's|\tstruct sched_entity\t\tse;|#ifdef CONFIG_SYSVIPC\n\tunion {\n\t\tchar __kabi_ignored_0;\n\t\tstruct sysv_sem\t\t\tsysvsem;\n\t}__attribute__((packed));\n\tunion {\n\t\tchar __kabi_ignored_1;\n\t\tstruct sysv_shm\t\t\tsysvshm;\n\t}__attribute__((packed));\n#endif\n\n\tstruct sched_entity\t\tse;|' "$SCHEDFILE"
+          elif grep -q "ANDROID_KABI_USE(1," "$SCHEDFILE"; then
+            # Use ABI Slots 6, 7, and 8
+            echo "└─ ♻️ Detected Kernel ABI USE(1) — ☘️ Using Slots 6, 7 and 8"
+            sed -i -e '/ANDROID_KABI_RESERVE(6);/{N;N;s|\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(6, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);\n#endif|;}' "$SCHEDFILE"
+          elif grep -q "ANDROID_KABI_RESERVE(1);" "$SCHEDFILE"; then
+            # Use Legacy ABI Slots 1, 2, and 3
+            echo "└─ ♻️ Detected Legacy Kernel ABI — ☘️ Using Slots 1, 2 and 3"
+            sed -i -e '/ANDROID_KABI_RESERVE(1);/{N;N;N;N;N;N;N;s|\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(1, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(2); ANDROID_KABI_RESERVE(3), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_KABI_RESERVE(3);\n#endif\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|;}' "$SCHEDFILE"
+          elif grep -q "ANDROID_KABI_RESERVE(3);" "$SCHEDFILE"; then
+            # Use Fallback ABI Slots 3, 4, and 5
+            echo "└─ ♻️ Fallback Kernel ABI Detected — ☘️ Using Slots 3, 4 and 5"
+            sed -i -e '/ANDROID_KABI_RESERVE(3);/{N;N;N;s|\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(3, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(4); ANDROID_KABI_RESERVE(5), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n#endif\n\tANDROID_KABI_RESERVE(6);|;}' "$SCHEDFILE"
+          else
+            # Abort if No Supported ABI Layout can be Detected
+            fail "Unable to Determine Compatible Kernel ABI Layout — Aborting..." 9
+          fi
         fi
 
         # Verify System V IPC Structure Injection
+        # (Only Uncommented Lines Count, so the Disabled Originals Cannot Cause a False Pass)
         echo "└─ 🔎 Verifying Injection..."
-        grep -q "struct sysv_sem" "$SCHEDFILE" || {
-          echo "└─ ⚠️ Missing SYSVSEM Injection"
-          exit 1
-        }
-        grep -q "struct sysv_shm" "$SCHEDFILE" || {
-          echo "└─ ⚠️ Missing SYSVSHM Injection"
-          exit 1
-        }
+        grep -Eq '^[^/]*struct sysv_sem' "$SCHEDFILE" || fail "Missing SYSVSEM Injection"
+        grep -Eq '^[^/]*struct sysv_shm' "$SCHEDFILE" || fail "Missing SYSVSHM Injection"
+
         # Ensure Required Configuration Guard Exists
-        grep -q "CONFIG_SYSVIPC" "$SCHEDFILE" || {
-          echo "└─ ⚠️ Missing Configuration SYSVIPC Guard"
-          exit 1
-        }
+        grep -q "CONFIG_SYSVIPC" "$SCHEDFILE" || fail "Missing Configuration SYSVIPC Guard"
         echo "└─ 📌 Injection Verification Passed"
-        # Apply MIDAS Ghost Task Fix for OPlus BSP
+
+        # Apply MIDAS Ghost Task Fix For OPlus BSP
         echo "└─ 🔧 Applying Ghost Task Fix Patch For OPlus BSP Midas..."
         apply "${PATCHDIR}/001-Ghost-Task-Midas.patch"
-        # Disable Rollback Protection Before Exit
+
+        # Disable Rollback Protection Now that the Header Changes are Final
         RESTORE=0
         echo "🎉 DroidSpaces System V IPC Injection Completed Successfully"
+
         # Report NT Synchronization Primitives Enabled Through DroidSpaces
         echo "└─ 🧠 NT Synchronization Enabled Via DroidSpaces"
-        # Validate Kernel Module Version Before Continuing
-        if [[ -z "${KERNELMODULE:-}" ]]; then
-          echo "└─ ⚠️ Kernel Module Version is Not Set, Aborting..."
-          exit 1
-        fi
 
-        echo "└─ 🔄 Target Kernel Module Version : $KERNELMODULE"
         # Apply Compatibility Fixes When Rust Toolchain is Enabled
         if [[ "$ENABLERUSTC" == "true" ]]; then
           echo "└─ 🔧 Applying Compatibility Fixes..."
+
           # Remove Conflicting NT Synchronization Source Files
-          [[ -f include/uapi/linux/ntsync.h ]] && rm -f include/uapi/linux/ntsync.h
-          [[ -f drivers/misc/ntsync.c ]] && rm -f drivers/misc/ntsync.c
+          # (Rust Binder Build Provides its Own, rm -f is Safe When Absent)
+          rm -f include/uapi/linux/ntsync.h drivers/misc/ntsync.c
+
           # Export IPC Namespace Symbols for Rust Binder Module
+          # (Guarded so Repeated Runs Never Append Duplicate Exports)
           if ! grep -qE '^[[:space:]]*EXPORT_SYMBOL_GPL\(put_ipc_ns\);' ipc/namespace.c; then
             echo "EXPORT_SYMBOL_GPL(put_ipc_ns);" >> ipc/namespace.c
           fi
-
+          
           if ! grep -qE '^[[:space:]]*EXPORT_SYMBOL_GPL\(init_ipc_ns\);' ipc/msgutil.c; then
             echo "EXPORT_SYMBOL_GPL(init_ipc_ns);" >> ipc/msgutil.c
           fi
 
           # Verify IPC Namespace Symbol Exports
           echo "└─ 🔎 Verifying IPC Namespace Symbol Exports..."
-          grep -qE '^[[:space:]]*EXPORT_SYMBOL_GPL\(put_ipc_ns\);' ipc/namespace.c || {
-            echo "└─ ⚠️ IPC Namespace Symbol Export Missing"
-            exit 1
-          }
-          grep -qE '^[[:space:]]*EXPORT_SYMBOL_GPL\(init_ipc_ns\);' ipc/msgutil.c || {
-            echo "└─ ⚠️ Init IPC Namespace Symbol Export Missing"
-            exit 1
-          }
+          grep -qE '^[[:space:]]*EXPORT_SYMBOL_GPL\(put_ipc_ns\);' ipc/namespace.c || fail "IPC Namespace Symbol Export Missing"
+          grep -qE '^[[:space:]]*EXPORT_SYMBOL_GPL\(init_ipc_ns\);' ipc/msgutil.c || fail "Init IPC Namespace Symbol Export Missing"
           echo "└─ 📌 IPC Namespace Symbol Exports Verified"
         fi
 
         # Apply NT Synchronization Compatibility and Base Patches
+        echo "------------------------------"
         echo "└─ 🛠️ Applying NT Synchronization Patches..."
+
         # Define NT Synchronization Patch Paths
         NTSYNCDIR="${WORKDIR}/WildKernels/common/ntsync"
         NTSYNCCOMPATPATCH="ntsync_compat_${KERNELMODULE}.patch"
         NTSYNCBASEPATCH="ntsync_base.patch"
         echo "└─ 📂 Patch Directory : $NTSYNCDIR"
-        # Clone Patch Repository if it is Missing
+
+        # Clone Patch Repository if it is Missing (Retry to Survive Transient Network Errors)
         if [[ ! -d "$NTSYNCDIR" ]]; then
           echo "└─ 📥 NT Synchronization Patch Directory Missing, Cloning Repository..."
-          rm -rf "${WORKDIR}/WildKernels"
-          git clone --depth=1 \
-            https://github.com/WildKernels/kernel_patches.git \
-            "${WORKDIR}/WildKernels"
+          for attempt in 1 2 3; do
+            rm -rf "${WORKDIR}/WildKernels"
+            if git clone --depth=1 \
+              https://github.com/WildKernels/kernel_patches.git \
+              "${WORKDIR}/WildKernels"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              fail "Failed to Clone NT Synchronization Patch Repository After 3 Attempts"
+            fi
+            echo "└─ 🔁 Clone Attempt $attempt Failed, Retrying..."
+            sleep $((attempt * 5))
+            
+          done          
         fi
 
         # Verify NT Synchronization Patch Directory After Cloning
-        if [[ ! -d "$NTSYNCDIR" ]]; then
-          echo "└─ ⚠️ Failed to Locate NT Synchronization Patch Directory After Clone..."
-          exit 1
-        fi
+        [[ -d "$NTSYNCDIR" ]] || fail "Failed to Locate NT Synchronization Patch Directory After Clone..."
 
         # Display Available NT Synchronization Patches
         echo "└─ 📄 Available NT Synchronization Patches :"
         ls -la "$NTSYNCDIR"
-        # Function: Apply an NT Synchronization Patch
-        applyntsyncpatch() {
-          local ntsyncpatchfile="$1"
-          # Skip Patch if it Does Not Exist
-          if [[ ! -f "$NTSYNCDIR/$ntsyncpatchfile" ]]; then
-            echo "└─ ⚠️ Missing Patch : $ntsyncpatchfile"
-            return 0
-          fi
 
-          # Copy Patch Into Kernel Source Directory
-          cp "$NTSYNCDIR/$ntsyncpatchfile" ./
-          echo "└─ ➡️ Applying $ntsyncpatchfile"
-          # Apply the NT Synchronization Patch Forward
-          patchstatus=0
-          patch -p1 --forward < "$ntsyncpatchfile" || patchstatus=$?
-          # Remove Temporary Patch Copy
-          rm -f "$ntsyncpatchfile"
-          echo "└─ 🧹 Cleaned : $ntsyncpatchfile"
-          # Validate Patch Application Result
-          if [[ "$patchstatus" -ne 0 ]]; then
-            echo "└─ ⚠️ Patch Failed : $ntsyncpatchfile"
-            return "$patchstatus"
-          fi
-        }
-        # Apply Kernel-Version-Specific Compatibility Patch
-        applyntsyncpatch "$NTSYNCCOMPATPATCH"
-        # Apply NT Synchronization Base Patch
-        applyntsyncpatch "$NTSYNCBASEPATCH"
+        # Kernel-Version-Specific Compatibility Patch Is Optional
+        # (Some Kernel Versions Do Not Need One, so Only Warn When Missing)
+        if [[ -f "$NTSYNCDIR/$NTSYNCCOMPATPATCH" ]]; then
+          apply "$NTSYNCDIR/$NTSYNCCOMPATPATCH"
+        else
+          echo "└─ ℹ️ No Compatibility Patch For $KERNELMODULE : $NTSYNCCOMPATPATCH"
+        fi
+
+        # NT Synchronization Base Patch Is Mandatory
+        # (Skipping It Silently Would Produce a Kernel Without NTSync)
+        apply "$NTSYNCDIR/$NTSYNCBASEPATCH"
         echo "└─ ☘️ NT Synchronization Patch Process Completed Successfully"
+
         # Load Reject Checker and Check For Patch Rejections
+        echo "------------------------------"
+        [[ -f "$REJECTCHECKER" ]] || fail "Reject Checker Script Not Found : $REJECTCHECKER"
         source "$REJECTCHECKER"
         checkrejects .
+
         # Report Successful Completion
         echo "└─ 🎉 NT Synchronization Primitives Done!"
+
+    # Report Skipped Configuration So Logs Explain Why Nothing Was Patched
+    - name: ⏭️ DroidSpaces / NT Synchronization Skipped
+      if: ${{ inputs.LINUXCNTSYNC != 'DroidSpaces+NTSync' }}
+      shell: bash
+      run: |
+        echo "└─ ⏭️ Skipping DroidSpaces / NT Synchronization (Selected : ${{ inputs.LINUXCNTSYNC }})"
