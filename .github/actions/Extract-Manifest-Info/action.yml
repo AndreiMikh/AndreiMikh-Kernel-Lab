@@ -1,13 +1,24 @@
+# Composite Action Overview
+#   1. Validate and Normalize the Requested Manifest Name (File)
+#   2. Build an Ordered List of Repositories to Search
+#   3. Walk Every Branch of Every Repository Until the Manifest XML is Found
+#   4. Parse the Manifest Revision to Derive the CPU Platform and Android Version
+#   5. Parse the Optional README For Build Script Information
+#   6. Publish Results as Environment Variables, Step Outputs and a Run Summary
 name: 🧬 Extract Manifest Information
 description: Resolve and Download Device Manifest, Identify its Repository and Branch and Extract CPU and Android Version Information
 inputs:
+  # Manifest Name (Without the XML Extension)
   FILE:
     description: Device Manifest Configuration File Name Without XML Extension
     required: true
+  # Optional Extra Repository Searched Before the Defaults
+  # Accepted Forms : Owner , Owner / Repository
   GITHUBREPOSITORY:
-    description: Optional GitHub Repository URL or Owner/Repository Name For Dynamic Manifest Search
+    description: Optional GitHub Repository URL or Owner / Repository Name For Dynamic Manifest Search
     required: false
     default: ""
+# Step Outputs Exposed to the Calling Workflow
 outputs:
   manifestbasefile:
     description: Normalized Manifest Base File Name Derived From Device Configuration
@@ -18,28 +29,79 @@ outputs:
   value:
     description: Android Version Identity Extracted From Manifest Revision
     value: ${{ steps.extract-info.outputs.value }}
+  manifestrepo:
+    description: Owner and Repository Name Where the Manifest was Found
+    value: ${{ steps.extract-info.outputs.manifestrepo }}
+  manifestbranch:
+    description: Branch Where the Manifest was Found
+    value: ${{ steps.extract-info.outputs.manifestbranch }}
 runs:
   using: composite
   steps:
     - name: 🧬 Extract Manifest Information
+      # ID must Match the Extract-Info References in the Outputs Above
       id: extract-info
       # Export Composite Action Inputs
+      # (Passed Through Environment so User Input is Never Interpolated Directly into the Script, Preventing Shell Injection)
       env:
         FILE: ${{ inputs.FILE }}
         GITREPOSITORYINPUT: ${{ inputs.GITHUBREPOSITORY }}
+        # Token Raises the GitHub API Rate Limit From 60 to 1000+ Requests Per Hour
         GITHUB_TOKEN: ${{ github.token }}
       shell: bash
       # Enable Strict Bash Error Handling
       run: |
-        set -Eeuo pipefail      
-        # Verify Required Tools
-        command -v jq >/dev/null || {
-          echo "└─ ⚠️ JQ Not Installed"
-          exit 1
+        set -Eeuo pipefail
+        # Function: Print Error Annotation, Log Line and Exit
+        # Usage: Fail 'Message' [Exit-Code]
+        # ::error:: Line Becomes a Red Annotation on the Workflow Run Page
+        fail() {
+          echo "::error::$1"
+          echo "└─ ⚠️ $1"
+          exit "${2:-1}"
         }
-        # Switch to GitHub Workspace
-        cd "$WORKSPACEDIR"
+
+        # Never Let Git Block the Job Waiting For Credentials on a Missing Repository
+        # (Missing or Private Repository Would Otherwise Prompt Interactively and Hang Until Timeout)
+        export GIT_TERMINAL_PROMPT=0
+
+        # Verify Required Tools
+        # (${requiredtool^^} Upper-Cases the Name For the Message, Example : JQ Not Installed)
+        for requiredtool in curl git jq; do
+          command -v "$requiredtool" >/dev/null || fail "${requiredtool^^} Not Installed"
+          
+        done
+
+        # Switch to GitHub Workspace (Falls Back to the Runner Variable When WORKSPACEDIR Is Not Provided)
+        cd "${WORKSPACEDIR:-$GITHUB_WORKSPACE}"
+
+        # Normalize and Validate the Manifest File Name
+        # (Strips an Accidental XML Extension and Blocks Path Traversal in Download URLs)
+        FILE="${FILE%.xml}"
+        [[ -n "$FILE" ]] || fail "FILE Input is Empty"
+        
+        # Only Letters, Digits, Dot, Underscore and Hyphen are Allowed
+        [[ "$FILE" =~ ^[A-Za-z0-9._-]+$ ]] || fail "FILE Contains Unsupported Characters : $FILE"
+
+        # Shared Curl Options: Timeouts, Retries on Transient Errors, Follow Redirects
+        #   Fail      Return Non-Zero on HTTP 4xx and 5xx Instead of Saving the Error Page
+        #   Silent    No Progress Meter, --show-error Still Prints Failures
+        #   Location  Follow Redirects
+        #   Retry     Retries Only Transient Errors (Timeouts, 5xx), Not a 404
+        CURLOPTS=(
+          --fail
+          --silent
+          --show-error
+          --location
+          --connect-timeout 10
+          --max-time 30
+          --retry 2
+          --retry-delay 2
+        )
+
         # Normalize Manifest File Name
+        # A Single Trailing Letter Suffix Marks a Variant
+        # Removed to Get the Shared Device Configuration Name
         if [[ "$FILE" =~ ^(.+)_([a-zA-Z])$ ]]; then
           MANIFESTFILECONFIG="${BASH_REMATCH[1]}"
         else
@@ -47,6 +109,7 @@ runs:
         fi
 
         # Generate Normalized Manifest Base Name
+        # (\U in the Replacement Is a GNU Sed Feature, Available on GitHub Ubuntu Runners)
         MANIFESTBASEFILE=$(echo "$MANIFESTFILECONFIG" | sed -E '
           s/_aosp/AOSP/g;
           s/_custom/CustomBuild/g;
@@ -55,97 +118,156 @@ runs:
           s/^realme/RealMe/;
           s/^oppo/Oppo/
         ')
+
         # Prepare Manifest Fallback Directory
+        # (Same Location the Repository Tool Reads Fallback Manifests From)
         mkdir -p ".repo/fallbackmanifests"
+
         # Define Manifest and README Paths
         XMLPATH=".repo/fallbackmanifests/${FILE}.xml"
         READMEPATH=".repo/fallbackmanifests/README.md"
+
+        # Remove Stale Files From Previous Runs so they can Never be Mistaken For a Fresh Download
+        rm -f "$XMLPATH" "$READMEPATH" "${XMLPATH}.tmp" "${READMEPATH}.tmp"
+
         # Display Normalized Manifest Information
         echo "└─ FILE               : $FILE"
         echo "└─ MANIFESTFILECONFIG : $MANIFESTFILECONFIG"
         echo "└─ MANIFESTBASEFILE   : $MANIFESTBASEFILE"
-        # Export Manifest Names for Following Workflow Steps
+
+        # Export Manifest Names For Following Workflow Steps
+        # (Appending KEY = VALUE to Environment Makes the Variable Available in Every Later Step of the Job)
         {
           echo "MANIFESTFILECONFIG=$MANIFESTFILECONFIG"
           echo "MANIFESTBASEFILE=$MANIFESTBASEFILE"
         } >> "$GITHUB_ENV"
+
         # Export Step Output
+        # (Appending to Output Feeds the Outputs: Section at the Top of this File)
         echo "manifestbasefile=$MANIFESTBASEFILE" >> "$GITHUB_OUTPUT"
-        # Define Repository Search Priority
+
+        # Define Default Repository Search Priority
+        # (Each Entry Uses the Format Owner|Repository, Earlier Entries Win)
         REPOS=(
           "AndreiMikh|Kernel-Manifest"
           "AndreiMikh|AndreiMikh-Kernel-Lab"
         )
+
         # Add Dynamic Repository When Provided
         if [[ -n "${GITREPOSITORYINPUT:-}" ]]; then
           # Normalize GitHub Repository Input
           GITREPOSITORYINPUT="${GITREPOSITORYINPUT#https://github.com/}"
+          GITREPOSITORYINPUT="${GITREPOSITORYINPUT#http://github.com/}"
+          GITREPOSITORYINPUT="${GITREPOSITORYINPUT#github.com/}"
           GITREPOSITORYINPUT="${GITREPOSITORYINPUT%/}"
+          GITREPOSITORYINPUT="${GITREPOSITORYINPUT%.git}"
+
+          # Validate Owner / Repository Format Before it is Used in Any URL
+          # (Accepts Owner or Owner / Repository with Safe Characters Only)
+          [[ "$GITREPOSITORYINPUT" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$ ]] || fail "Invalid GITHUBREPOSITORY Input : $GITREPOSITORYINPUT"
+
           # Parse Owner and Repository Name
+          # (Owner Alone Defaults the Repository Name to Kernel-Manifest)
           case "$GITREPOSITORYINPUT" in
             */*)
               OWNER="${GITREPOSITORYINPUT%%/*}"
               REPO="${GITREPOSITORYINPUT##*/}"
               ;;
+              
             *)
               OWNER="$GITREPOSITORYINPUT"
               REPO="Kernel-Manifest"
               ;;
+              
           esac
-          # Register Dynamic Repository
+
+          # Register Dynamic Repository with the Highest Priority
+          # (Repository Explicitly Requested by the Caller must Win Over the Defaults)
           echo "└─ 🚀 Dynamic Repository: ${OWNER}/${REPO}"
-          REPOS+=("${OWNER}|${REPO}")
+          REPOS=("${OWNER}|${REPO}" "${REPOS[@]}")
         fi
+
+        # Function: List Branches of a Repository (Paginated, with Authentication Fallbacks)
+        # Usage: List Branches Owner Repository
+        # Prints One Branch Name Per Line, Diagnostics Go to Stderr
+        # (Stdout Is Captured by the Caller, so Log Messages must Not Go There)
+        listbranches() {
+          local owner="$1" repo="$2" mode page chunk branches
+          local -a headers
+
+          # Try Authenticated API First, Then Anonymous API
+          # (An Invalid or Under-Scoped Token can Fail Where Anonymous Access Still Works For Public Repositories)
+          for mode in authenticated anonymous; do
+            if [[ "$mode" == "authenticated" ]]; then
+              # Skip Authenticated Mode When No Token Is Available
+              [[ -n "${GITHUB_TOKEN:-}" ]] || continue
+              headers=(-H "Authorization: Bearer $GITHUB_TOKEN")
+            else
+              headers=()
+            fi
+
+            branches=""
+            # Walk Result Pages (100 Branches Each, Capped at 10 Pages)
+            for page in $(seq 1 10); do
+              # jq Prints Each Branch Name, an Error Object Such as Rate Limiting Produces No Output
+              chunk=$(curl "${CURLOPTS[@]}" "${headers[@]}" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${owner}/${repo}/branches?per_page=100&page=${page}" \
+                2>/dev/null | jq -r '.[].name? // empty' 2>/dev/null) || chunk=""
+                
+              # An Empty Page Means Failure or No More Results
+              [[ -n "$chunk" ]] || break
+              branches+="${chunk}"$'\n'
+              # A Short Page Means it was the Last One
+              [[ "$(wc -l <<< "$chunk")" -ge 100 ]] || break
+              
+            done
+
+            # Return as Soon as One Mode Produced Branches
+            if [[ -n "$branches" ]]; then
+              printf '%s' "$branches"
+              return 0
+            fi
+            
+          done
+
+          # Fallback to Git LS-Remote When API is Unavailable
+          # (LS-Remote does Not Count Against the API Rate Limit)
+          echo "└─ ⚠️ GitHub API Failed" >&2
+          echo "└─ 🔄 Falling Back to Git LS-Remote..." >&2
+          git ls-remote --heads "https://github.com/${owner}/${repo}.git" 2>/dev/null \
+            | sed 's|.*refs/heads/||' || true
+        }
+
+        # Function: Download a File Atomically (Temporary File then Move, Rejects Empty Files)
+        # Usage: Download URL Destination
+        # Returns 0 on Success, 1 on Any Failure (Missing File, Network Error, Empty Body)
+        # (Writing to a TMP File First Means a Partial Download Never Replaces a Good File)
+        download() {
+          local url="$1" destination="$2" tmpfile="${2}.tmp"
+          if curl "${CURLOPTS[@]}" "$url" -o "$tmpfile" 2>/dev/null && [[ -s "$tmpfile" ]]; then
+            mv "$tmpfile" "$destination"
+            return 0
+          fi
+          rm -f "$tmpfile"
+          return 1
+        }
 
         # Initialize Manifest Search Results
         MANIFESTFOUNDREPO=""
         MANIFESTFOUNDREPONAME=""
         MANIFESTFOUNDBRANCH=""
+
         # Search Repositories in Deterministic Priority Order
         for ENTRY in "${REPOS[@]}"; do
+          # Split the Owner | Repository Entry into its Two Parts
           OWNER="${ENTRY%%|*}"
           REPOSITORYNAME="${ENTRY##*|}"
-          echo "└─ 🔎 Checking ${OWNER}/${REPOSITORYNAME}"
-          BRANCHES=""
-          # Query GitHub API with Authentication
-          if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-            BRANCHES=$(curl \
-              --connect-timeout 10 \
-              --max-time 20 \
-              --fail \
-              --silent \
-              --show-error \
-              -H "Authorization: Bearer $GITHUB_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${OWNER}/${REPOSITORYNAME}/branches?per_page=100" \
-              | jq -r '.[].name? // empty' \
-              2>/dev/null || true)
-          fi
+          echo "└─ 🔎 Checking ${OWNER} / ${REPOSITORYNAME}"
 
-          # Fallback to Unauthenticated GitHub API
-          if [[ -z "$BRANCHES" ]]; then
-            BRANCHES=$(curl \
-              --connect-timeout 10 \
-              --max-time 20 \
-              --fail \
-              --silent \
-              --show-error \
-              "https://api.github.com/repos/${OWNER}/${REPOSITORYNAME}/branches?per_page=100" \
-              | jq -r '.[].name? // empty' \
-              2>/dev/null || true)
-          fi
-
-          # Fallback to Git LS-Remote When API is Unavailable
-          if [[ -z "$BRANCHES" ]]; then
-            echo "└─ ⚠️ GitHub API Failed"
-            echo "└─ 🔄 Falling Back to Git LS-Remote..."
-            BRANCHES=$(git ls-remote \
-              --heads \
-              "https://github.com/${OWNER}/${REPOSITORYNAME}.git" \
-              2>/dev/null \
-              | sed 's|.*refs/heads/||' \
-              || true)
-          fi
+          # Collect Branches and Remove Duplicates While Keeping Order
+          # (Awk Skips Empty Lines and Prints Each Name Only the First Time it Appears)
+          BRANCHES=$(listbranches "$OWNER" "$REPOSITORYNAME" | awk 'NF && !seen[$0]++')
 
           # Skip Repository When No Branches are Available
           if [[ -z "$BRANCHES" ]]; then
@@ -156,78 +278,57 @@ runs:
           # Search Each Branch for Requested Manifest
           while IFS= read -r BRANCH; do
             [[ -z "$BRANCH" ]] && continue
-            echo "└─  → 📃 Trying Branch: $BRANCH"
+            echo "└─  → 📃 Trying Branch : $BRANCH"
+
             # Build Raw GitHub URLs
             XMLURL="https://raw.githubusercontent.com/${OWNER}/${REPOSITORYNAME}/${BRANCH}/${FILE}.xml"
             READMEURL="https://raw.githubusercontent.com/${OWNER}/${REPOSITORYNAME}/${BRANCH}/README.md"
-            # Check Whether the Manifest Exists
-            if ! curl \
-              --fail \
-              --silent \
-              --show-error \
-              --head \
-              "$XMLURL" >/dev/null 2>&1; then
-              continue
+
+            # Download the Manifest Directly (Missing File Simply Fails, No Separate Existence Check Needed)
+            download "$XMLURL" "$XMLPATH" || continue
+
+            # Verify Downloaded File is a Well-Formed Manifest
+            # (xmllint Checks Full XML Syntax, the Grep Fallback Only Checks For a Manifest Tag)
+            if command -v xmllint >/dev/null; then
+              xmllint --noout "$XMLPATH" 2>/dev/null || {
+                echo "└─ ⚠️ Downloaded Manifest is Not Valid XML"
+                rm -f "$XMLPATH"
+                continue
+              }
+              
+            else
+              grep -q '<manifest' "$XMLPATH" || {
+                echo "└─ ⚠️ Downloaded File Does Not Look Like a Manifest"
+                rm -f "$XMLPATH"
+                continue
+              }
             fi
 
-            echo "└─ ✔️ Found ${FILE}.xml"
+            echo "└─ 📃 Found ${FILE}.XML"
             echo "└─ 📂 Repository : ${OWNER}/${REPOSITORYNAME}"
             echo "└─ 🌿 Branch     : ${BRANCH}"
-            # Download Manifest to Temporary File
-            TMPXML="${XMLPATH}.tmp"
-            if ! curl \
-              --fail \
-              --silent \
-              --show-error \
-              --location \
-              "$XMLURL" \
-              -o "$TMPXML"; then
-              echo "└─ ⚠️ Manifest Download Failed"
-              rm -f "$TMPXML"
-              continue
-            fi
 
-            # Verify Downloaded Manifest is Not Empty
-            if [[ ! -s "$TMPXML" ]]; then
-              echo "└─ ⚠️ Downloaded Manifest is Empty"
-              rm -f "$TMPXML"
-              continue
-            fi
-
-            # Move Valid Manifest Into Final Location
-            mv "$TMPXML" "$XMLPATH"
-            # Download README When Available
-            TMPREADME="${READMEPATH}.tmp"
-            if curl \
-              --fail \
-              --silent \
-              --show-error \
-              --location \
-              "$READMEURL" \
-              -o "$TMPREADME"; then
-              if [[ -s "$TMPREADME" ]]; then
-                mv "$TMPREADME" "$READMEPATH"
-              else
-                rm -f "$TMPREADME"
-              fi
-            else
-              rm -f "$TMPREADME"
-            fi
+            # Download README When Available (Optional, Failure is Not Fatal)
+            download "$READMEURL" "$READMEPATH" || echo "└─ ℹ️ README Not Available on this Branch"
 
             # Store Successful Repository Information
             MANIFESTFOUNDREPO="$OWNER"
             MANIFESTFOUNDREPONAME="$REPOSITORYNAME"
             MANIFESTFOUNDBRANCH="$BRANCH"
+
             # Stop Searching After First Successful Match
+            # (Break 2 Leaves Both the Branch Loop and the Repository Loop)
             break 2
           done <<< "$BRANCHES"
-          echo "└─ ⚠️ ${FILE}.XML Not Found in ${OWNER}/${REPOSITORYNAME}"
+          
+          # Reached Only When No Branch of this Repository Contained the Manifest
+          echo "└─ ⚠️ ${FILE}.XML Not Found in ${OWNER} / ${REPOSITORYNAME}"
+          
         done
-   
+
         # Verify a Manifest was Successfully Found
         if [[ -z "$MANIFESTFOUNDREPO" || ! -s "$XMLPATH" ]]; then
-          echo "└─ ⚠️ ${FILE}.XML Not Found in Any Repository"
-          exit 1
+          fail "${FILE}.XML Not Found in Any Repository"
         fi
 
         # Display Located Manifest Information
@@ -235,6 +336,7 @@ runs:
         echo "└─ 📂 Repository : ${MANIFESTFOUNDREPO}/${MANIFESTFOUNDREPONAME}"
         echo "└─ 📂 Branch     : ${MANIFESTFOUNDBRANCH}"
         echo "------------------------------"
+
         # Export Manifest Location For Following Steps
         {
           echo "MANIFESTREPO=$MANIFESTFOUNDREPO"
@@ -242,56 +344,114 @@ runs:
           echo "MANIFESTBRANCH=$MANIFESTFOUNDBRANCH"
         } >> "$GITHUB_ENV"
 
+        # Export Manifest Location as Step Outputs
+        {
+          echo "manifestrepo=${MANIFESTFOUNDREPO}/${MANIFESTFOUNDREPONAME}"
+          echo "manifestbranch=$MANIFESTFOUNDBRANCH"
+        } >> "$GITHUB_OUTPUT"
+
         # Parse Manifest Revision
+        # (Revision is the Git Reference the Manifest Pins, it Normally Looks Like
+        #  OnePlus / SM8750, From Which CPU and Android Version are Derived)
         echo "└─ 📌 Parsing Manifest"
+        REVISION=""
         if command -v xmllint >/dev/null; then
-          echo "[Info] Using XMLLint for XML Parsing"
+          echo "└─ ℹ️ Using XMLLint for XML Parsing"
+          # Prefer the First Project that Declares a Revision
           REVISION=$(xmllint \
-            --xpath 'string(//project/@revision)' \
+            --xpath 'string((//project[@revision])[1]/@revision)' \
             "$XMLPATH" \
             2>/dev/null || true)
+            
+          # Fall Back to the Manifest Default Revision
+          if [[ -z "$REVISION" ]]; then
+            REVISION=$(xmllint \
+              --xpath 'string(//default/@revision)' \
+              "$XMLPATH" \
+              2>/dev/null || true)
+          fi
+          
         else
           echo "└─ ⚠️ XMLLint Not Found, Using Grep Fallback"
-          REVISION=$(grep \
-            -oP '<project[^>]+revision="\K[^"]+' \
-            "$XMLPATH" \
+          # Join Lines First so Multi-Line Project Elements are Still Matched
+          # (Drops Everything Matched Before it, so Only the Attribute Value is Printed)
+          REVISION=$(tr '\n' ' ' < "$XMLPATH" \
+            | grep -oP '<project\b[^>]*\brevision="\K[^"]+' \
             | head -n1 \
             || true)
-        fi
-
-        # Extract CPU From Manifest Revision
-        CPU=$(echo "$REVISION" | cut -d'/' -f2 | cut -d'_' -f1)
-        # Fallback to Manifest Branch
-        if [[ -z "$CPU" || "$CPU" =~ ^[[:xdigit:]]{40}$ ]]; then
-          if [[ "$MANIFESTFOUNDBRANCH" =~ ^oneplus/([^/]+)$ ]]; then
-            CPU="${MANIFESTFOUNDBRANCH#oneplus/}"
+            
+          if [[ -z "$REVISION" ]]; then
+            REVISION=$(tr '\n' ' ' < "$XMLPATH" \
+              | grep -oP '<default\b[^>]*\brevision="\K[^"]+' \
+              | head -n1 \
+              || true)
           fi
         fi
 
-        if [[ -z "$CPU" ]]; then
-          echo "└─ ⚠️ CPU Could Not be Determined"
-          echo "└─ 📌 Manifest Branch   : ${MANIFESTFOUNDBRANCH:-Unknown}"
-          echo "└─ 📌 Manifest Revision : ${REVISION:-Unknown}"
-          exit 1
+        # Strip Git Reference Prefixes so Field Splitting Works on Plain Branch-Style Revisions
+        # (Refs / Heads / OnePlus / SM8650 Would Otherwise Yield heads as the Second Field)
+        REVISION="${REVISION#refs/heads/}"
+        REVISION="${REVISION#refs/tags/}"
+
+        # Extract CPU From Manifest Revision
+        CPU=$(echo "$REVISION" | cut -d'/' -f2 | cut -d'_' -f1)
+
+        # Fallback to Manifest Branch When Revision is Empty or a Commit Hash
+        # (A 40-Character Hex String is a Pinned Commit and Carries No CPU Information)
+        if [[ -z "$CPU" || "$CPU" =~ ^[[:xdigit:]]{40}$ ]]; then
+          CPU=""
+          if [[ "$MANIFESTFOUNDBRANCH" =~ ^oneplus/([^/]+)$ ]]; then
+            CPU="$(cut -d'_' -f1 <<< "${MANIFESTFOUNDBRANCH#oneplus/}")"
+          fi
         fi
 
-        echo "└─ 📌 CPU : $CPU"         
+        # A Build Cannot Continue Without a CPU, so Stop with Diagnostics
+        if [[ -z "$CPU" ]]; then
+          echo "└─ 📌 Manifest Branch   : ${MANIFESTFOUNDBRANCH:-Unknown}"
+          echo "└─ 📌 Manifest Revision : ${REVISION:-Unknown}"
+          fail "CPU Could Not be Determined"
+        fi
+
+        echo "└─ 📌 CPU : $CPU"
+
         # Extract Android Version From Manifest Revision
+        # (Takes the First Dotted Number Such as 15.0.0 or 14.0, Head Keeps Only the First Match)
         VANDROID=$(echo "$REVISION" \
           | grep -oP '\d+\.\d+(\.\d+)?' \
           | head -n1 \
           || true)
+
+        # Fallback to Manifest Branch When Revision Carries No Version
+        if [[ -z "$VANDROID" ]]; then
+          VANDROID=$(echo "$MANIFESTFOUNDBRANCH" \
+            | grep -oP '\d+\.\d+(\.\d+)?' \
+            | head -n1 \
+            || true)
+        fi
+
+        # Warn When the Android Version is Still Unknown
+        # (Not Fatal, but Later Steps that Depend on VANDROID Should be Reviewed)
+        if [[ -z "$VANDROID" ]]; then
+          echo "::warning::Android Version Could Not be Determined From Revision or Branch"
+        fi
+
         # Extract Android Major Version
+        # (Removes Everything From the First Dot, 16.0.0 Becomes 16)
         ASHORTVERSION="${VANDROID%%.*}"
+        echo "└─ 📌 Android Version : ${VANDROID:-Unknown}"
+
         # Export Parsed Manifest Information
         {
           echo "CPU=$CPU"
           echo "VANDROID=$VANDROID"
           echo "ASHORTVERSION=$ASHORTVERSION"
         } >> "$GITHUB_ENV"
+
         # Export CPU as a Step Output
         echo "cpu=$CPU" >> "$GITHUB_OUTPUT"
+
         # Parse README Build Information
+        # (Looks For a Documented Build Command Such as : OPlus Build Kernel Script SN8650 Perf)
         CPUD=""
         BUILDMETHOD=""
         if [[ -s "$READMEPATH" ]]; then
@@ -300,6 +460,8 @@ runs:
             'oplus_build_kernel.sh' \
             "$READMEPATH" \
             || true)
+
+          # Last Two Words of the Build Command are the CPU Directory and the Build Method
           if [[ -n "$BUILDLINE" ]]; then
             CPUD=$(awk '{print $(NF-1)}' <<< "$BUILDLINE")
             BUILDMETHOD=$(awk '{print $NF}' <<< "$BUILDLINE")
@@ -307,9 +469,13 @@ runs:
               echo "CPUD=$CPUD"
               echo "BUILDMETHOD=$BUILDMETHOD"
             } >> "$GITHUB_ENV"
+            
+            echo "└─ 📌 README CPUD / Build Method : $CPUD / $BUILDMETHOD"
           fi
         fi
-      
+
         # Output Combined Manifest Identity
+        # (Becomes the value Output, Example : Android15.0.0 or AndroidUnknown)
         echo "value=Android${VANDROID:-Unknown}" >> "$GITHUB_OUTPUT"
+
         echo "└─ 🎉 Manifest Parsing Complete"
