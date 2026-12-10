@@ -1,0 +1,129 @@
+# ADIOS I/O Scheduler Composite Action
+# Purpose:
+#   - Apply the ADIOS (Adaptive Deadline I/O Scheduler) Patch to the Common Kernel Source
+# Notes:
+#   - Patch Only, Kernel Configuration (CONFIG MQ IOSCHED ADIOS) is Handled by the Kernel-Configuration Action
+#   - Patch File is Read From ${PATCHDIR}/ADIOS/adios-6.6.patch (Kernel 6.6 Only)
+#   - Other Kernel Versions are Skipped With a Warning, Build Continues Without ADIOS
+#   - Once Selected, Any Patch Failure Fails the Build (No Silent Build Without ADIOS)
+#   - Safe to Re-Run: Already Applied Patch is Detected and Skipped
+#   - Pass the 'adios' Output to Kernel-Configuration so it Only Enables ADIOS When the Patch is Present
+# Expected Environment (Set by the Calling Workflow Before this Action Runs):
+#   COMMONKERNELFOLDER  - Common Kernel Source (Contains Makefile and block/)
+#   PATCHDIR            - Directory Containing the Patch Folders
+#   KERNELVERSION       - Kernel Branch Version, Major.Minor Only (Set by Kernel-Version-Suffix)
+name: 💽 ADIOS I/O Scheduler
+description: Apply the ADIOS I/O Scheduler Patch to the Common Kernel Source
+inputs:
+  ADIOS:
+    description: Enable ADIOS I/O Scheduler Patch (true or false)
+    required: false
+    default: "false"
+outputs:
+  adios:
+    description: Final ADIOS State (Applied, AlreadyApplied, Disabled or Unsupported)
+    value: ${{ steps.adios.outputs.adios }}
+runs:
+  using: composite
+  steps:
+    - name: 💽 ADIOS I/O Scheduler
+      id: adios
+      shell: bash
+      # Export Composite Action Inputs and Import Environment Variables
+      env:
+        ADIOS: ${{ inputs.ADIOS }}
+        COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
+        PATCHDIR: ${{ env.PATCHDIR }}
+        KERNELVERSION: ${{ env.KERNELVERSION }}
+      run: |
+        set -Eeuo pipefail
+
+        # Skip When ADIOS is Not Selected
+        if [[ "$ADIOS" != "true" ]]; then
+          echo "└─ [Info] ☘️ ADIOS I/O Scheduler Disabled, Skipping..."
+          echo "adios=Disabled" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Required Environment
+        : "${COMMONKERNELFOLDER:?directory is not set}"
+        : "${PATCHDIR:?patch directory is not set}"
+        : "${KERNELVERSION:?kernel version is not set}"
+
+        # Patch is Only Provided For Kernel 6.6
+        if [[ "$KERNELVERSION" != "6.6" ]]; then
+          echo "::warning::ADIOS Patch is Only Available For Kernel 6.6 (Detected ${KERNELVERSION}), Skipping"
+          echo "adios=Unsupported" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Resolve Patch File to an Absolute Path Before Changing Directory
+        PATCHFILE="${PATCHDIR}/ADIOS/adios-6.6.patch"
+        if [[ ! -f "$PATCHFILE" ]]; then
+          echo "::error::ADIOS Patch Not Found : $PATCHFILE"
+          exit 1
+        fi
+        
+        PATCHFILE="$(realpath "$PATCHFILE")"
+
+        [[ -d "$COMMONKERNELFOLDER" ]] || {
+          echo "::error::Common Kernel Directory Not Found : $COMMONKERNELFOLDER"
+          exit 1
+        }
+
+        cd "$COMMONKERNELFOLDER"
+
+        echo "└─ [Info] 🚀 Applying ADIOS I/O Scheduler Patch..."
+        echo "└─ [Info] 📌 Kernel Version : $KERNELVERSION"
+        echo "└─ [Info] 📌 Patch File     : $PATCHFILE"
+
+        # Patch Options Shared by Dry Run and Real Apply
+        PATCHOPTS=(-p1 -F 3 --ignore-whitespace --no-backup-if-mismatch)
+
+        # Detect Whether the Patch is Already Applied
+        # (Reverse Dry Run Succeeding Means Every Hunk is Already in the Tree)
+        STATE="Applied"
+        if [[ -f block/adios.c ]] && patch "${PATCHOPTS[@]}" -R --dry-run -s < "$PATCHFILE" >/dev/null 2>&1; then
+          echo "└─ [Info] ☘️ ADIOS Patch Already Applied, Skipping Patch Step..."
+          STATE="AlreadyApplied"
+        else
+          # Dry Run First so a Failing Patch Never Leaves the Tree Half Patched
+          echo "└─ [Info] 🔎 Checking Patch Applicability..."
+          if ! patch "${PATCHOPTS[@]}" --dry-run < "$PATCHFILE"; then
+            echo "::error::ADIOS Patch Does Not Apply Cleanly to this Kernel Source"
+            exit 1
+          fi
+
+          patch "${PATCHOPTS[@]}" < "$PATCHFILE"
+          echo "└─ [Info] 🎉 ADIOS Patch Applied"
+        fi
+
+        # Verify the Patch Really Wired ADIOS into the Block Layer
+        [[ -f block/adios.c ]] || {
+          echo "::error::Block / ADIOS C Missing After Patch"
+          exit 1
+        }
+        grep -q 'MQ_IOSCHED_ADIOS' block/Kconfig.iosched || {
+          echo "::error::MQ IOSCHED ADIOS Not Found in Block / Kernel Configuration IOSCHED"
+          exit 1
+        }
+        grep -q 'adios\.o' block/Makefile || {
+          echo "::error::ADIOS O Not Found in Block / Makefile"
+          exit 1
+        }
+
+        # Commit Changes so the Tree State is Consistent
+        if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+          git add -A
+          if git diff --cached --quiet; then
+            echo "└─ [Info] ℹ️ No ADIOS Changes to Commit"
+          else
+            git -c user.name="github-actions[bot]" \
+                -c user.email="github-actions[bot]@users.noreply.github.com" \
+                commit -q -m "Add ADIOS I/O Scheduler"
+            echo "└─ [Info] 🎉 ADIOS Changes Committed Successfully"
+          fi
+        fi
+
+        echo "adios=$STATE" >> "$GITHUB_OUTPUT"
+        echo "└─ [Success] 🎉 ADIOS I/O Scheduler Patch Complete ($STATE)"
