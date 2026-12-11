@@ -1123,8 +1123,8 @@ jobs:
 
   # Push the Kernel Package to Telegram
   # (Runs Automatically After a Successful Repack, or Alone in Push-Artifacts-to-Telegram Mode)
-  # (In Push Mode Build Jobs are Skipped, so the Package is Fetched From the Most Recent Successful Run
-  #  Of this Workflow that Built the Selected File and Root Branch)
+  # (Push Mode Build Jobs are Skipped, so the Package is Fetched From the Most Recent Successful Run
+  # Workflow that Built the Selected File and Root Branch)
   telegram:
     name: ✈️ Push Artifacts to Telegram
     # Always() Keeps the Job Alive When Build Jobs are Skipped (Push Mode)
@@ -1261,10 +1261,23 @@ jobs:
           # Enable Strict Bash Error Handling
           set -Eeuo pipefail
           
+          # Fail Early When Telegram Secrets are Missing
+          if [ -z "${BOTTOKEN:-}" ] || [ -z "${CHATID:-}" ]; then
+            echo "::error::TGBOTTOKEN or TGCHATID Repository Secret is Missing"
+            exit 1
+          fi
+          
+          # Show What was Downloaded (Helps When the Upload Fails)
+          echo "└─ [Info] 📂 Download Directory :"
+          ls -laR out
+          
           # Locate the Zip and Make Sure it is Not Empty
-          ZIP="$(find out -name '*.zip' -print -quit)"
+          # (Sorted so the Choice is Stable if More Than One Zip Exists)
+          ZIP="$(find out -type f -name '*.zip' | sort | head -n1)"
+          [ -n "$ZIP" ] || { echo "::error::No Zip Found in the Download Directory"; exit 1; }
           test -s "$ZIP"
           ZIPNAME="$(basename "$ZIP")"
+          echo "└─ [Info] 📦 Package : $ZIPNAME"
           
           # Telegram Bot API Rejects Files Over 50 MB
           SIZE="$(stat -c%s "$ZIP")"
@@ -1272,6 +1285,12 @@ jobs:
             echo "::error::ZIP is Over 50 MB, Bot API Will Reject it"
             exit 1
           fi
+          
+          # Curl -F Treats Commas, Semicolons, Quotes and Brackets in Paths as Syntax
+          # (Upload a Plain Copy and Pass the Display Name Separately)
+          UPLOADFILE="${RUNNER_TEMP}/upload.zip"
+          cp "$ZIP" "$UPLOADFILE"
+          SENDNAME="$(printf '%s' "$ZIPNAME" | tr -d '";,\\')"
           
           # Escape Characters that Telegram HTML Mode Treats as Markup
           esc() {
@@ -1333,24 +1352,28 @@ jobs:
               "$(printf '%s' "$ZIPNAME" | esc)")"
           fi
           
-          # Curl '-F' Treats Commas, Semicolons and Quotes in Paths as Syntax
-          # Upload a Plain Copy and Pass the Display Name Separately
-          UPLOADFILE="${RUNNER_TEMP}/upload.zip"
-          cp "$ZIP" "$UPLOADFILE"
-          SENDNAME="$(printf '%s' "$ZIPNAME" | tr -d '";,\\')"
-
           # Upload the Zip Through the Telegram Bot API
-          # (Fail-with-Body Fails the Step and Prints the Telegram Error if the Upload is Rejected)
+          # (Form String Sends Text Fields Literally, a Leading @ or < is Never Read as a File)
+          # (Fail with Body Fails the Step and Prints the Telegram Error if the Upload is Rejected)
+          RESPONSE="${RUNNER_TEMP}/telegram-response.json"
           curl -sS --fail-with-body \
-            -F chat_id="$CHATID" \
-            -F parse_mode="HTML" \
+            --connect-timeout 20 --max-time 600 \
+            --form-string "chat_id=${CHATID}" \
+            --form-string "parse_mode=HTML" \
+            --form-string "caption=${CAPTION}" \
             -F "document=@${UPLOADFILE};filename=${SENDNAME}" \
-            --form-string caption="$CAPTION" \
+            -o "$RESPONSE" \
             "https://api.telegram.org/bot${BOTTOKEN}/sendDocument"
-            
+          
+          # Confirm Telegram Accepted the File
+          if ! grep -q '"ok":true' "$RESPONSE"; then
+            echo "::error::Telegram Did Not Confirm the Upload"
+            cat "$RESPONSE"
+            exit 1
+          fi
+          
           # Completion Report
-          echo "└─ 🎉 Package Sent to Telegram"
-    
+          echo "└─ 🎉 Package Sent to Telegram"          
 
   git-release:
     name: 🚀 Release Kernel
