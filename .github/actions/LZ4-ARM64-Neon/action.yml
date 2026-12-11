@@ -1,4 +1,17 @@
 # Kernel LZ4 1.10.0 Upgrade and ARM64 NEON Optimizations
+# Purpose:
+#   Upgrade the Kernel LZ4 Library to Version 1.10.0 and
+#   Apply ARM64 NEON Optimizations
+# Features:
+#   - Validates Every Required Environment Variable and File First
+#   - Runs the Upgrade Script and Reports Failing Line on Error
+#   - Verifies No Patch Rejects or Leftover Backup Files Remain
+#   - Prints a Summary of Files Changed by the Upgrade
+#   - Prints a Notice When the Step is Skipped
+# Notes:
+#   - Action Runs Only When LZ4NEON Matches the Supported Value
+#   - Requires COMMONKERNELFOLDER, SCRIPTSDIR and REJECTCHECKER
+#   - REJECTCHECKER must Define the CheckRejects Function
 name: ⚡ Kernel LZ4 Upgrade + ARM64 Neon Optimizations
 description: Upgrade Kernel LZ4 to Version 1.10.0 and Apply ARM64 Neon Optimizations
 # Define Required Inputs
@@ -12,8 +25,8 @@ inputs:
 runs:
   using: composite
   steps:
-    # Upgrade Kernel LZ4 to Version 1.10.0 and Apply ARM64 Neon Optimizations
-    - name: ⚡ Kernel LZ4 1.10.0 + ARM64 Neon Optimizations
+    # Upgrade Kernel LZ4 to 1.10.0 and Apply ARM64 NEON Optimizations
+    - name: ⚡ Kernel LZ4 1.10.0 + ARM64 NEON Optimizations
       if: ${{ inputs.LZ4NEON == 'LZ4-1.10.0-Patch-Update' }}
       shell: bash
       env:
@@ -24,22 +37,89 @@ runs:
         SCRIPTSDIR: ${{ env.SCRIPTSDIR }}
         # Import Kernel Patch Reject Checker
         REJECTCHECKER: ${{ env.REJECTCHECKER }}
-      # Enable Strict Bash Error Handling
       run: |
+        # Enable Strict Bash Error Handling
         set -Eeuo pipefail
+
+        # Report the Failing Line Number if Any Command Fails
+        trap 'echo "::error::LZ4 Upgrade Failed at Line $LINENO (Exit Code $?)"' ERR
+
+        # Validate Required Environment Variables Before Doing Any Work
+        for VAR in COMMONKERNELFOLDER SCRIPTSDIR REJECTCHECKER; do
+          if [[ -z "${!VAR:-}" ]]; then
+            echo "::error::$VAR is Not Set"
+            exit 1
+          fi
+          
+        done
+
+        # Validate Required Directories and Files Exist
+        if [[ ! -d "$COMMONKERNELFOLDER" ]]; then
+          echo "::error::Kernel Folder Not Found -> $COMMONKERNELFOLDER"
+          exit 1
+        fi
+        
+        LZ4SCRIPT="${SCRIPTSDIR}/LZ4-Upgrade.sh"
+        if [[ ! -f "$LZ4SCRIPT" ]]; then
+          echo "::error::LZ4 Upgrade Script Not Found -> $LZ4SCRIPT"
+          exit 1
+        fi
+        
+        if [[ ! -f "$REJECTCHECKER" ]]; then
+          echo "::error::RejectChecker Not Found -> $REJECTCHECKER"
+          exit 1
+        fi
+
         # Display Selected LZ4 Configuration
-        echo "└─ 🚀 LZ4 1.10.0 Patch Update"
-        echo "└─ 📦 Patch Type : $LZ4NEONPATCH"
-        # Move Into Common Kernel Source Directory
+        echo "-------------------------------------------"
+        echo "└─ [Info] 🚀 LZ4 ARM64 NEON Patch Update"
+        echo "└─ [Info] 📦 Patch Type : $LZ4NEONPATCH"
+
+        # Move into Common Kernel Source Directory
         cd "$COMMONKERNELFOLDER"
+        echo "└─ [Info] ➡️  Working Directory : $(pwd)"
+
         # Execute Kernel LZ4 Upgrade and ARM64 Neon Optimization Script
-        echo "└─ 🚀 Running LZ4 Patch Update Script..."
-        bash "${SCRIPTSDIR}/LZ4-Upgrade.sh"
+        echo "└─ [Info] 🚀 Running LZ4 Patch Update Script..."
+        bash "$LZ4SCRIPT"
+
         # Confirm Successful Script Execution
-        echo "└─ 📌 Kernel LZ4 Update Script Completed"
-        # Load Reject Checker and Verify Patch Application
+        echo "└─ [Info] 📌 Kernel LZ4 Update Script Completed"
+
+        # Load Reject Checker and Confirm it Provides the Expected Function
         source "$REJECTCHECKER"
+        if ! declare -F checkrejects > /dev/null; then
+          echo "::error::CheckRejects Function Not Defined by $REJECTCHECKER"
+          exit 1
+        fi
+
+        # Verify Patch Application Left No Rejects Behind
         checkrejects .
+
+        # Fail on Leftover Reject or Original Files Missed by the Checker
+        LEFTOVERS="$(find . -type f \( -name '*.rej' -o -name '*.orig' \) -print | head -n 20 || true)"
+        if [[ -n "$LEFTOVERS" ]]; then
+          echo "::error::Leftover Patch Artifacts Found"
+          echo "$LEFTOVERS"
+          exit 1
+        fi
+
+        # Show a Summary of Changes When the Kernel Folder is a Git Repository
+        if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+          echo "└─ [Info] 🧾 Change Summary :"
+          git status --short -- lib/lz4 arch/arm64 2>/dev/null | head -n 20 || true
+        fi
+
         # Display Successful Kernel LZ4 Upgrade Completion
-        echo "└─ 🎉 LZ4 1.10.0 Patch Update Completed"
-        echo "└─ 📦 Patch Type : $LZ4NEONPATCH"
+        echo "└─ [Info] 🎉 LZ4 ARM64 NEON Patch Update Completed"
+        echo "└─ [Info] 📦 Patch Type : $LZ4NEONPATCH"
+        
+    # Report Clearly When the Upgrade was Skipped
+    - name: ⏭️ Kernel LZ4 Upgrade Skipped
+      if: ${{ inputs.LZ4NEON != 'LZ4-1.10.0-Patch-Update' }}
+      shell: bash
+      env:
+        LZ4NEONPATCH: ${{ inputs.LZ4NEON }}
+      run: |
+        # Surface the Skip in the Run Summary Instead of Failing Silently
+        echo "::notice::Kernel LZ4 Upgrade Skipped, LZ4 NEON is '$LZ4NEONPATCH'"
