@@ -18,6 +18,7 @@ on:
         options:
           - FullBuild
           - RootEngineAPK
+          - Push-Artifacts-to-Telegram
       FILE:
         type: choice
         description: "Kernel Manifest Configuration File"
@@ -1119,6 +1120,154 @@ jobs:
           path: "${{ steps.package.outputs.zipname }}"
           if-no-files-found: error
           retention-days: 7
+
+  # Push the Kernel Package to Telegram
+  # (Runs Automatically After a Successful Repack, or Alone in Push-Artifacts-to-Telegram Mode)
+  # (In Push Mode Build Jobs are Skipped, so the Package is Fetched From the Most Recent Successful Run
+  #  of this Workflow that Built the Selected FILE and Root Branch)
+  telegram:
+    name: ✈️ Push Artifacts to Telegram
+    # always() Keeps the Job Alive When Build Jobs are Skipped (Push Mode)
+    # Otherwise it Runs Only When Repack Kernel Succeeded (FullBuild)
+    if: ${{ always() && (inputs.MODE == 'Push-Artifacts-to-Telegram' || needs.repack-kernel.result == 'success') }}
+    needs: [kernel-build, repack-kernel]
+    runs-on: ubuntu-24.04
+    permissions:
+      # Read Only Access, Nothing is Written to the Repository
+      contents: read
+      
+      # Required to List and Download Artifacts From Previous Runs
+      actions: read
+    steps:
+      # Same Run Package (After a FullBuild)
+      # (Downloads the Zip Uploaded by the Repack Kernel Job in this Same Workflow Run)
+      - name: 📥 Download Kernel Package
+        if: ${{ needs.repack-kernel.result == 'success' }}
+        uses: actions/download-artifact@v8
+        with:
+          # Artifact Name Must Match the One Created by the Upload Kernel Package Step
+          name: "Package-${{ inputs.FILE }}-${{ inputs.ROOTBRANCHSOURCE }}(${{ needs.kernel-build.outputs.ksuversion }})"
+          
+          # Download Destination Used Later by the Send Step
+          path: out
+
+      # Previous Run Package (Push-Artifacts-to-Telegram Mode)
+      # (Searches Older Successful Runs For the Newest Package Matching the Selected File and Root Branch)
+      - name: 📥 Download Latest Kernel Package
+        id: download
+        if: ${{ inputs.MODE == 'Push-Artifacts-to-Telegram' }}
+        shell: bash
+        # Values Go Through Environment, Never Directly Into the Script
+        env:
+          # Token Used by GitHub CLI to List and Download Artifacts
+          GH_TOKEN: ${{ github.token }}
+          
+          # Current Repository (Owner/Name)
+          REPO: ${{ github.repository }}
+          
+          # Selected Kernel Manifest Configuration File
+          FILE: ${{ inputs.FILE }}
+          
+          # Selected Root Engine Branch Artifacts
+          ROOTBRANCHSOURCE: ${{ inputs.ROOTBRANCHSOURCE }}
+        run: |
+          # Enable Strict Bash Error Handling
+          set -Eeuo pipefail
+          
+          # Resolve the Workflow File Name From the Current Workflow Reference
+          WORKFLOWREF="${GITHUB_WORKFLOW_REF%%@*}"
+          WORKFLOWFILE="${WORKFLOWREF##*/}"
+          echo "└─ [Info] 📄 Workflow File : $WORKFLOWFILE"
+          
+          # Artifact Name Pattern Created by the Upload Kernel Package Step
+          # (Wildcard Covers the Root Engine Version in Brackets)
+          PATTERN="Package-${FILE}-${ROOTBRANCHSOURCE}(*"
+          echo "└─ [Info] 🔎 Artifact Pattern : $PATTERN"
+          
+          # List the Most Recent Successful Runs of this Workflow (Newest First)
+          RUNS="$(gh run list --repo "$REPO" --workflow "$WORKFLOWFILE" --status success --limit 30 --json databaseId --jq '.[].databaseId')"
+          
+          # Walk Through the Runs Until One Contains a Matching Package
+          FOUND=""
+          for RUN in $RUNS; do
+            # Skip the Current Run, it Has No Package in this Mode
+            if [ "$RUN" = "$GITHUB_RUN_ID" ]; then
+              continue
+            fi
+            
+            # Start Each Attempt with a Clean Download Directory
+            rm -rf out
+            mkdir -p out
+            
+            # Try to Download the Matching Artifact From this Run
+            if gh run download "$RUN" --repo "$REPO" --pattern "$PATTERN" --dir out 2>/dev/null; then
+              # Accept the Run Only if a Zip File was Actually Downloaded
+              if [ -n "$(find out -name '*.zip' -print -quit)" ]; then
+                FOUND="$RUN"
+                break
+              fi
+            fi
+            
+          done
+          
+          # Fail Clearly When No Matching Package Exists
+          if [ -z "$FOUND" ]; then
+            echo "::error::No Recent Successful Run Contains a Package For ${FILE} / ${ROOTBRANCHSOURCE} (Artifacts Expire After 7 Days)"
+            exit 1
+          fi
+          
+          # Report and Export the Run that Provided the Package
+          echo "└─ [Info] 📦 Source Run : $FOUND"
+          echo "sourcerun=$FOUND" >> "$GITHUB_OUTPUT"
+
+      # Send the Zip to the Telegram Channel
+      # (Works For Both Sources, the Zip is Always in the Out Directory at this Point)
+      - name: ✈️ Send to Telegram
+        shell: bash
+        # Values Go Through Environment, Never Directly into the Script
+        env:
+          # Bot Token and Channel ID Stored as Repository Secrets
+          BOTTOKEN: ${{ secrets.TGBOTTOKEN }}
+          CHATID: ${{ secrets.TGCHATID }}
+          
+          # Values Shown in the Telegram Caption
+          FILE: ${{ inputs.FILE }}
+          ROOTENGINE: ${{ inputs.ROOTENGINE }}
+          
+          # Run that Produced the Package (Previous Run in Push Mode, Current Run After a FullBuild)
+          SOURCERUN: ${{ steps.download.outputs.sourcerun || github.run_id }}
+          
+          # Base URL for the Run Link in the Caption
+          RUNURL: ${{ github.server_url }}/${{ github.repository }}/actions/runs
+        run: |
+          # Enable Strict Bash Error Handling
+          set -Eeuo pipefail
+          
+          # Locate the Zip and Make Sure it is Not Empty
+          ZIP="$(find out -name '*.zip' -print -quit)"
+          test -s "$ZIP"
+          ZIPNAME="$(basename "$ZIP")"
+          
+          # Telegram Bot API Rejects Files Over 50 MB
+          SIZE="$(stat -c%s "$ZIP")"
+          if [ "$SIZE" -gt 52428800 ]; then
+            echo "::error::ZIP is Over 50 MB, Bot API Will Reject it"
+            exit 1
+          fi
+          
+          # Build the Caption Shown Under the File in Telegram
+          CAPTION="$(printf '🔧 %s\n📦 %s\n🔑 %s\n🔗 %s/%s' "$FILE" "$ZIPNAME" "$ROOTENGINE" "$RUNURL" "$SOURCERUN")"
+          
+          # Upload the Zip Through the Telegram Bot API
+          # (--fail-with-body Fails the Step and Prints the Telegram Error if the Upload is Rejected)
+          curl -sS --fail-with-body \
+            -F chat_id="$CHATID" \
+            -F document=@"$ZIP" \
+            -F caption="$CAPTION" \
+            "https://api.telegram.org/bot${BOTTOKEN}/sendDocument"
+          
+          # Completion Report
+          echo "└─ 🎉 Package Sent to Telegram"
 
   git-release:
     name: 🚀 Release Kernel
