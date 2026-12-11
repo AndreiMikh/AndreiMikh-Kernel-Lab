@@ -1,0 +1,128 @@
+# Install Repository Tool
+name: 🧰 Install Repository Tool
+description: Install and Verify Android Repository Tool with Google and GitHub Fallback Sources
+runs:
+  using: composite
+  steps:
+    # Install and Verify Repository Tool
+    - name: 🧰 Install Repository Tool
+      shell: bash
+      run: |
+        # Enable Strict Bash Error Handling
+        set -Eeuo pipefail
+
+        # Define Installation Paths (User-Writable, No Sudo Needed)
+        BINDIR="$HOME/.local/bin"
+        BIN="$BINDIR/repo"
+
+        # Define Download Sources in Priority Order (Swap them to Prefer GitHub)
+        SOURCENAMES=("Google" "GitHub")
+        SOURCEURLS=(
+          "https://storage.googleapis.com/git-repo-downloads/repo"
+          "https://raw.githubusercontent.com/GerritCodeReview/git-repo/main/repo"
+        )
+
+        # Create Temporary Download Directory and Clean it up on Exit
+        TMP="$(mktemp -d)"
+        trap 'rm -rf "$TMP"' EXIT
+
+        # Report Failing Line if Anything Unexpected Breaks
+        trap 'echo "└─ ⚠️ Step Failed at Line $LINENO"' ERR
+
+        # Repository Launcher is a Python Script, so Python must Exist
+        if ! command -v python3 >/dev/null 2>&1; then
+          echo "└─ ⚠️ Python3 is Required by Repository Tool"
+          exit 1
+        fi
+
+        # Report Any Existing Launcher (Runner Image Ships an Older, Read-Only Copy)
+        if command -v repo >/dev/null 2>&1; then
+          echo "└─ ℹ️ Existing Launcher : $(command -v repo)"
+          echo "└─ 🔄 Installing Writable Copy Ahead of it..."
+        fi
+
+        # Download Repository Tool From Specified Source
+        download() {
+          local URL="$1"
+          echo "└─ 🌐 Downloading Repository Tool :"
+          echo "$URL"
+          # HTTPS Only, Fail on HTTP Errors, Follow Redirects, Retry on Any Error
+          curl \
+            -fL \
+            --proto '=https' \
+            --tlsv1.2 \
+            --retry 5 \
+            --retry-delay 3 \
+            --retry-all-errors \
+            --connect-timeout 15 \
+            --max-time 300 \
+            "$URL" \
+            -o "$TMP/repo"
+        }
+
+        # Try Each Source in Order Until One Succeeds
+        echo "└─ 📥 Installing Repository Tool..."
+        DOWNLOADED=""
+        for i in "${!SOURCEURLS[@]}"; do
+          if download "${SOURCEURLS[$i]}"; then
+            echo "└─ 🎉 Repository Tool Downloaded From ${SOURCENAMES[$i]}"
+            DOWNLOADED="${SOURCENAMES[$i]}"
+            break
+          fi
+          
+          # Remove Any Partial File Before Trying the Next Source
+          echo "└─ ⚠️ ${SOURCENAMES[$i]} Download Failed"
+          rm -f "$TMP/repo"
+          
+        done
+
+        # Abort if Every Source Failed
+        if [[ -z "$DOWNLOADED" ]]; then
+          echo "└─ ⚠️ Failed to Download Repository Tool From All Sources"
+          exit 1
+        fi
+
+        # Sanity Check : must be a Python Script (Guards Against HTML Error Pages)
+        if ! head -n1 "$TMP/repo" | grep -q python; then
+          echo "└─ ⚠️ Downloaded File is Not a Valid Repository Launcher"
+          exit 1
+        fi
+
+        # Sanity Check : must be Valid Python Syntax (Guards Against Truncated Downloads)
+        if ! python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$TMP/repo"; then
+          echo "└─ ⚠️ Downloaded Launcher Failed Python Syntax Check"
+          exit 1
+        fi
+
+        # Install into User-Writable Directory ('-D' Creates Missing Parent Directories)
+        install -D -m 0755 "$TMP/repo" "$BIN"
+
+        # Put it First on Path For All Later Steps (Variable Only Exists on GitHub Runners)
+        if [[ -n "${GITHUB_PATH:-}" ]]; then
+          echo "$BINDIR" >> "$GITHUB_PATH"
+        fi
+
+        # Put it First on Path For this Step too
+        export PATH="$BINDIR:$PATH"
+        
+        # Clear Bash Command Cache so the New Launcher is Found
+        hash -r
+
+        # Validate Installation and Confirm No Other Copy Takes Priority
+        if [[ ! -x "$BIN" ]] || [[ "$(command -v repo)" != "$BIN" ]]; then
+          echo "└─ ⚠️ Repository Tool Installation Failed"
+          echo "└─ 📌 Expected Path : $BIN"
+          echo "└─ 📌 Resolved Path : $(command -v repo || echo none)"
+          exit 1
+        fi
+
+        # Display Installation Source, Path and Version
+        echo "└─ 🌐 Repository Tool Source :"
+        echo "$DOWNLOADED"
+        echo "└─ 📦 Repository Tool Path :"
+        command -v repo
+        echo "└─ 📜 Repository Version   :"
+        repo --version
+
+        # Confirm Repository Tool is Ready
+        echo "└─ 🎉 Repository Tool Ready"
