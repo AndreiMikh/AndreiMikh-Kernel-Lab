@@ -3,15 +3,18 @@
 #   Apply Baseband Guard Kernel Patches and Update Linux
 #   Security Module (LSM) Configuration
 # Features:
-#   - Downloads and Executes Baseband Guard Setup Script
-#   - Retries Failed Setup Attempts up to Three Times
-#   - Updates Linux Security Default Configuration 
-#   - Detects Baseband-guard Source Directory or Symlink
-#   - Checks for Baseband-Guard Source File
+#   - Downloads Setup Script to a Temporary File Instead of Piping into Bash
+#   - Optional SHA256 Verification of the Setup Script
+#   - Retries Failed Setup Attempts with Configurable Limit
+#   - Updates Linux Security Default Configuration With Backup
+#   - Verifies the Configuration Change Actually Happened
+#   - Detects Baseband-Guard Source Directory or Symlink
+#   - Fails if the Baseband-Guard Source File is Missing
 # Notes:
 #   - Action Runs Only When Baseband-Guard is Enabled
 #   - Setup Failure After All Retries Terminates Action
 #   - Security Configuration File is Modified in Place
+#   - Pin BBGREF to a Commit SHA For Reproducible Builds
 name: 🔐 Linux Security Module Baseband Guard
 description: Apply Baseband Guard Kernel Patches and Update Linux Security Configuration
 # Define Composite Action Inputs
@@ -20,93 +23,182 @@ inputs:
     description: Enable Baseband Guard Support
     required: true
     default: "false"
+  BBGREF:
+    description: Branch, Tag or Commit SHA of Baseband Guard to Use
+    required: false
+    default: "main"
+  BBGSHA256:
+    description: Optional SHA256 of setup.sh, Build Fails on Mismatch
+    required: false
+    default: ""
+  MAXRETRIES:
+    description: Maximum Setup Attempts
+    required: false
+    default: "3"
 # Composite Action Execution
 runs:
   using: composite
   steps:
-    # Apply Baseband Guard Kernel Support    
+    # Apply Baseband Guard Kernel Support
     - name: 🔐 Linux Security Module Baseband Guard
       # Skip Step When Baseband Guard is Disabled
       if: ${{ inputs.LSMBBG == 'true' }}
       shell: bash
-      # Import Environment Variable
+      # Pass Inputs Through Environment to Avoid Script Injection
       env:
         COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
-      # Enable Strict Error Handling
+        BBGREF: ${{ inputs.BBGREF }}
+        BBGSHA256: ${{ inputs.BBGSHA256 }}
+        MAXRETRIES: ${{ inputs.MAXRETRIES }}
       run: |
+        # Enable Strict Error Handling
         set -euo pipefail
-        MAXRETRIES=3
-        # Navigate to Kernel Common Directory
-        cd "$COMMONKERNELFOLDER"
-        echo "└─ ➡️  Working Directory : $(pwd)"
-        echo "└─ 🔧 Enabling Kernel-Level Baseband Guard Support..."
-        # Download and Execute Setup Script
-        URLBBG="https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh"
-        echo "└─ 🌐 Fetching Baseband Guard Setup Script..."
-        # Retry Setup if Downloading or Execution Fails
-        for i in $(seq 1 "$MAXRETRIES"); do
-          if curl -fsSL "$URLBBG" | bash -s -- main; then
-            break
-          fi
 
-          echo "└─ ⚠️ Download / Setup Failed, Attempt $i/$MAXRETRIES..."
-          # Stop Workflow if Every Attempt Fails
-          if [[ "$i" -eq "$MAXRETRIES" ]]; then
-            echo "└─ ⚠️ Baseband Guard Setup Failed After $MAXRETRIES Attempts"
-            exit 1
-          fi
-
-          sleep 2
-          
-        done
-
-        echo "└─ 📌 Baseband Guard Patch Script Applied"
-        # Locate and Validate Linux Security Kernel Configuration File
-        BBGCONFIGFILE="./security/Kconfig"
-        if [[ ! -f "$BBGCONFIGFILE" ]]; then
-          echo "└─ ⚠️ Kernel Configuration File Not Found -> $BBGCONFIGFILE"
+        # Validate Required Environment Before Doing Any Work
+        if [[ -z "${COMMONKERNELFOLDER:-}" ]]; then
+          echo "::error::COMMONKERNELFOLDER is Not Set"
+          exit 1
+        fi
+        
+        if [[ ! -d "$COMMONKERNELFOLDER" ]]; then
+          echo "::error::Kernel Folder Not Found -> $COMMONKERNELFOLDER"
           exit 1
         fi
 
+        # Validate Retry Count is a Positive Integer
+        if ! [[ "$MAXRETRIES" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::Max Retries must be a Positive Integer, Got '$MAXRETRIES'"
+          exit 1
+        fi
+
+        # Navigate to Kernel Common Directory
+        cd "$COMMONKERNELFOLDER"
+        
+        echo "└─ [Info] ➡️  Working Directory : $(pwd)"
+        echo "└─ [Info] 🔧 Enabling Kernel-Level Baseband Guard Support..."
+        echo "└─ [Info] 📌 Baseband Guard Ref : $BBGREF"
+
+        # Download Setup Script to a Temporary File and Clean up on Exit
+        URLBBG="https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/${BBGREF}/setup.sh"
+        SETUPFILE="$(mktemp)"
+        trap 'rm -f "$SETUPFILE"' EXIT
+        SETUPOK="false"
+        echo "└─ [Info] 🌐 Fetching Baseband Guard Setup Script..."
+
+        # Retry Setup if Downloading or Execution Fails
+        for i in $(seq 1 "$MAXRETRIES"); do
+          # Enforce HTTPS, TLS 1.2+ and Timeouts so a Stalled Download Cannot Hang the Job
+          if curl -fsSL --proto '=https' --tlsv1.2 \
+               --connect-timeout 15 --max-time 60 \
+               -o "$SETUPFILE" "$URLBBG"; then
+
+            # Verify Script Integrity When a Checksum is Provided
+            if [[ -n "$BBGSHA256" ]]; then
+              ACTUALSHA="$(sha256sum "$SETUPFILE" | cut -d' ' -f1)"
+              # A Checksum Mismatch is Never Transient so Do Not Retry
+              if [[ "$ACTUALSHA" != "$BBGSHA256" ]]; then
+                echo "::error::Setup Script Checksum Mismatch"
+                echo "└─ [Warn] ⚠️ Expected : $BBGSHA256"
+                echo "└─ [Warn] ⚠️ Actual   : $ACTUALSHA"
+                exit 1
+              fi
+              echo "└─ [Info] ✔️ Setup Script Checksum Verified"
+            fi
+
+            # Execute the Verified Script From Disk
+            if bash "$SETUPFILE" "$BBGREF"; then
+              SETUPOK="true"
+              break
+            fi
+          fi
+
+          echo "└─ [Warn] ⚠️ Download / Setup Failed, Attempt $i/$MAXRETRIES..."
+          # Back Off Between Attempts but Not After the Last One
+          if [[ "$i" -lt "$MAXRETRIES" ]]; then
+            sleep $((i * 2))
+          fi
+          
+        done
+
+        # Stop Workflow if Every Attempt Failed
+        if [[ "$SETUPOK" != "true" ]]; then
+          echo "::error::Baseband Guard Setup Failed After $MAXRETRIES Attempts"
+          exit 1
+        fi
+        
+        echo "└─ [Info] 📌 Baseband Guard Patch Script Applied"
+
+        # Locate and Validate Linux Security Kernel Configuration File
+        BBGCONFIGFILE="./security/Kconfig"
+        if [[ ! -f "$BBGCONFIGFILE" ]]; then
+          echo "::error::Kernel Configuration File Not Found -> $BBGCONFIGFILE"
+          exit 1
+        fi
+
+        # Keep a Backup so a Bad Edit can be Rolled Back
+        cp "$BBGCONFIGFILE" "${BBGCONFIGFILE}.bak"
+
         # Add Baseband Guard to Linux Security Default Configuration
-        echo "└─ ⚙️ Updating Linux Security Configuration..."
+        echo "└─ [Info] ⚙️ Updating Linux Security Configuration..."
         awk '
           BEGIN { in_block=0 }
-          /^config LSM$/ { in_block=1 }
+          # Enter the LSM Block and Print the Header Line
+          /^config LSM$/ { in_block=1; print; next }
+          
+          # Any Unindented Keyword Line Starts a New Block and Ends this One
+          in_block && /^[a-z]/ { in_block=0 }
+          
+          # Append Baseband Guard After SELinux Once Per Default Line
           in_block && /^[[:space:]]*default/ {
             if ($0 !~ /baseband_guard/) {
               sub(/selinux/, "selinux,baseband_guard")
             }
           }
-          /^help$/ { in_block=0 }
+          
           { print }
         ' "$BBGCONFIGFILE" > "${BBGCONFIGFILE}.tmp"
+
         # Replace Original Kernel Configuration File with Updated Version
         mv "${BBGCONFIGFILE}.tmp" "$BBGCONFIGFILE"
-        echo "└─ ⚙️ Linux Security Configuration Updated Successfully"
-        # Detect Baseband Guard Directory (Clone or Symlink)
-        BBGPATHDIR="$(find . -maxdepth 2 -type d -name "Baseband-guard" | head -n1 || true)"
-        # Resolve Target Path When Baseband-Guard is a Symlink
-        if [[ -L "./Baseband-guard" ]]; then
+
+        # Fail Loudly if the Edit Did Not Take Effect
+        if ! grep -Eq 'default.*baseband_guard' "$BBGCONFIGFILE"; then
+          echo "::error::Baseband Guard was Not Added to the LSM Default List"
+          echo "└─ [Warn] ⚠️ Restoring Original Configuration File"
+          mv "${BBGCONFIGFILE}.bak" "$BBGCONFIGFILE"
+          exit 1
+        fi
+        
+        rm -f "${BBGCONFIGFILE}.bak"
+        echo "└─ [Info] ⚙️ Linux Security Configuration Updated Successfully"
+
+        # Detect Baseband Guard Directory (Symlink First, then Clone)
+        BBGPATHDIR=""
+        if [[ -e "./Baseband-guard" ]]; then
+          # Resolve Target Path in Case Baseband-Guard is a Symlink
           BBGPATHDIR="$(readlink -f ./Baseband-guard)"
+        else
+          # Fall Back to Searching Two Levels Deep
+          BBGPATHDIR="$(find . -maxdepth 2 -type d -name "Baseband-guard" -print -quit || true)"
         fi
 
-        echo "└─ 🔎 Checking Baseband Guard Source..."
+        echo "└─ [Info] 🔎 Checking Baseband Guard Source..."
         # Validate Baseband Guard Directory and Source File
-        if [[ -d "$BBGPATHDIR" ]]; then
-          echo "└─ 🔎 Baseband Guard Directory Found : $BBGPATHDIR"
+        if [[ -n "$BBGPATHDIR" && -d "$BBGPATHDIR" ]]; then
+          echo "└─ [Info] 🔎 Baseband Guard Directory Found : $BBGPATHDIR"
           if [[ -f "$BBGPATHDIR/baseband_guard.c" ]]; then
-            echo "└─ 🧾 Source File Detected"
+            echo "└─ [Info] 🧾 Source File Detected"
           else
-            # Print Directory Contents to Help Diagnose Missing Sources
-            echo "└─ ⚠️ Baseband Guard Sources Not Found Inside Baseband Guard"
+            # Print Directory Contents to Help Diagnose Missing Sources, then Fail
+            echo "::error::Baseband Guard Source Not Found Inside $BBGPATHDIR"
             ls -la "$BBGPATHDIR" || true
+            exit 1
           fi
-          
         else
-          echo "└─ ⚠️ Baseband Guard Directory Not Found — Setup may have Failed"
+          echo "::error::Baseband Guard Directory Not Found, Setup May Have Failed"
           exit 1
         fi
 
         # Report Successful Completion
-        echo "└─ 🎉 Baseband Guard Fully Applied and Configured"
+        echo "└─ [Success] 🎉 Baseband Guard Fully Applied and Configured"
+        
