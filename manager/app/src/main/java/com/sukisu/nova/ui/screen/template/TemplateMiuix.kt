@@ -1,0 +1,460 @@
+package com.sukisu.nova.ui.screen.template
+
+import android.annotation.SuppressLint
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.add
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.captionBar
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Group
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.sukisu.nova.R
+import com.sukisu.nova.ui.util.customText
+import com.sukisu.nova.ui.util.CustomTextKey
+import com.sukisu.nova.data.model.TemplateInfo
+import com.sukisu.nova.ui.component.ListPopupDefaults
+import com.sukisu.nova.ui.component.miuix.AppScaffold
+import com.sukisu.nova.ui.component.miuix.DropdownItem
+import com.sukisu.nova.ui.component.miuix.SmallTopAppBar
+import com.sukisu.nova.ui.component.miuix.TopAppBar
+import com.sukisu.nova.ui.theme.LocalBackgroundImagePath
+import com.sukisu.nova.ui.theme.LocalEnableBlur
+import com.sukisu.nova.ui.util.BlurredBar
+import com.sukisu.nova.ui.util.horizontalOnly
+import com.sukisu.nova.ui.util.overScrollTopAppBar
+import com.sukisu.nova.ui.util.rememberBlurBackdrop
+import com.sukisu.nova.ui.util.shouldShowSplitPane
+import com.sukisu.nova.ui.util.verticalOnly
+import com.sukisu.nova.ui.util.withContentPadding
+import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.FloatingActionButton
+import top.yukonga.miuix.kmp.basic.HorizontalDivider
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.IconButton
+import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
+import top.yukonga.miuix.kmp.basic.ListPopupColumn
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.PopupPositionProvider
+import top.yukonga.miuix.kmp.basic.PullToRefresh
+import top.yukonga.miuix.kmp.basic.ScrollBehavior
+import top.yukonga.miuix.kmp.basic.SnackbarHost
+import top.yukonga.miuix.kmp.basic.SnackbarHostState
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.Back
+import top.yukonga.miuix.kmp.icon.symbol.Copy
+import top.yukonga.miuix.kmp.overlay.OverlayListPopup
+import top.yukonga.miuix.kmp.symbol.toImageVector
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
+import top.yukonga.miuix.kmp.utils.PressFeedbackType
+import top.yukonga.miuix.kmp.utils.scrollEndHaptic
+
+/**
+ * @author weishu
+ * @date 2023/10/20.
+ */
+@SuppressLint("LocalContextGetResourceValueCall")
+@Composable
+fun AppProfileTemplateScreenMiuix(
+    state: TemplateUiState,
+    actions: TemplateActions,
+    snackBarHost: SnackbarHostState,
+) {
+    val scrollBehavior = MiuixScrollBehavior()
+
+    val listState = rememberLazyListState()
+    var fabVisible by remember { mutableStateOf(true) }
+    var scrollDistance by remember { mutableFloatStateOf(0f) }
+    val nestedScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val isScrolledToEnd =
+                    (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index == listState.layoutInfo.totalItemsCount - 1
+                            && (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.size
+                        ?: 0) < listState.layoutInfo.viewportEndOffset)
+                val delta = available.y
+                if (!isScrolledToEnd) {
+                    scrollDistance += delta
+                    if (scrollDistance < -50f) {
+                        if (fabVisible) fabVisible = false
+                        scrollDistance = 0f
+                    } else if (scrollDistance > 50f) {
+                        if (!fabVisible) fabVisible = true
+                        scrollDistance = 0f
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    val offsetHeight by animateDpAsState(
+        targetValue = if (fabVisible) 0.dp else 100.dp + WindowInsets.systemBars.asPaddingValues().calculateBottomPadding(),
+        animationSpec = tween(durationMillis = 350)
+    )
+    val enableBlur = LocalEnableBlur.current
+    val backdrop = rememberBlurBackdrop(enableBlur)
+    val blurActive = backdrop != null
+    val hasCustomBackground = LocalBackgroundImagePath.current.isNotEmpty()
+    val barColor = if (blurActive || hasCustomBackground) Color.Transparent else colorScheme.surface
+
+    AppScaffold(
+        topBar = {
+            TopBar(
+                onBack = actions.onBack,
+                onImport = actions.onImport,
+                onExport = actions.onExport,
+                scrollBehavior = scrollBehavior,
+                backdrop = backdrop,
+                barColor = barColor,
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = actions.onCreateTemplate,
+                modifier = Modifier
+                    .offset {
+                        IntOffset(x = 0, y = offsetHeight.roundToPx())
+                    }
+                    .padding(
+                        bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() +
+                                WindowInsets.captionBar.asPaddingValues().calculateBottomPadding() + 20.dp,
+                        end = 20.dp
+                    ),
+                content = {
+                    Icon(
+                        Icons.Rounded.Add,
+                        null,
+                        Modifier.size(28.dp),
+                        tint = colorScheme.onPrimary
+                    )
+                },
+            )
+        },
+        popupHost = { },
+        snackbarHost = {
+            SnackbarHost(
+                state = snackBarHost,
+                modifier = Modifier.padding(bottom = 20.dp),
+            )
+        },
+        contentWindowInsets = WindowInsets.systemBars.add(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal)
+    ) { innerPadding ->
+        val pullToRefreshState = rememberPullToRefreshState()
+        val refreshTexts = listOf(
+            stringResource(R.string.refresh_pulling),
+            stringResource(R.string.refresh_release),
+            stringResource(R.string.refresh_refresh),
+            stringResource(R.string.refresh_complete),
+        )
+        val verticalPadding = innerPadding.verticalOnly()
+        PullToRefresh(
+            modifier = (if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
+                .padding(innerPadding.horizontalOnly()),
+            isRefreshing = state.isRefreshing,
+            pullToRefreshState = pullToRefreshState,
+            onRefresh = { actions.onRefresh(true) },
+            refreshTexts = refreshTexts,
+            contentPadding = verticalPadding.withContentPadding(extraTop = 12.dp),
+        ) {
+            Box {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .scrollEndHaptic()
+                        .overScrollTopAppBar(scrollBehavior)
+                        .nestedScroll(nestedScrollConnection)
+                        .nestedScroll(scrollBehavior.nestedScrollConnection)
+                        .padding(horizontal = 12.dp),
+                    contentPadding = verticalPadding,
+                    overscrollEffect = null
+                ) {
+                    item {
+                        Spacer(Modifier.height(12.dp))
+                    }
+                    items(state.templateList, key = { it.id }) { app ->
+                        TemplateItem(
+                            template = app,
+                            onClick = { actions.onOpenTemplate(app) },
+                        )
+                    }
+                    item {
+                        Spacer(
+                            Modifier.height(
+                                WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() +
+                                        WindowInsets.captionBar.asPaddingValues().calculateBottomPadding()
+                            )
+                        )
+                    }
+                }
+                if (state.templateList.isEmpty() && !state.isRefreshing) {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .padding(bottom = verticalPadding.calculateBottomPadding()),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (state.offline) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(text = stringResource(R.string.network_offline), color = colorScheme.onSurfaceVariantSummary, fontSize = 16.sp)
+                                Spacer(Modifier.height(12.dp))
+                                TextButton(
+                                    modifier = Modifier
+                                        .padding(horizontal = 24.dp)
+                                        .fillMaxWidth(),
+                                    text = stringResource(R.string.network_retry),
+                                    onClick = { actions.onRefresh(false) },
+                                )
+                            }
+                        } else {
+                            InfiniteProgressIndicator()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TemplateItem(
+    template: TemplateInfo,
+    onClick: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.padding(bottom = 12.dp),
+        onClick = onClick,
+        showIndication = true,
+        pressFeedbackType = PressFeedbackType.Sink
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = template.name,
+                    fontWeight = FontWeight(550),
+                    color = colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                if (template.local) {
+                    Text(
+                        text = "LOCAL",
+                        color = colorScheme.onTertiaryContainer,
+                        fontWeight = FontWeight(750),
+                        style = MiuixTheme.textStyles.footnote1
+                    )
+                } else {
+                    Text(
+                        text = "REMOTE",
+                        color = colorScheme.onSurfaceSecondary,
+                        fontWeight = FontWeight(750),
+                        style = MiuixTheme.textStyles.footnote1
+                    )
+                }
+            }
+
+            Text(
+                text = "${template.id}${if (template.author.isEmpty()) "" else " by @${template.author}"}",
+                modifier = Modifier.padding(top = 1.dp),
+                fontSize = 12.sp,
+                fontWeight = FontWeight(550),
+                color = colorScheme.onSurfaceVariantSummary,
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Text(
+                text = template.description,
+                fontSize = 14.sp,
+                color = colorScheme.onSurfaceVariantSummary,
+            )
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                thickness = 0.5.dp,
+                color = colorScheme.outline.copy(alpha = 0.5f)
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                InfoChip(
+                    icon = Icons.Outlined.Fingerprint,
+                    text = "UID: ${template.uid}"
+                )
+                InfoChip(
+                    icon = Icons.Outlined.Group,
+                    text = "GID: ${template.gid}"
+                )
+                InfoChip(
+                    icon = Icons.Outlined.Shield,
+                    text = template.context
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoChip(icon: ImageVector, text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = colorScheme.onSurfaceSecondary.copy(alpha = 0.8f)
+        )
+        Text(
+            modifier = Modifier.padding(start = 4.dp),
+            text = text,
+            fontSize = 12.sp,
+            fontWeight = FontWeight(550),
+            color = colorScheme.onSurfaceSecondary
+        )
+    }
+}
+
+@Composable
+private fun TopBar(
+    onBack: () -> Unit,
+    onImport: () -> Unit = {},
+    onExport: () -> Unit = {},
+    scrollBehavior: ScrollBehavior,
+    backdrop: LayerBackdrop?,
+    barColor: Color,
+) {
+    val title = customText(CustomTextKey.PAGE_TEMPLATE)
+    val navigationIcon = @Composable {
+        IconButton(
+            onClick = onBack
+        ) {
+            val layoutDirection = LocalLayoutDirection.current
+            Icon(
+                modifier = Modifier.size(28.dp).graphicsLayer {
+                    if (layoutDirection == LayoutDirection.Rtl) scaleX = -1f
+                },
+                imageVector = MiuixIcons.Symbol.Back.toImageVector(),
+                contentDescription = null,
+                tint = colorScheme.onSurface
+            )
+        }
+    }
+    val actions: @Composable RowScope.() -> Unit = {
+        Box {
+            val showMenu = remember { mutableStateOf(false) }
+            IconButton(
+                onClick = { showMenu.value = true },
+                holdDownState = showMenu.value,
+            ) {
+                Icon(
+                    imageVector = MiuixIcons.Symbol.Copy.toImageVector(),
+                    contentDescription = stringResource(R.string.app_profile_import_export),
+                    tint = colorScheme.onSurface,
+                )
+            }
+            OverlayListPopup(
+                show = showMenu.value,
+                popupPositionProvider = ListPopupDefaults.MenuPositionProvider,
+                alignment = PopupPositionProvider.Align.TopEnd,
+                onDismissRequest = { showMenu.value = false },
+                content = {
+                    ListPopupColumn {
+                        val items = listOf(
+                            stringResource(R.string.app_profile_import_from_clipboard),
+                            stringResource(R.string.app_profile_export_to_clipboard),
+                        )
+                        items.forEachIndexed { index, text ->
+                            DropdownItem(
+                                text = text,
+                                optionSize = items.size,
+                                index = index,
+                                onSelectedIndexChange = { selected ->
+                                    if (selected == 0) onImport() else onExport()
+                                    showMenu.value = false
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        }
+    }
+    BlurredBar(backdrop, scrollBehavior = scrollBehavior) {
+        // A split pane keeps the page's own pane title; there is no room for the collapsing
+        // large title, so it uses the pinned small bar instead.
+        if (shouldShowSplitPane()) {
+            SmallTopAppBar(
+                title = title,
+                color = barColor,
+                navigationIcon = navigationIcon,
+                actions = actions,
+            )
+        } else {
+            TopAppBar(
+                title = title,
+                color = barColor,
+                navigationIcon = navigationIcon,
+                actions = actions,
+                scrollBehavior = scrollBehavior,
+            )
+        }
+    }
+}
