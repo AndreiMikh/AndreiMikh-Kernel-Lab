@@ -1082,6 +1082,10 @@ jobs:
     if: ${{ needs.kernel-build.result == 'success' }}
     needs: [kernel-build]
     runs-on: ubuntu-24.04
+    # Single Source of Truth For the Package (the Telegram Job Reads These)
+    outputs:
+      zipname: ${{ steps.package.outputs.zipname }}
+      artifactname: ${{ steps.package.outputs.artifactname }}
     steps:
       - name: 📥 Download Kernel Artifact
         uses: actions/download-artifact@v8
@@ -1092,85 +1096,76 @@ jobs:
       - name: 📦 Create Kernel ZIP
         id: package
         shell: bash
-        # Values Go Through env, Never Directly Into the Script
-        # (Suffix Comes From a Free-Text Workflow Input and Must Not be Interpolated Into Shell Code)
+        # Values Go Through Environment, Never Directly into the Script
+        # (Suffix Comes From a Free-Text Workflow Input and must Not be Interpolated into Shell Code)
         env:
           FULLVERSION: ${{ needs.kernel-build.outputs.fullversion }}
           KSUVERSION: ${{ needs.kernel-build.outputs.ksuversion }}
           FILE: ${{ inputs.FILE }}
           SUFFIX: ${{ needs.kernel-build.outputs.suffix }}
-        # Enable Strict Bash Error Handling
+          ROOTBRANCHSOURCE: ${{ inputs.ROOTBRANCHSOURCE }}
         run: |
+          # Enable Strict Bash Error Handling
           set -Eeuo pipefail
           ZIPNAME="${FULLVERSION}-${KSUVERSION}-${FILE}-${SUFFIX}.zip"
           test -d AnyKernel3
           test -n "$(find AnyKernel3 -mindepth 1 -maxdepth 1 -print -quit)"
-          echo "└─ 📦 Creating Kernel Package"
-          echo "└─ $ZIPNAME"
+          echo "└─ [Info] 📦 Creating Kernel Package"
+          echo "└─ [Info] $ZIPNAME"
           cd AnyKernel3
           zip -r "../$ZIPNAME" .
           cd ..
           test -s "$ZIPNAME"
-          echo "zipname=$ZIPNAME" >> "$GITHUB_OUTPUT"
           ls -lh "$ZIPNAME"
+
+          # Export the Zip Name and the Artifact Name Used by Upload and Telegram
+          {
+            echo "zipname=$ZIPNAME"
+            echo "artifactname=Package-${FILE}-${ROOTBRANCHSOURCE}(${KSUVERSION})"
+          } >> "$GITHUB_OUTPUT"
 
       - name: 📤 Upload Kernel Package
         uses: actions/upload-artifact@v7
         with:
-          name: "Package-${{ inputs.FILE }}-${{ inputs.ROOTBRANCHSOURCE }}(${{ needs.kernel-build.outputs.ksuversion }})"
+          name: "${{ steps.package.outputs.artifactname }}"
           path: "${{ steps.package.outputs.zipname }}"
           if-no-files-found: error
           retention-days: 7
 
   # Push the Kernel Package to Telegram
   # (Runs Only in Push-Artifacts-to-Telegram Mode, a FullBuild Never Pushes to Telegram)
-  # (Push Mode Builds the Kernel First, so the Package Comes From this Same Run)
-  # (If the Build or Repack Failed, it Falls Back to the Most Recent Successful Run
-  # of this Workflow that Built the Selected File and Root Branch)
+  # (Fresh Build: Uses the Zip Name and Artifact Name Exported by the Repack Kernel Job)
+  # (Build or Repack Failed: Falls Back to the Newest Matching Package of an Older Successful Run)
+  # (Posts a Rendered Info Card as a Photo with Link Buttons, then the Zip, into Topic 2 of @OPlusKernels)
   telegram:
     name: ✈️ Push Artifacts to Telegram
-    # Always() Keeps the Job Alive When the Build Jobs Fail, so the Fallback Download Can Still Run
-    # The Mode Check Keeps FullBuild and RootEngineAPK Runs From Pushing Anything
+    # Always() Keeps the Job Alive When the Build Jobs Fail, so the Fallback Download can Still Run
     if: ${{ always() && inputs.MODE == 'Push-Artifacts-to-Telegram' }}
-    needs: [kernel-build, repack-kernel]
+    needs: [prepare, kernel-build, repack-kernel]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
-      # Read Only Access, Nothing is Written to the Repository
       contents: read
-
-      # Required to List and Download Artifacts From Previous Runs
       actions: read
     steps:
       # Same Run Package (Fresh Build)
-      # (Downloads the Zip Uploaded by the Repack Kernel Job in this Same Workflow Run)
+      # (Artifact Name and Zip Name Come Straight From the Repack Kernel Job Outputs)
       - name: 📥 Download Kernel Package
         if: ${{ needs.repack-kernel.result == 'success' }}
         uses: actions/download-artifact@v8
         with:
-          # Artifact Name Must Match the One Created by the Upload Kernel Package Step
-          name: "Package-${{ inputs.FILE }}-${{ inputs.ROOTBRANCHSOURCE }}(${{ needs.kernel-build.outputs.ksuversion }})"
-
-          # Download Destination Used Later by the Send Step
+          name: "${{ needs.repack-kernel.outputs.artifactname }}"
           path: out
 
       # Previous Run Package (Fallback When this Run Did Not Produce a Package)
-      # (Searches Older Successful Runs For the Newest Package Matching the Selected File and Root Branch)
       - name: 📥 Download Latest Kernel Package
         id: download
         if: ${{ needs.repack-kernel.result != 'success' }}
         shell: bash
-        # Values Go Through Environment, Never Directly Into the Script
         env:
-          # Token Used by GitHub CLI to List and Download Artifacts
           GH_TOKEN: ${{ github.token }}
-
-          # Current Repository (Owner/Name)
           REPO: ${{ github.repository }}
-
-          # Selected Kernel Manifest Configuration File
           FILE: ${{ inputs.FILE }}
-
-          # Selected Root Engine Branch Artifacts
           ROOTBRANCHSOURCE: ${{ inputs.ROOTBRANCHSOURCE }}
         run: |
           # Enable Strict Bash Error Handling
@@ -1184,8 +1179,7 @@ jobs:
           WORKFLOWFILE="${WORKFLOWREF##*/}"
           echo "└─ [Info] 📄 Workflow File : $WORKFLOWFILE"
 
-          # Artifact Name Pattern Created by the Upload Kernel Package Step
-          # (Wildcard Covers the Root Engine Version in Brackets)
+          # Same Naming Scheme as the Upload Kernel Package Step (Wildcard Covers the Root Version)
           PATTERN="Package-${FILE}-${ROOTBRANCHSOURCE}(*"
           echo "└─ [Info] 🔎 Artifact Pattern : $PATTERN"
 
@@ -1212,7 +1206,6 @@ jobs:
                 break
               fi
             fi
-
           done
 
           # Fail Clearly When No Matching Package Exists
@@ -1225,25 +1218,32 @@ jobs:
           echo "└─ [Info] 📦 Source Run : $FOUND"
           echo "sourcerun=$FOUND" >> "$GITHUB_OUTPUT"
 
-      # Send the Zip to the Telegram Channel
-      # (Works For Both Sources, the Zip is Always in the Out Directory at this Point)
+      # Render the Info Card and Send it with the Zip
       - name: ✈️ Send to Telegram
         shell: bash
-        # Values Go Through Environment, Never Directly into the Script
         env:
-          # Bot Token and Channel ID Stored as Repository Secrets
+          # Bot Token Stored as Repository Secret
           BOTTOKEN: ${{ secrets.TGBOTTOKEN }}
-          CHATID: ${{ secrets.TGCHATID }}
 
-          # True When the Package Was Built in this Run (Feature Table is Shown Only Then)
+          # Target Chat and Forum Topic
+          CHATID: "@OPlusKernels"
+          TOPICID: "2"
+
+          # True When the Package Was Built in this Run (Feature Rows are Drawn Only Then)
           BUILT: ${{ needs.repack-kernel.result == 'success' }}
 
-          # Values Shown in the Telegram Caption
+          # Zip Path From the Repack Kernel Job (Empty When Falling Back to an Older Run)
+          ZIPNAME: ${{ needs.repack-kernel.outputs.zipname }}
+
+          # Card Header and Info Rows (Empty Values are Skipped)
           FILE: ${{ inputs.FILE }}
           ROOTENGINE: ${{ inputs.ROOTENGINE }}
+          KSUVERSION: ${{ needs.kernel-build.outputs.ksuversion }}
+          FULLVERSION: ${{ needs.kernel-build.outputs.fullversion }}
+          ANDROIDVERSION: ${{ needs.kernel-build.outputs.androidversion }}
+          CPU: ${{ needs.kernel-build.outputs.cpu }}
 
-          # Feature Values Shown in the Summary Table
-          # (Only Valid For a Fresh Build, a Fallback Package Was Built With Different Inputs)
+          # Feature Values Drawn in the Card (Only Valid For a Fresh Build)
           SUSFSVARIANT: ${{ inputs.SUSFSVARIANT }}
           NOMOUNT: ${{ inputs.NOMOUNT }}
           REKERNEL: ${{ inputs.REKERNEL }}
@@ -1254,21 +1254,24 @@ jobs:
           NETFILTER: ${{ inputs.NETFILTER }}
           LSMBBG: ${{ inputs.LSMBBG }}
           ADIOS: ${{ inputs.ADIOS }}
-          WINDSPEED: ${{ inputs.WINDSPEED }}
-          BORE: ${{ inputs.BORE }}
+
+          # Effective Scheduler States (BORE Wins, it Forces Hmbird / Windspeed Off)
+          WINDSPEED: ${{ needs.prepare.outputs.windspeed }}
+          BORE: ${{ needs.prepare.outputs.bore }}
 
           # Run that Produced the Package (Previous Run When Falling Back, Current Run After a Fresh Build)
           SOURCERUN: ${{ steps.download.outputs.sourcerun || github.run_id }}
 
-          # Base URL For the Run Link in the Caption
+          # Links Used by the Buttons
+          REPOURL: ${{ github.server_url }}/${{ github.repository }}
           RUNURL: ${{ github.server_url }}/${{ github.repository }}/actions/runs
         run: |
           # Enable Strict Bash Error Handling
           set -Eeuo pipefail
 
-          # Fail Early When Telegram Secrets are Missing
-          if [ -z "${BOTTOKEN:-}" ] || [ -z "${CHATID:-}" ]; then
-            echo "::error::TGBOTTOKEN or TGCHATID Repository Secret is Missing"
+          # Fail Early When the Telegram Bot Token is Missing
+          if [ -z "${BOTTOKEN:-}" ]; then
+            echo "::error::TGBOTTOKEN Repository Secret is Missing"
             exit 1
           fi
 
@@ -1276,10 +1279,16 @@ jobs:
           echo "└─ [Info] 📂 Download Directory :"
           ls -laR out
 
-          # Locate the Zip and Make Sure it is Not Empty
-          # (Sorted so the Choice is Stable if More Than One Zip Exists)
-          ZIP="$(find out -type f -name '*.zip' | sort | head -n1)"
-          [ -n "$ZIP" ] || { echo "::error::No Zip Found in the Download Directory"; exit 1; }
+          # Resolve the Zip Path
+          # (Fresh Build: Exact Path From the Repack Kernel Output, Fallback Run: Search the Download Directory)
+          if [ "$BUILT" = "true" ] && [ -n "$ZIPNAME" ]; then
+            ZIP="out/${ZIPNAME}"
+          else
+            ZIP="$(find out -type f -name '*.zip' | sort | head -n1)"
+          fi
+
+          # Make Sure the Zip Exists and is Not Empty
+          [ -n "$ZIP" ] && [ -f "$ZIP" ] || { echo "::error::Zip Not Found : ${ZIP:-none}"; exit 1; }
           test -s "$ZIP"
           ZIPNAME="$(basename "$ZIP")"
           echo "└─ [Info] 📦 Package : $ZIPNAME"
@@ -1291,7 +1300,7 @@ jobs:
             exit 1
           fi
 
-          # Curl -F Treats Commas, Semicolons, Quotes and Brackets in Paths as Syntax
+          # 'Curl -F' Treats Commas, Semicolons, Quotes and Brackets in Paths as Syntax
           # (Upload a Plain Copy and Pass the Display Name Separately)
           UPLOADFILE="${RUNNER_TEMP}/upload.zip"
           cp "$ZIP" "$UPLOADFILE"
@@ -1302,69 +1311,147 @@ jobs:
             sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
           }
 
-          # Convert TRUE / FALSE to On / Off
-          onoff() {
-            if [ "$1" = "true" ]; then echo "🟢 On"; else echo "🔴 Off"; fi
-          }
+          # Make Sure a Font and Pillow are Available For Drawing the Card
+          sudo apt-get install -y -qq fonts-dejavu-core >/dev/null 2>&1 || true
+          python3 -m pip install --quiet --break-system-packages pillow
 
-          # BORE Forces Hmbird / Windspeed Off (Same Rule as the Build Profile Step)
-          WINDEFFECTIVE="$WINDSPEED"
-          if [ "$BORE" = "true" ]; then
-            WINDEFFECTIVE="false"
+          # Draw the Info Card (Rounded Tables with Colored Pills)
+          CARD="${RUNNER_TEMP}/card.png"
+          export CARD
+          python3 - <<'PY'
+          import os
+          from PIL import Image, ImageDraw, ImageFont
+
+          def font(bold, size):
+              name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+              for base in ("/usr/share/fonts/truetype/dejavu/", ""):
+                  try:
+                      return ImageFont.truetype(base + name, size)
+                  except OSError:
+                      pass
+              return ImageFont.load_default()
+
+          def val(k):
+              return (os.environ.get(k) or "").strip()
+
+          OFF = ("", "false", "off", "disable", "disabled", "no", "none")
+
+          # Blue Pill with the Value, or Red Disable When Off
+          def pill(v):
+              return ("bad", "Disable") if v.lower() in OFF else ("blue", v)
+
+          # Green Enable / Red Disable Only
+          def toggle(v):
+              return ("bad", "Disable") if v.lower() in OFF else ("good", "Enable")
+
+          # Info Rows (Empty Values are Skipped)
+          root = val("ROOTENGINE")
+          if val("KSUVERSION"):
+              root = root + " " + val("KSUVERSION")
+          info = [("Kernel", "plain", ("Linux " + val("FULLVERSION")) if val("FULLVERSION") else ""),
+                  ("Device", "blue", val("FILE")),
+                  ("Android", "plain", val("ANDROIDVERSION")),
+                  ("CPU", "plain", val("CPU").upper()),
+                  ("Root Engine", "blue", root)]
+          info = [r for r in info if r[2]]
+
+          # Feature Rows (Only For a Package Built in this Run)
+          feats = []
+          if val("BUILT") == "true":
+              wind = "false" if val("BORE") == "true" else val("WINDSPEED")
+              feats = [("SuSFS", *pill(val("SUSFSVARIANT"))),
+                       ("NoMount", *pill(val("NOMOUNT"))),
+                       ("Re:Kernel", *pill(val("REKERNEL"))),
+                       ("TCP", *pill(val("TCPALGORITHM"))),
+                       ("DS+NTSync", *toggle(val("LINUXCNTSYNC"))),
+                       ("LZ4 Neon", *toggle(val("LZ4NEON"))),
+                       ("Unicode Fix", *toggle(val("UNICODE"))),
+                       ("Netfilter", *toggle(val("NETFILTER"))),
+                       ("BBG", *toggle(val("LSMBBG"))),
+                       ("ADIOS", *toggle(val("ADIOS"))),
+                       ("Windspeed", *toggle(wind)),
+                       ("BORE", *toggle(val("BORE")))]
+
+          W, M, RH, GAP, HEAD = 1080, 40, 90, 36, 130
+          LW = int((W - 2 * M) * 0.42)
+          f_l, f_v, f_p = font(False, 34), font(False, 34), font(True, 30)
+          colors = {"blue": ("#1E88E5", "#FFFFFF"), "good": ("#DFF2DC", "#5CAF50"), "bad": ("#FBE0E0", "#E57373")}
+
+          tables = [t for t in (info, feats) if t]
+          H = M + HEAD + sum(len(t) * RH for t in tables) + GAP * (len(tables) - 1) + M
+          img = Image.new("RGB", (W, H), "#EEF2F5")
+          d = ImageDraw.Draw(img)
+
+          # Header
+          d.text((M, M), val("FILE"), font=font(True, 46), fill="#111111")
+          d.text((M, M + 66), val("ROOTENGINE"), font=font(False, 30), fill="#6B7780")
+
+          def fit(text, f, maxw):
+              while d.textlength(text, font=f) > maxw and len(text) > 1:
+                  text = text[:-2] + "…"
+              return text
+
+          def table(y, rows):
+              h = RH * len(rows)
+              d.rounded_rectangle([M, y, W - M, y + h], radius=24, fill="white", outline="#D5DADF", width=2)
+              d.line([M + LW, y + 2, M + LW, y + h - 2], fill="#D5DADF", width=2)
+              for i, (label, k, text) in enumerate(rows):
+                  top = y + i * RH
+                  cy = top + RH // 2
+                  if i:
+                      d.line([M + 2, top, W - M - 2, top], fill="#D5DADF", width=2)
+                  d.text((M + 30, cy), label, font=f_l, fill="#111111", anchor="lm")
+                  x0 = M + LW + 28
+                  maxw = W - M - x0 - 30
+                  if k == "plain":
+                      d.text((x0, cy), fit(text, f_v, maxw), font=f_v, fill="#111111", anchor="lm")
+                  else:
+                      text = fit(text, f_p, maxw - 56)
+                      tw = d.textlength(text, font=f_p)
+                      bg, fg = colors[k]
+                      d.rounded_rectangle([x0, cy - 29, x0 + tw + 56, cy + 29], radius=29, fill=bg)
+                      d.text((x0 + 28, cy), text, font=f_p, fill=fg, anchor="lm")
+              return y + h
+
+          y = M + HEAD
+          for n, t in enumerate(tables):
+              y = table(y, t) + (GAP if n < len(tables) - 1 else 0)
+          img.save(os.environ["CARD"])
+          PY
+
+          # Build the Inline Link Buttons (JQ Escapes Everything Safely)
+          MARKUP="$(jq -nc \
+            --arg run "${RUNURL}/${SOURCERUN}" \
+            --arg repo "$REPOURL" \
+            '{inline_keyboard: [[{text: "🔗 Build Run", url: $run}], [{text: "📂 Repository", url: $repo}]]}')"
+
+          # Send the Card as a Photo into the Topic
+          PHOTORESP="${RUNNER_TEMP}/telegram-photo.json"
+          curl -sS --fail-with-body \
+            --connect-timeout 20 --max-time 120 \
+            --form-string "chat_id=${CHATID}" \
+            --form-string "message_thread_id=${TOPICID}" \
+            --form-string "reply_markup=${MARKUP}" \
+            -F "photo=@${CARD}" \
+            -o "$PHOTORESP" \
+            "https://api.telegram.org/bot${BOTTOKEN}/sendPhoto"
+
+          # Confirm Telegram Accepted the Card
+          if ! grep -q '"ok":true' "$PHOTORESP"; then
+            echo "::error::Telegram Did Not Confirm the Card"
+            cat "$PHOTORESP"
+            exit 1
           fi
 
-          # Build the Summary Table (Monospace, Two Columns)
-          # (Only For a Package Built in this Run, so the Table Always Matches the Selected Inputs)
-          TABLE=""
-          if [ "$BUILT" = "true" ]; then
-            TABLE="$(
-              {
-                printf '%-12s %s\n' "Feature" "Value"
-                printf '%-12s %s\n' "------------" "-------------------"
-                printf '%-12s %s\n' "SuSFS" "$SUSFSVARIANT"
-                printf '%-12s %s\n' "NoMount" "$NOMOUNT"
-                printf '%-12s %s\n' "ReKernel" "$REKERNEL"
-                printf '%-12s %s\n' "TCP" "$TCPALGORITHM"
-                printf '%-12s %s\n' "DS+NTSync" "$LINUXCNTSYNC"
-                printf '%-12s %s\n' "LZ4 Neon" "$LZ4NEON"
-                printf '%-12s %s\n' "Unicode Fix" "$(onoff "$UNICODE")"
-                printf '%-12s %s\n' "Netfilter" "$(onoff "$NETFILTER")"
-                printf '%-12s %s\n' "BBG" "$(onoff "$LSMBBG")"
-                printf '%-12s %s\n' "ADIOS" "$(onoff "$ADIOS")"
-                printf '%-12s %s\n' "Windspeed" "$(onoff "$WINDEFFECTIVE")"
-                printf '%-12s %s\n' "BORE" "$(onoff "$BORE")"
-              } | esc
-            )"
-          fi
+          # Short Caption Under the Zip
+          CAPTION="$(printf '📦 <code>%s</code>' "$(printf '%s' "$ZIPNAME" | esc)")"
 
-          # Build the Caption Shown Under the File in Telegram (HTML Mode)
-          # (Zip Name Already Contains Kernel Version, Root Engine Version, Device and Suffix)
-          CAPTION="$(printf '🔧 <b>%s</b>\n📦 <code>%s</code>\n🔑 %s\n🔗 <a href="%s/%s">Build Run</a>' \
-            "$(printf '%s' "$FILE" | esc)" \
-            "$(printf '%s' "$ZIPNAME" | esc)" \
-            "$(printf '%s' "$ROOTENGINE" | esc)" \
-            "$RUNURL" "$SOURCERUN")"
-
-          # Append the Table When Available
-          if [ -n "$TABLE" ]; then
-            CAPTION="$(printf '%s\n\n<pre>%s</pre>' "$CAPTION" "$TABLE")"
-          fi
-
-          # Telegram Captions are Limited to 1024 Characters, Drop the Table When too Long
-          if [ "${#CAPTION}" -gt 1024 ]; then
-            echo "::warning::Caption Over 1024 Characters, Table Removed"
-            CAPTION="$(printf '🔧 <b>%s</b>\n📦 <code>%s</code>' \
-              "$(printf '%s' "$FILE" | esc)" \
-              "$(printf '%s' "$ZIPNAME" | esc)")"
-          fi
-
-          # Upload the Zip Through the Telegram Bot API
-          # (Form String Sends Text Fields Literally, a Leading @ or < is Never Read as a File)
-          # (Fail with Body Fails the Step and Prints the Telegram Error if the Upload is Rejected)
+          # Upload the Zip into the Same Topic
           RESPONSE="${RUNNER_TEMP}/telegram-response.json"
           curl -sS --fail-with-body \
             --connect-timeout 20 --max-time 600 \
             --form-string "chat_id=${CHATID}" \
+            --form-string "message_thread_id=${TOPICID}" \
             --form-string "parse_mode=HTML" \
             --form-string "caption=${CAPTION}" \
             -F "document=@${UPLOADFILE};filename=${SENDNAME}" \
@@ -1380,7 +1467,7 @@ jobs:
 
           # Completion Report
           echo "└─ 🎉 Package Sent to Telegram"
-
+          
   git-release:
     name: 🚀 Release Kernel
     # Releases Only After a FullBuild (Push-Artifacts-to-Telegram Runs Never Publish a Release)
