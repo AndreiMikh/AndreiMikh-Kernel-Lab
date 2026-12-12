@@ -1,13 +1,15 @@
 # Telegram Push
 # Composite Action Used by the Telegram Job of the Main Workflow
-# Flow : Resolve the Source Run -> Download Package-* Artifacts -> Draw the Info Card -> Send Card and Files
+# Flow : Resolve the Source Run -> Download 'Package-1+*' Artifacts -> Draw the Info Card -> Send Card and Files
 # Notes :
-#   - Only Artifacts Named Package-* are Downloaded and Sent as Files
-#   - Every Artifact of the Source Run is Listed on the Card (Blue Pill = Sent, Grey Pill = Not Sent)
-#   - Composite Actions Cannot Read the secrets or needs Contexts, so the Caller Passes Everything in Through Inputs
-#   - Both Steps Run on the Same Runner, so /tmp Files Written by the First Step Are Readable by the Second
+#   - Only Artifacts Named 'Package-1+*' are Considered, Everything Else is Ignored
+#   - Card Copies the Native Telegram Table Look (Bordered Tables, Rounded Pills, Soft Green and Red States)
+#   - PNG Card is Sent First, then Every Package-1+* File is Sent Under it as a Document with an Artifact Page Button
+#   - Every Package-1+* Artifact of the Source Run is Listed on the Card
+#   - Composite Actions Cannot Read the Secrets or Needs Contexts, so the Caller Passes Everything in Through Inputs
+#   - Both Steps Run on the Same Runner, so Temporary Files Written by the First Step are Readable by the Second
 name: Telegram Push
-description: Downloads the Package-* Artifacts of a Run, Renders an Info Card and Pushes Everything to Telegram
+description: Downloads the 'Package-1+*' Artifacts of a Run, Renders an Info Card and Pushes the PNG and Files to Telegram
 inputs:
   # Telegram Connection
   BOTTOKEN:
@@ -22,7 +24,7 @@ inputs:
     required: false
     default: "2"
   # True When this Run Produced the Package
-  # (Decides Both the Artifact Source and Whether the Feature Rows Are Drawn)
+  # (Decides Both the Artifact Source and Whether the Feature Rows are Drawn)
   BUILT:
     description: "Package Was Built in this Run"
     required: true
@@ -76,7 +78,7 @@ inputs:
     required: false
     default: ""
   LZ4NEON:
-    description: "LZ4 Neon Patch"
+    description: "LZ4 ARM64 NEON Patch"
     required: false
     default: ""
   UNICODE:
@@ -105,7 +107,7 @@ inputs:
     required: false
     default: ""
 outputs:
-  # Lets the Caller Link to the Run that Actually Provided the Files
+  # Lets the Caller Link to the Run that Actually Provided the Artifacts
   sourcerun:
     description: "Run that Provided the Artifacts"
     value: ${{ steps.download.outputs.sourcerun }}
@@ -113,7 +115,7 @@ runs:
   using: composite
   steps:
     # Step 1 : Resolve the Source Run and Download the Packages
-    # Resolve the Source Run, Save its Artifact List and Download Only Package-* Artifacts
+    # Resolve the Source Run, Save its Package-1+* Artifact List and Download Those Artifacts
     - name: 📥 Download Package Artifacts
       id: download
       shell: bash
@@ -128,11 +130,16 @@ runs:
         # Enable Strict Bash Error Handling
         set -Eeuo pipefail
 
-        # Print 'Name<TAB>SizeInBytes' for Every Non-Expired Artifact of a Run (Sorted by Name)
-        # (Argument 1 is the Run ID, --paginate Covers Runs with More than One Page of Artifacts)
+        # Only Artifacts Starting with this Prefix are Considered ('Package-1+*')
+        # (Anything Else, Like 'Package-NoMount-*', 'ManagerAPK-*' or the Raw Kernel Artifact, is Ignored)
+        PACKAGEPREFIX="Package-1+"
+
+        # Print 'Name<TAB>SizeInBytes<TAB>ArtifactID' for Every Non-Expired Package-1+* Artifact of a Run (Sorted by Name)
+        # (Argument 1 is the Run ID, 'Paginate' Covers Runs with More than One Page of Artifacts)
         artifactslist() {
           gh api --paginate "repos/${REPO}/actions/runs/$1/artifacts" \
-            --jq '.artifacts[] | select(.expired == false) | [.name, .size_in_bytes] | @tsv' \
+            --jq '.artifacts[] | select(.expired == false) | [.name, .size_in_bytes, .id] | @tsv' \
+            | awk -F'\t' -v p="$PACKAGEPREFIX" 'index($1, p) == 1' \
             | LC_ALL=C sort
         }
 
@@ -146,7 +153,7 @@ runs:
           echo "::warning::Kernel Build or Repack Did Not Succeed in this Run, Falling Back to the Latest Previous Package"
 
           # Resolve the Workflow File Name From the Current Workflow Reference
-          # (Strip the @ref Suffix First, Then Keep Only the File Name)
+          # (Strip the @REF Suffix First, then Keep Only the File Name)
           WORKFLOWREF="${GITHUB_WORKFLOW_REF%%@*}"
           WORKFLOWFILE="${WORKFLOWREF##*/}"
           echo "└─ [Info] 📄 Workflow File : $WORKFLOWFILE"
@@ -174,7 +181,7 @@ runs:
               SOURCERUN="$RUN"
               break
             fi
-            
+
           done
 
           # Fail Clearly When No Matching Package Exists
@@ -192,43 +199,44 @@ runs:
         for ATTEMPT in 1 2 3; do
           artifactslist "$SOURCERUN" > "$ARTIFACTLIST"
 
-          # Stop Waiting As Soon As a Package-* Artifact Appears in the List
-          if awk -F'\t' 'index($1, "Package-") == 1 { f = 1 } END { exit !f }' "$ARTIFACTLIST"; then
+          # Stop Waiting as Soon as a Package-1+* Artifact Appears in the List
+          if [ -s "$ARTIFACTLIST" ]; then
             break
           fi
-          echo "└─ [Info] ⏳ No Package-* Artifact Yet (Attempt $ATTEMPT), Waiting"
-          sleep 5
           
+          echo "└─ [Info] ⏳ No 'Package-1+*' Artifact Yet (Attempt $ATTEMPT), Waiting"
+          sleep 5
+
         done
 
         # Show the Full List in the Log (Helps When a Package is Missing)
-        echo "└─ [Info] 🗂️ Artifacts of the Source Run :"
+        echo "└─ [Info] 🗂️ Package-1+* Artifacts of the Source Run :"
         cat "$ARTIFACTLIST"
 
-        # Download Only Package-* Artifacts, Each into its Own Directory
+        # Download Only Package-1+* Artifacts, Each into its Own Directory
         # (Separate Directories Keep Identically Named Files From Overwriting Each Other)
+        # (List is Already Filtered, so Nothing Else can Reach this Loop)
+        # (IDMAP Maps Each Directory Number to its Artifact ID)
+        IDMAP="/tmp/artifactids.tsv"
         rm -rf out
+        rm -f "$IDMAP"
         mkdir -p out
         COUNT=0
-        while IFS=$'\t' read -r NAME BYTES; do
-          # Skip Everything That is Not a Package (Raw Kernel Artifact, ManagerAPK and Others)
-          case "$NAME" in
-            Package-*) ;;
-            *) continue ;;
-            
-          esac
-
+        while IFS=$'\t' read -r NAME BYTES ARTID; do
           COUNT=$((COUNT + 1))
+
+          # Remember the Artifact ID of Each Download Directory (Used by the File Buttons)
+          echo "${COUNT}"$'\t'"${ARTID}" >> "$IDMAP"
           echo "└─ [Info] 📥 Downloading : $NAME"
 
-          # Stdin From /dev/null Stops gh From Swallowing the Rest of the Loop Input
+          # Stdin From 'Dev / NULL' Stops GH From Swallowing the Rest of the Loop Input
           gh run download "$SOURCERUN" --repo "$REPO" --name "$NAME" --dir "out/${COUNT}" < /dev/null
           
         done < "$ARTIFACTLIST"
 
         # Fail Clearly When Nothing Was Downloaded
         if [ "$COUNT" -eq 0 ]; then
-          echo "::error::No Package-* Artifact Found in Run ${SOURCERUN}"
+          echo "::error::No Package-1+* Artifact Found in Run ${SOURCERUN}"
           exit 1
         fi
 
@@ -250,6 +258,10 @@ runs:
         # Artifact List of the Source Run (Name and Size, Drawn in the Card)
         # (Written by the Download Step Above)
         ARTIFACTLIST: /tmp/artifacts.tsv
+
+        # Directory Number to Artifact ID Map (Used by the File Buttons)
+        # (Written by the Download Step Above)
+        IDMAP: /tmp/artifactids.tsv
 
         # Card Header and Info Rows
         FILE: ${{ inputs.FILE }}
@@ -293,7 +305,7 @@ runs:
         echo "└─ [Info] 📂 Download Directory :"
         ls -laR out
 
-        # Collect Every File of the Downloaded Package-* Artifacts
+        # Collect Every File of the Downloaded Package-1+* Artifacts
         # (Sorted so the Upload Order is Stable Between Runs)
         mapfile -t FILES < <(find out -type f | sort)
         if [ "${#FILES[@]}" -eq 0 ]; then
@@ -389,55 +401,56 @@ runs:
             wind = "false" if val("BORE") == "true" else val("WINDSPEED")
             feats = [("SuSFS", *pill(val("SUSFSVARIANT"))),
                      ("NoMount", *pill(val("NOMOUNT"))),
-                     ("Re:Kernel", *pill(val("REKERNEL"))),
+                     ("ReKernel", *pill(val("REKERNEL"))),
                      ("TCP", *pill(val("TCPALGORITHM"))),
-                     ("DS+NTSync", *toggle(val("LINUXCNTSYNC"))),
-                     ("LZ4 Neon", *toggle(val("LZ4NEON"))),
-                     ("Unicode Fix", *toggle(val("UNICODE"))),
+                     ("DroidSpaces + NTSYNC", *toggle(val("LINUXCNTSYNC"))),
+                     ("LZ4 ARM64 NEON", *toggle(val("LZ4NEON"))),
+                     ("Unicode Bypass", *toggle(val("UNICODE"))),
                      ("Netfilter", *toggle(val("NETFILTER"))),
-                     ("BBG", *toggle(val("LSMBBG"))),
-                     ("ADIOS", *toggle(val("ADIOS"))),
-                     ("Windspeed", *toggle(wind)),
-                     ("BORE", *toggle(val("BORE")))]
+                     ("Baseband Guard", *toggle(val("LSMBBG"))),
+                     ("ADIOS I/O Scheduler", *toggle(val("ADIOS"))),
+                     ("Hmbird CPU Scheduler", *toggle(wind)),
+                     ("BORE CPU Scheduler", *toggle(val("BORE")))]
 
-        # Artifact Rows (Every Artifact of the Source Run, Blue Pill = Package-* Sent to Telegram)
+        # Artifact Rows (Only 'Package-1+*' Artifacts of the Source Run, the List is Already Filtered)
         # (Missing List File Only Hides the Table, it Never Fails the Card)
         arts = []
         try:
             with open(val("ARTIFACTLIST")) as fh:
                 for line in fh:
                     parts = line.rstrip("\n").split("\t")
-                    if len(parts) >= 2 and parts[0]:
-                        arts.append((parts[0], human(parts[1]), parts[0].startswith("Package-")))
+                    if len(parts) >= 2 and parts[0].startswith("Package-1+"):
+                        arts.append((parts[0], human(parts[1])))
         except OSError:
             pass
 
         # Layout Constants (Pixels)
-        # W = Card Width, M = Margin, RH = Info Row Height, GAP = Space Between Tables, HEAD = Header Height
-        # RHA = Artifact Row Height, TITLEH = Artifact Title Height, LW = Label Column Width
-        W, M, RH, GAP, HEAD = 1080, 40, 90, 36, 130
-        RHA, TITLEH = 84, 64
-        LW = int((W - 2 * M) * 0.42)
+        # W = Card Width, M = Margin, RH = Info Row Height, GAP = Space Between Tables, HEAD = Space Above the First Table
+        # RHA = Artifact Row Height, TITLEH = Space Above the Artifact Table, LW = Label Column Width
+        # (Matches the Native Telegram Table Look: White Background, Thin Borders, no Header)
+        W, M, RH, GAP, HEAD = 1080, 30, 96, 30, 0
+        RHA, TITLEH = 84, 0
+        LW = int((W - 2 * M) * 0.44)
 
-        # Fonts : Label, Value, Pill, Artifact Name, Artifact Size, Artifact Title
-        f_l, f_v, f_p = font(False, 34), font(False, 34), font(True, 30)
-        f_n, f_s, f_t = font(False, 26), font(True, 26), font(True, 36)
+        # Fonts : Label, Value, Pill, Artifact Name, Artifact Size
+        f_l, f_v, f_p = font(False, 36), font(False, 36), font(False, 34)
+        f_n, f_s = font(False, 30), font(False, 28)
 
         # Pill Colors as (Background, Text)
-        colors = {"blue": ("#1E88E5", "#FFFFFF"), "good": ("#DFF2DC", "#5CAF50"),
-                  "bad": ("#FBE0E0", "#E57373"), "grey": ("#E3E7EB", "#6B7780")}
+        # (Blue is a Solid Pill, Green and Red are Soft Tinted Pills Like the Native Table)
+        colors = {"blue": ("#1E88E5", "#FFFFFF"), "good": ("#E2F4DF", "#7DBE78"),
+                  "bad": ("#FDE4E4", "#EC8B8B")}
+
+        # Table Border and Divider Color
+        LINE = "#DADDE1"
 
         # Work Out the Card Height From the Rows That Will Be Drawn
         tables = [t for t in (info, feats) if t]
         H = M + HEAD + sum(len(t) * RH for t in tables) + GAP * (len(tables) - 1) + M
         if arts:
             H += GAP + TITLEH + len(arts) * RHA
-        img = Image.new("RGB", (W, H), "#EEF2F5")
+        img = Image.new("RGB", (W, H), "#FFFFFF")
         d = ImageDraw.Draw(img)
-
-        # Header
-        d.text((M, M), val("FILE"), font=font(True, 46), fill="#111111")
-        d.text((M, M + 66), val("ROOTENGINE"), font=font(False, 30), fill="#6B7780")
 
         # Shorten Text with an Ellipsis Until it Fits the Available Width
         def fit(text, f, maxw):
@@ -448,13 +461,13 @@ runs:
         # Label / Value Table (Used by the Info and Feature Rows)
         def table(y, rows):
             h = RH * len(rows)
-            d.rounded_rectangle([M, y, W - M, y + h], radius=24, fill="white", outline="#D5DADF", width=2)
-            d.line([M + LW, y + 2, M + LW, y + h - 2], fill="#D5DADF", width=2)
+            d.rounded_rectangle([M, y, W - M, y + h], radius=26, fill="white", outline=LINE, width=2)
+            d.line([M + LW, y + 2, M + LW, y + h - 2], fill=LINE, width=2)
             for i, (label, k, text) in enumerate(rows):
                 top = y + i * RH
                 cy = top + RH // 2
                 if i:
-                    d.line([M + 2, top, W - M - 2, top], fill="#D5DADF", width=2)
+                    d.line([M + 2, top, W - M - 2, top], fill=LINE, width=2)
                 d.text((M + 30, cy), label, font=f_l, fill="#111111", anchor="lm")
                 x0 = M + LW + 28
                 maxw = W - M - x0 - 30
@@ -466,27 +479,27 @@ runs:
                     text = fit(text, f_p, maxw - 56)
                     tw = d.textlength(text, font=f_p)
                     bg, fg = colors[k]
-                    d.rounded_rectangle([x0, cy - 29, x0 + tw + 56, cy + 29], radius=29, fill=bg)
+                    d.rounded_rectangle([x0, cy - 31, x0 + tw + 56, cy + 31], radius=31, fill=bg)
                     d.text((x0 + 28, cy), text, font=f_p, fill=fg, anchor="lm")
             return y + h
 
         # Artifact Table: Name on the Left, Size Pill on the Right
-        # (Blue Pill = Sent to Telegram, Grey Pill = Listed Only)
+        # (Every Row is a Package-1+* Artifact, so Every Pill is Blue)
         def files_table(y, rows):
             h = RHA * len(rows)
-            d.rounded_rectangle([M, y, W - M, y + h], radius=24, fill="white", outline="#D5DADF", width=2)
-            for i, (name, size, pushed) in enumerate(rows):
+            d.rounded_rectangle([M, y, W - M, y + h], radius=26, fill="white", outline=LINE, width=2)
+            for i, (name, size) in enumerate(rows):
                 top = y + i * RHA
                 cy = top + RHA // 2
                 if i:
-                    d.line([M + 2, top, W - M - 2, top], fill="#D5DADF", width=2)
-                bg, fg = colors["blue" if pushed else "grey"]
+                    d.line([M + 2, top, W - M - 2, top], fill=LINE, width=2)
+                bg, fg = colors["blue"]
 
                 # Size Pill is Anchored to the Right Edge
                 sw = d.textlength(size, font=f_s)
                 px1 = W - M - 24
                 px0 = px1 - sw - 40
-                d.rounded_rectangle([px0, cy - 26, px1, cy + 26], radius=26, fill=bg)
+                d.rounded_rectangle([px0, cy - 28, px1, cy + 28], radius=28, fill=bg)
                 d.text((px0 + 20, cy), size, font=f_s, fill=fg, anchor="lm")
 
                 # Name Takes the Remaining Width Left of the Pill
@@ -498,11 +511,9 @@ runs:
         for n, t in enumerate(tables):
             y = table(y, t) + (GAP if n < len(tables) - 1 else 0)
 
-        # Draw the Artifact Table Under a Title
+        # Draw the Artifact Table (no Title, Same as the Native Look)
         if arts:
-            y += GAP
-            d.text((M, y), "Artifacts", font=f_t, fill="#111111")
-            y += TITLEH
+            y += GAP + TITLEH
             y = files_table(y, arts)
 
         img.save(os.environ["CARD"])
@@ -545,6 +556,14 @@ runs:
           SENDNAME="$(printf '%s' "$FILENAME" | tr -d '"\\')"
           echo "└─ [Info] 🏷️ Upload Name : $SENDNAME"
 
+          # Build the Button Under the File, Linking to its GitHub Artifact Page
+          # (Directory Number is the Second Path Part, it Maps Back to the Artifact ID)
+          DIRNUM="$(printf '%s' "$F" | cut -d/ -f2)"
+          ARTID="$(awk -F'\t' -v n="$DIRNUM" '$1 == n { print $2 }' "$IDMAP")"
+          FILEMARKUP="$(jq -nc \
+            --arg url "${RUNURL}/${SOURCERUN}/artifacts/${ARTID}" \
+            '{inline_keyboard: [[{text: "🔗 Artifact Page", url: $url}]]}')"
+
           # Short Caption Under the File
           CAPTION="$(printf '📦 <code>%s</code>' "$(printf '%s' "$FILENAME" | esc)")"
 
@@ -556,6 +575,7 @@ runs:
             --form-string "message_thread_id=${TOPICID}" \
             --form-string "parse_mode=HTML" \
             --form-string "caption=${CAPTION}" \
+            --form-string "reply_markup=${FILEMARKUP}" \
             -F "document=@${UPLOADFILE};filename=\"${SENDNAME}\"" \
             -o "$RESPONSE" \
             "https://api.telegram.org/bot${BOTTOKEN}/sendDocument"
@@ -570,5 +590,4 @@ runs:
         done
 
         # Completion Report
-        echo "└─ 🎉 ${#FILES[@]} Package File(s) Sent to Telegram"
-        
+        echo "└─ 🎉 Info Card and ${#FILES[@]} Package File(s) Sent to Telegram"
