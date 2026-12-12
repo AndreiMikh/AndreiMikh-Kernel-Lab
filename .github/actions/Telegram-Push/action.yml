@@ -1,15 +1,17 @@
 # Telegram Push
 # Composite Action Used by the Telegram Job of the Main Workflow
-# Flow : Resolve the Source Run -> Download 'Package-1+*' Artifacts -> Draw the Info Card -> Send Card and Files
+# Flow : Resolve the Source Run -> Draw the Info Card -> Send the Card with the Link Buttons
 # Notes :
 #   - Only Artifacts Named 'Package-1+*' are Considered, Everything Else is Ignored
 #   - Card Copies the Native Telegram Table Look (Bordered Tables, Rounded Pills, Soft Green and Red States)
-#   - PNG Card is Sent First, then Every Package-1+* File is Sent Under it as a Document with an Artifact Page Button
-#   - Every Package-1+* Artifact of the Source Run is Listed on the Card
+#   - Card Starts with a Centered Title with the Device Name (Example 1+13, 1+12)
+#   - Only the PNG Card is Pushed to Telegram, no Artifact File is Sent
+#   - Download Artifact Button Sits Between Build Run and Repository, it Downloads the Package Directly
+#   - Every 'Package-1+*' Artifact of the Source Run is Listed on the Card
 #   - Composite Actions Cannot Read the Secrets or Needs Contexts, so the Caller Passes Everything in Through Inputs
 #   - Both Steps Run on the Same Runner, so Temporary Files Written by the First Step are Readable by the Second
 name: Telegram Push
-description: Downloads the 'Package-1+*' Artifacts of a Run, Renders an Info Card and Pushes the PNG and Files to Telegram
+description: Resolves the 'Package-1+*' Artifacts of a Run, Renders an Info Card and Pushes the PNG with a Download Artifact Button to Telegram
 inputs:
   # Telegram Connection
   BOTTOKEN:
@@ -110,14 +112,14 @@ outputs:
   # Lets the Caller Link to the Run that Actually Provided the Artifacts
   sourcerun:
     description: "Run that Provided the Artifacts"
-    value: ${{ steps.download.outputs.sourcerun }}
+    value: ${{ steps.resolve.outputs.sourcerun }}
 runs:
   using: composite
   steps:
-    # Step 1 : Resolve the Source Run and Download the Packages
-    # Resolve the Source Run, Save its Package-1+* Artifact List and Download Those Artifacts
-    - name: 📥 Download Package Artifacts
-      id: download
+    # Step 1 : Resolve the Source Run
+    # Resolve the Source Run and Save its 'Package-1+*' Artifact List (Nothing is Downloaded)
+    - name: 🔎 Resolve Package Artifacts
+      id: resolve
       shell: bash
       # Values Go Through Environment, Never Directly into the Script
       env:
@@ -134,7 +136,7 @@ runs:
         # (Anything Else, Like 'Package-NoMount-*', 'ManagerAPK-*' or the Raw Kernel Artifact, is Ignored)
         PACKAGEPREFIX="Package-1+"
 
-        # Print 'Name<TAB>SizeInBytes<TAB>ArtifactID' for Every Non-Expired Package-1+* Artifact of a Run (Sorted by Name)
+        # Print 'Name<TAB>SizeInBytes<TAB>ArtifactID' for Every Non-Expired 'Package-1+*' Artifact of a Run (Sorted by Name)
         # (Argument 1 is the Run ID, 'Paginate' Covers Runs with More than One Page of Artifacts)
         artifactslist() {
           gh api --paginate "repos/${REPO}/actions/runs/$1/artifacts" \
@@ -153,7 +155,7 @@ runs:
           echo "::warning::Kernel Build or Repack Did Not Succeed in this Run, Falling Back to the Latest Previous Package"
 
           # Resolve the Workflow File Name From the Current Workflow Reference
-          # (Strip the @REF Suffix First, then Keep Only the File Name)
+          # (Strip the '@Ref' Suffix First, then Keep Only the File Name)
           WORKFLOWREF="${GITHUB_WORKFLOW_REF%%@*}"
           WORKFLOWFILE="${WORKFLOWREF##*/}"
           echo "└─ [Info] 📄 Workflow File : $WORKFLOWFILE"
@@ -175,7 +177,7 @@ runs:
             fi
 
             # Accept the Run When Any of its Artifact Names Starts with the Prefix
-            # (A Failed API Call Counts as No Match, so the Loop Simply Moves to the Next Run)
+            # (Failed API Call Counts as No Match, so the Loop Simply Moves to the Next Run)
             if artifactslist "$RUN" 2>/dev/null \
               | awk -F'\t' -v p="$PREFIX" 'index($1, p) == 1 { f = 1 } END { exit !f }'; then
               SOURCERUN="$RUN"
@@ -194,7 +196,7 @@ runs:
         echo "└─ [Info] 📦 Source Run : $SOURCERUN"
 
         # Save the Artifact List of the Source Run (Used by the Card)
-        # (Retry a Few Times, a Fresh Run's Artifacts Can Take a Moment to Show Up)
+        # (Retry a Few Times, a Fresh Run's Artifacts can Take a Moment to Show Up)
         ARTIFACTLIST="/tmp/artifacts.tsv"
         for ATTEMPT in 1 2 3; do
           artifactslist "$SOURCERUN" > "$ARTIFACTLIST"
@@ -210,32 +212,11 @@ runs:
         done
 
         # Show the Full List in the Log (Helps When a Package is Missing)
-        echo "└─ [Info] 🗂️ Package-1+* Artifacts of the Source Run :"
+        echo "└─ [Info] 🗂️ 'Package-1+*' Artifacts of the Source Run :"
         cat "$ARTIFACTLIST"
 
-        # Download Only Package-1+* Artifacts, Each into its Own Directory
-        # (Separate Directories Keep Identically Named Files From Overwriting Each Other)
-        # (List is Already Filtered, so Nothing Else can Reach this Loop)
-        # (IDMAP Maps Each Directory Number to its Artifact ID)
-        IDMAP="/tmp/artifactids.tsv"
-        rm -rf out
-        rm -f "$IDMAP"
-        mkdir -p out
-        COUNT=0
-        while IFS=$'\t' read -r NAME BYTES ARTID; do
-          COUNT=$((COUNT + 1))
-
-          # Remember the Artifact ID of Each Download Directory (Used by the File Buttons)
-          echo "${COUNT}"$'\t'"${ARTID}" >> "$IDMAP"
-          echo "└─ [Info] 📥 Downloading : $NAME"
-
-          # Stdin From 'Dev / NULL' Stops GH From Swallowing the Rest of the Loop Input
-          gh run download "$SOURCERUN" --repo "$REPO" --name "$NAME" --dir "out/${COUNT}" < /dev/null
-          
-        done < "$ARTIFACTLIST"
-
-        # Fail Clearly When Nothing Was Downloaded
-        if [ "$COUNT" -eq 0 ]; then
+        # Fail Clearly When No Package Artifact Exists
+        if [ ! -s "$ARTIFACTLIST" ]; then
           echo "::error::No Package-1+* Artifact Found in Run ${SOURCERUN}"
           exit 1
         fi
@@ -243,8 +224,8 @@ runs:
         # Export the Source Run for the Next Step and the Caller
         echo "sourcerun=$SOURCERUN" >> "$GITHUB_OUTPUT"
 
-    # Step 2 : Draw the Card and Send Everything
-    # Render the Info Card and Send it with the Package Files
+    # Step 2 : Draw the Card and Send it
+    # Render the Info Card and Send Only the PNG with the Link Buttons
     - name: ✈️ Send to Telegram
       shell: bash
       # Values Go Through Environment, Never Directly into the Script
@@ -255,13 +236,9 @@ runs:
         TOPICID: ${{ inputs.TOPICID }}
         BUILT: ${{ inputs.BUILT }}
 
-        # Artifact List of the Source Run (Name and Size, Drawn in the Card)
-        # (Written by the Download Step Above)
+        # Artifact List of the Source Run (Name, Size and ID, Drawn in the Card and Used by the Download Buttons)
+        # (Written by the Resolve Step Above)
         ARTIFACTLIST: /tmp/artifacts.tsv
-
-        # Directory Number to Artifact ID Map (Used by the File Buttons)
-        # (Written by the Download Step Above)
-        IDMAP: /tmp/artifactids.tsv
 
         # Card Header and Info Rows
         FILE: ${{ inputs.FILE }}
@@ -286,9 +263,10 @@ runs:
         BORE: ${{ inputs.BORE }}
 
         # Run that Provided the Artifacts (Previous Run When Falling Back, Current Run After a Fresh Build)
-        SOURCERUN: ${{ steps.download.outputs.sourcerun }}
+        SOURCERUN: ${{ steps.resolve.outputs.sourcerun }}
 
         # Links Used by the Buttons
+        REPO: ${{ github.repository }}
         REPOURL: ${{ github.server_url }}/${{ github.repository }}
         RUNURL: ${{ github.server_url }}/${{ github.repository }}/actions/runs
       run: |
@@ -300,37 +278,6 @@ runs:
           echo "::error::TGBOTTOKEN Repository Secret is Missing"
           exit 1
         fi
-
-        # Show What was Downloaded (Helps When the Upload Fails)
-        echo "└─ [Info] 📂 Download Directory :"
-        ls -laR out
-
-        # Collect Every File of the Downloaded Package-1+* Artifacts
-        # (Sorted so the Upload Order is Stable Between Runs)
-        mapfile -t FILES < <(find out -type f | sort)
-        if [ "${#FILES[@]}" -eq 0 ]; then
-          echo "::error::No Package File Found to Send"
-          exit 1
-        fi
-
-        # Check Every File Before Sending Anything
-        # (Telegram Bot API Rejects Files Over 50 MB, Failing Now Avoids a Half Sent Batch)
-        for F in "${FILES[@]}"; do
-          [ -s "$F" ] || { echo "::error::Empty File : $F"; exit 1; }
-          SIZE="$(stat -c%s "$F")"
-          echo "└─ [Info] 📦 Package : $(basename "$F") ($SIZE Bytes)"
-          if [ "$SIZE" -gt 52428800 ]; then
-            echo "::error::$(basename "$F") is Over 50 MB, Bot API Will Reject it"
-            exit 1
-          fi
-          
-        done
-
-        # Escape Characters that Telegram HTML Mode Treats as Markup
-        # (Used For the File Name Shown in the Caption)
-        esc() {
-          sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
-        }
 
         # Make Sure a Font and Pillow are Available For Drawing the Card
         # (Font Install Failure is Tolerated, the Script Falls Back to the Default Font)
@@ -425,16 +372,16 @@ runs:
             pass
 
         # Layout Constants (Pixels)
-        # W = Card Width, M = Margin, RH = Info Row Height, GAP = Space Between Tables, HEAD = Space Above the First Table
+        # W = Card Width, M = Margin, RH = Info Row Height, GAP = Space Between Tables, HEAD = Title Height Above the First Table
         # RHA = Artifact Row Height, TITLEH = Space Above the Artifact Table, LW = Label Column Width
-        # (Matches the Native Telegram Table Look: White Background, Thin Borders, no Header)
-        W, M, RH, GAP, HEAD = 1080, 30, 96, 30, 0
+        # (Matches the Native Telegram Table Look: White Background, Thin Borders, Big Red Centered Title)
+        W, M, RH, GAP, HEAD = 1080, 30, 96, 30, 150
         RHA, TITLEH = 84, 0
-        LW = int((W - 2 * M) * 0.44)
+        LW = int((W - 2 * M) * 0.52)
 
-        # Fonts : Label, Value, Pill, Artifact Name, Artifact Size
+        # Fonts : Label, Value, Pill, Artifact Name, Artifact Size, Device Title
         f_l, f_v, f_p = font(False, 36), font(False, 36), font(False, 34)
-        f_n, f_s = font(False, 30), font(False, 28)
+        f_n, f_s, f_h = font(False, 30), font(False, 28), font(True, 104)
 
         # Pill Colors as (Background, Text)
         # (Blue is a Solid Pill, Green and Red are Soft Tinted Pills Like the Native Table)
@@ -444,13 +391,16 @@ runs:
         # Table Border and Divider Color
         LINE = "#DADDE1"
 
-        # Work Out the Card Height From the Rows That Will Be Drawn
+        # Work Out the Card Height From the Rows that Will be Drawn
         tables = [t for t in (info, feats) if t]
         H = M + HEAD + sum(len(t) * RH for t in tables) + GAP * (len(tables) - 1) + M
         if arts:
             H += GAP + TITLEH + len(arts) * RHA
         img = Image.new("RGB", (W, H), "#FFFFFF")
         d = ImageDraw.Draw(img)
+
+        # Title: Device Name in Big Red Bold Text, Centered at the Top
+        d.text((W // 2, M + HEAD // 2), val("FILE"), font=f_h, fill="#E53935", anchor="mm")
 
         # Shorten Text with an Ellipsis Until it Fits the Available Width
         def fit(text, f, maxw):
@@ -468,7 +418,7 @@ runs:
                 cy = top + RH // 2
                 if i:
                     d.line([M + 2, top, W - M - 2, top], fill=LINE, width=2)
-                d.text((M + 30, cy), label, font=f_l, fill="#111111", anchor="lm")
+                d.text((M + 30, cy), fit(label, f_l, LW - 50), font=f_l, fill="#111111", anchor="lm")
                 x0 = M + LW + 28
                 maxw = W - M - x0 - 30
                 if k == "plain":
@@ -484,7 +434,7 @@ runs:
             return y + h
 
         # Artifact Table: Name on the Left, Size Pill on the Right
-        # (Every Row is a Package-1+* Artifact, so Every Pill is Blue)
+        # (Every Row is a 'Package-1+*' Artifact, so Every Pill is Blue)
         def files_table(y, rows):
             h = RHA * len(rows)
             d.rounded_rectangle([M, y, W - M, y + h], radius=26, fill="white", outline=LINE, width=2)
@@ -511,7 +461,7 @@ runs:
         for n, t in enumerate(tables):
             y = table(y, t) + (GAP if n < len(tables) - 1 else 0)
 
-        # Draw the Artifact Table (no Title, Same as the Native Look)
+        # Draw the Artifact Table (No Title, Same as the Native Look)
         if arts:
             y += GAP + TITLEH
             y = files_table(y, arts)
@@ -520,10 +470,19 @@ runs:
         PY
 
         # Build the Inline Link Buttons (JQ Escapes Everything Safely)
-        MARKUP="$(jq -nc \
+        # (Order : Build Run, Download Artifact, Repository, One Download Button per 'Package-1+*' Artifact)
+        # (Download Link Goes Through the Link or Nightly Link, it Serves the Artifact Zip Directly Without a GitHub Sign in)
+        MARKUP="$(awk -F'\t' 'NF >= 3 { print $3 }' "$ARTIFACTLIST" | jq -Rsc \
           --arg run "${RUNURL}/${SOURCERUN}" \
           --arg repo "$REPOURL" \
-          '{inline_keyboard: [[{text: "🔗 Build Run", url: $run}], [{text: "📂 Repository", url: $repo}]]}')"
+          --arg dl "https://nightly.link/${REPO}/actions/artifacts" \
+          '(split("\n") | map(select(length > 0))) as $ids
+           | {inline_keyboard: (
+               [[{text: "🔗 Build Run", url: $run}]]
+               + ($ids | to_entries | map([{
+                   text: (if ($ids | length) > 1 then "⬇️ Download Artifact \(.key + 1)" else "⬇️ Download Artifact" end),
+                   url: ($dl + "/" + .value + ".zip")}]))
+               + [[{text: "📂 Repository", url: $repo}]])}')"
 
         # Send the Card as a Photo into the Topic
         PHOTORESP="/tmp/telegram-photo.json"
@@ -543,51 +502,6 @@ runs:
           exit 1
         fi
 
-        # Upload Every Package File into the Same Topic
-        for F in "${FILES[@]}"; do
-          FILENAME="$(basename "$F")"
-
-          # 'Curl -F' Treats Commas, Semicolons, Quotes and Brackets in Paths as Syntax
-          # (Upload a Plain Copy and Pass the Display Name Separately)
-          UPLOADFILE="/tmp/upload.bin"
-          cp "$F" "$UPLOADFILE"
-
-          # Keep the Name Exactly as Built, Only Drop Characters Curl Treats as Syntax
-          SENDNAME="$(printf '%s' "$FILENAME" | tr -d '"\\')"
-          echo "└─ [Info] 🏷️ Upload Name : $SENDNAME"
-
-          # Build the Button Under the File, Linking to its GitHub Artifact Page
-          # (Directory Number is the Second Path Part, it Maps Back to the Artifact ID)
-          DIRNUM="$(printf '%s' "$F" | cut -d/ -f2)"
-          ARTID="$(awk -F'\t' -v n="$DIRNUM" '$1 == n { print $2 }' "$IDMAP")"
-          FILEMARKUP="$(jq -nc \
-            --arg url "${RUNURL}/${SOURCERUN}/artifacts/${ARTID}" \
-            '{inline_keyboard: [[{text: "🔗 Artifact Page", url: $url}]]}')"
-
-          # Short Caption Under the File
-          CAPTION="$(printf '📦 <code>%s</code>' "$(printf '%s' "$FILENAME" | esc)")"
-
-          # Send the File as a Document so Telegram Keeps it Unmodified
-          RESPONSE="/tmp/telegram-response.json"
-          curl -sS --fail-with-body \
-            --connect-timeout 20 --max-time 600 \
-            --form-string "chat_id=${CHATID}" \
-            --form-string "message_thread_id=${TOPICID}" \
-            --form-string "parse_mode=HTML" \
-            --form-string "caption=${CAPTION}" \
-            --form-string "reply_markup=${FILEMARKUP}" \
-            -F "document=@${UPLOADFILE};filename=\"${SENDNAME}\"" \
-            -o "$RESPONSE" \
-            "https://api.telegram.org/bot${BOTTOKEN}/sendDocument"
-
-          # Confirm Telegram Accepted the File
-          if ! grep -q '"ok":true' "$RESPONSE"; then
-            echo "::error::Telegram Did Not Confirm the Upload of ${FILENAME}"
-            cat "$RESPONSE"
-            exit 1
-          fi
-          
-        done
-
         # Completion Report
-        echo "└─ 🎉 Info Card and ${#FILES[@]} Package File(s) Sent to Telegram"
+        echo "└─ 🎉 Info Card Sent to Telegram"
+        
