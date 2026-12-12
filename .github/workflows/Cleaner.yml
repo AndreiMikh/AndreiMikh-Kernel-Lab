@@ -1,4 +1,19 @@
-name: 🧹 Cleaner
+# Workflow Cleaner and Cache Cleaner
+# Purpose:
+#   Delete or Cancel Old GitHub Actions Workflow Runs and Clean Action Caches
+# Features:
+#   - Cleans One Workflow or All Workflows at Once
+#   - Deletes Failed, Successful and Cancelled Runs Independently
+#   - Cancels in-Progress or Pending Runs When Requested
+#   - Supports Oldest-First or Newest-First Cleaning
+#   - Supports Dry Run Preview for Both Runs and Caches
+#   - Cleans All, CCache or APT Caches
+#   - Writes a Cleanup Summary to the GitHub Actions Run Page
+# Notes:
+#   - Currently Running Cleaner Run is Never Cancelled or Deleted
+#   - Only Completed Runs are Ever Deleted
+#   - Only One Cleaner Run Executes at a Time
+name: 🧹 Cleaner Refactor
 on:
   workflow_dispatch:
     inputs:
@@ -24,66 +39,62 @@ on:
           - None
           - All
           - CCache
-          - APT-Cache          
+          - APT-Cache
       count:
-        description: 'Maximum Number of Runs to Access'
+        description: 'Maximum Number of Runs to Delete'
         required: false
         default: '10'
       dryrun:
         description: 'Preview Only (No Deletion)'
         required: false
         type: boolean
-        default: false         
+        default: false
       deletefailed:
         description: 'Delete Failed Runs of the Specified Workflow?'
         required: false
         type: boolean
-        default: true        
+        default: true
       deletesuccess:
         description: 'Delete Successful Runs of the Specified Workflow?'
         required: false
         type: boolean
-        default: false        
+        default: false
       deletecancelled:
         description: 'Delete Cancelled Runs of the Specified Workflow?'
         required: false
         type: boolean
-        default: true        
+        default: true
       reverseorder:
         description: 'Clean from Oldest to Newest?'
         required: false
         type: boolean
-        default: true       
+        default: true
       cancelall:
         description: 'Cancel All Runs of the Specified Workflow at Once?'
         required: false
         type: boolean
         default: false
-
+# Grant Only the Permission Needed to Delete Runs and Caches
 permissions:
   actions: write
-
+# Prevent Two Cleaner Runs From Deleting the Same Runs at the Same Time
+concurrency:
+  group: cleaner
+  cancel-in-progress: false
 jobs:
   cleanup:
     runs-on: ubuntu-latest
+    # Stop a Stuck Cleanup Instead of Burning Runner Minutes
+    timeout-minutes: 30
+    # Run Only When at Least One Cleanup Action was Selected
     if: ${{ inputs.cancelall
-     || inputs.deletefailed
-     || inputs.deletesuccess
-     || inputs.deletecancelled
-     || inputs.dryrun }}
-     
+      || inputs.deletefailed
+      || inputs.deletesuccess
+      || inputs.deletecancelled
+      || inputs.dryrun }}
     steps:
-      # Install Dependencies
-      - name: 🔧 Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gh jq
-
-      # Authenticate GitHub CLI
-      - name: 🔧 Authenticate GitHub CLI
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | gh auth login --with-token
-
-      # Clean Workflow Runs
+      # Clean Workflow Runs (GH and JQ are Preinstalled on GitHub Hosted Runners
+      # and gh Authenticates Automatically Through GH Token, so No Setup Steps)
       - name: 🔧 Clean Workflow Runs
         shell: bash
         env:
@@ -98,17 +109,24 @@ jobs:
           CANCELALL: ${{ inputs.cancelall }}
           WORKFLOWNAME: ${{ inputs.workflowname }}
           CURRENTRUNID: ${{ github.run_id }}
-          CACHEMODE: ${{ inputs.cachemode }}
         run: |
-          set -e
+          # Enable Strict Bash Error Handling
+          set -Eeuo pipefail
+
+          # Report the Failing Line Number if Any Command Fails
+          trap 'echo "::error::Cleaner Failed at Line $LINENO (Exit Code $?)"' ERR
+
           # Initialize Workflow Run Counters
           TOTALRUNS=0
           MATCHEDCOUNT=0
           DELETEDCOUNT=0
           CANCELCOUNT=0
+          WORKFLOWID=""
+
           # Save Original Count and Apply Default
           ORIGINALCOUNT="${COUNT:-}"
           COUNT="${COUNT:-100}"
+
           # Validate Count to Prevent Invalid Numeric Input
           if ! [[ "$COUNT" =~ ^[0-9]+$ ]] || (( COUNT < 1 )); then
             COUNT=100
@@ -116,23 +134,93 @@ jobs:
           fi
 
           echo "📌 Using COUNT=$COUNT"
+
           # Create Temporary Storage to Avoid Oversized JSON Arguments
           TEMPDIR=$(mktemp -d)
           trap 'rm -rf "$TEMPDIR"' EXIT
+
           # Define Files for Retrieved, Pending, and Selected Runs
           RUNSFILE="$TEMPDIR/runs.jsonl"
           CANCELFILE="$TEMPDIR/cancel.jsonl"
           DELETEFILE="$TEMPDIR/delete.jsonl"
+
           # Initialize Workflow Run Storage
           : > "$RUNSFILE"
+
+          # Helper to Fetch Every Page of a Workflow Runs Endpoint Into a JSONL File
+          fetchruns() {
+            local endpoint="$1"
+            local outfile="$2"
+            local perpage=100
+            local page=1
+            local respfile="$TEMPDIR/response.json"
+            local countpage
+
+            while true; do
+              # Fetch the Current Page of Workflow Runs
+              if ! gh api "$endpoint?per_page=$perpage&page=$page" > "$respfile"; then
+                echo "⚠️ Failed to Fetch Workflow Runs (Page $page)"
+                return 1
+              fi
+
+              # Validate the Retrieved Runs
+              if ! jq -e '.workflow_runs | type == "array"' "$respfile" >/dev/null; then
+                echo "⚠️ Invalid Workflow Runs API Response"
+                return 1
+              fi
+
+              # Count Runs Returned on Page and Stop When None Remain
+              countpage=$(jq '.workflow_runs | length' "$respfile")
+              if (( countpage == 0 )); then
+                break
+              fi
+
+              # Append Each Run as a Separate JSON Line
+              jq -c '.workflow_runs[]' "$respfile" >> "$outfile"
+              echo "📄 Retrieved Page $page ($countpage Runs)"
+
+              # Stop After Final Partial Page
+              if (( countpage < perpage )); then
+                break
+              fi
+
+              # Advance to the Next API Page
+              page=$((page + 1))
+              
+            done
+          }
+
+          # Helper to Delete One Run, Honoring Dry Run and Counting Successes
+          deleterun() {
+            local id="$1"
+            local label="$2"
+
+            # Preview Deletion Without Changing GitHub
+            if [[ "$DRYRUN" == "true" ]]; then
+              echo "🔍 Would Delete $label Run ID: $id"
+              DELETEDCOUNT=$((DELETEDCOUNT + 1))
+              return 0
+            fi
+
+            # Delete the Selected Workflow Run
+            echo "🔧 Deleting $label Run ID: $id"
+            if gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null; then
+              DELETEDCOUNT=$((DELETEDCOUNT + 1))
+            else
+              echo "⚠️ Delete Failed: $id"
+            fi
+          }
+
           # Select the Workflow Runs API Endpoint
           if [[ "$WORKFLOWNAME" == "All Workflows" ]]; then
             echo "🔎 Scanning all GitHub Actions workflows..."
             RUNSENDPOINT="repos/$REPO/actions/runs"
           else
             echo "🔎 Finding Workflow ID For \"$WORKFLOWNAME\"..."
-            # Retrieve Available Workflows
-            WORKFLOWJSON=$(gh api "repos/$REPO/actions/workflows")
+
+            # Retrieve Available Workflows (Per Page Avoids Missing Workflows on Page 2)
+            WORKFLOWJSON=$(gh api "repos/$REPO/actions/workflows?per_page=100")
+
             # Validate the Workflow API Response
             if ! jq -e '.workflows | type == "array"' <<< "$WORKFLOWJSON" >/dev/null; then
               echo "⚠️ Unable to Retrieve Workflows"
@@ -143,6 +231,7 @@ jobs:
             WORKFLOWID=$(jq -r --arg name "$WORKFLOWNAME" \
               '[.workflows[] | select(.name == $name) | .id][0] // empty' \
               <<< "$WORKFLOWJSON")
+
             # Fall Back to a Partial Workflow Name Match
             if [[ -z "$WORKFLOWID" ]]; then
               echo "⚠️ Exact Match Failed; Trying Partial Match..."
@@ -151,63 +240,31 @@ jobs:
                 <<< "$WORKFLOWJSON")
             fi
 
-            # Stop if Requested Workflow Cannot Be Found
+            # Stop if Requested Workflow Cannot be Found
             if [[ -z "$WORKFLOWID" ]]; then
               echo "⚠️ Workflow Not Found: $WORKFLOWNAME"
               exit 1
             fi
 
-            echo "✔️ Using Workflow ID: $WORKFLOWID"
+            echo "⚙️ Using Workflow ID: $WORKFLOWID"
+
             # Restrict the API Endpoint to the Selected Workflow
             RUNSENDPOINT="repos/$REPO/actions/workflows/$WORKFLOWID/runs"
           fi
 
           # Retrieve Workflow Runs One Page at a Time
           echo "🔎 Fetching Workflow Runs..."
-          PERPAGE=100
-          PAGE=1
-          while true; do
-            # Store Each API Response on Disk Instead of a Large Shell Variable
-            RESPFILE="$TEMPDIR/response.json"
-            # Fetch the Current Page of Workflow Runs
-            if ! gh api "$RUNSENDPOINT?per_page=$PERPAGE&page=$PAGE" > "$RESPFILE"; then
-              echo "⚠️ Failed to Fetch Workflow Runs (Page $PAGE)"
-              exit 1
-            fi
-
-            # Validate the Retrieved Runs
-            if ! jq -e '.workflow_runs | type == "array"' "$RESPFILE" >/dev/null; then
-              echo "⚠️ Invalid Workflow Runs API Response"
-              exit 1
-            fi
-
-            # Count Runs Returned on Page
-            COUNTPAGE=$(jq '.workflow_runs | length' "$RESPFILE")
-            # Stop When No More Runs Available
-            if (( COUNTPAGE == 0 )); then
-              break
-            fi
-
-            # Append Each Run as a Separate JSON Line
-            jq -c '.workflow_runs[]' "$RESPFILE" >> "$RUNSFILE"
-            echo "📄 Retrieved Page $PAGE ($COUNTPAGE Runs)"
-            # Stop After Final Partial Page
-            if (( COUNTPAGE < PERPAGE )); then
-              break
-            fi
-
-            # Advance to the Next API Page
-            PAGE=$((PAGE + 1))
-            
-          done
+          fetchruns "$RUNSENDPOINT" "$RUNSFILE" || exit 1
 
           # Calculate Total Number of Retrieved Runs
           TOTALRUNS=$(wc -l < "$RUNSFILE")
           echo "📌 Total Runs Fetched: $TOTALRUNS"
+
           # Cancel All In-Progress or Pending Runs When Requested
           if [[ "$CANCELALL" == "true" ]]; then
             echo "⚙️ Cancelling In-Progress or Pending Runs..."
-            # Select Runs That Can Be Cancellation Candidates
+
+            # Select Runs that can be Cancellation Candidates
             jq -c '
               select(
                 .status == "in_progress" or
@@ -217,11 +274,14 @@ jobs:
                 .status == "waiting"
               )
             ' "$RUNSFILE" > "$CANCELFILE"
+
             # Process Each Cancellation Candidate
             while IFS= read -r RUN; do
               [[ -z "$RUN" ]] && continue
+
               # Extract Workflow Run ID
               ID=$(jq -r '.id' <<< "$RUN")
+
               # Never Cancel Current Cleaner Workflow Run
               if [[ "$ID" == "$CURRENTRUNID" ]]; then
                 continue
@@ -233,9 +293,8 @@ jobs:
                 CANCELCOUNT=$((CANCELCOUNT + 1))
               else
                 # Cancel Selected Workflow Run
-                echo "♻️ Cancelling Run ID: $ID"
-
-                if gh api -X POST "repos/$REPO/actions/runs/$ID/cancel"; then
+                echo "🚫 Cancelling Run ID: $ID"
+                if gh api -X POST "repos/$REPO/actions/runs/$ID/cancel" >/dev/null; then
                   CANCELCOUNT=$((CANCELCOUNT + 1))
                 else
                   echo "⚠️ Failed to Cancel Run ID: $ID"
@@ -244,17 +303,19 @@ jobs:
               
             done < "$CANCELFILE"
 
-            echo "📌 Cancelled $CANCELCOUNT Runs"
+            echo "🚫 Cancelled $CANCELCOUNT Runs"
           fi
 
           # Select Workflow Runs For Deletion
           echo "⚙️ Processing Delete Logic..."
-          # Filter Completed Runs by Selected Conclusions
+
+          # Filter Completed Runs by Selected Conclusions, Sort and Limit to Count
           jq -s -c \
             --argjson count "$COUNT" \
             --argjson failed "${DELETEFAILED:-false}" \
             --argjson success "${DELETESUCCESS:-false}" \
-            --argjson cancelled "${DELETECANCELLED:-false}" '
+            --argjson cancelled "${DELETECANCELLED:-false}" \
+            --argjson reverse "${REVERSEORDER:-false}" '
               map(select(
                 .status == "completed" and
                 (
@@ -266,17 +327,18 @@ jobs:
               | sort_by(.run_started_at // .created_at // "")
               | (if $reverse then . else reverse end)
               | .[0:$count][]
-            ' --argjson reverse "${REVERSEORDER:-false}" \
-            "$RUNSFILE" > "$DELETEFILE"
-          echo "📊 Matching Runs Selected: $(jq -s 'length' "$DELETEFILE")"
+            ' "$RUNSFILE" > "$DELETEFILE"
+          echo "📊 Matching Runs Selected: $(wc -l < "$DELETEFILE")"
 
           # Evaluate Each Selected Run Against Deletion Rules
           while IFS= read -r RUN; do
             [[ -z "$RUN" ]] && continue
+
             # Extract Run ID, Conclusion, and Current State
             ID=$(jq -r '.id' <<< "$RUN")
             STATUS=$(jq -r '.conclusion // ""' <<< "$RUN")
             STATE=$(jq -r '.status // ""' <<< "$RUN")
+
             # Protect Current Cleaner Workflow Run
             if [[ "$ID" == "$CURRENTRUNID" ]]; then
               continue
@@ -292,117 +354,80 @@ jobs:
               failure)
                 [[ "$DELETEFAILED" == "true" ]] || continue
                 ;;
+                
               success)
                 [[ "$DELETESUCCESS" == "true" ]] || continue
                 ;;
+                
               cancelled)
                 [[ "$DELETECANCELLED" == "true" ]] || continue
                 ;;
+                
               *)
                 # Preserve Runs With Other Conclusions
                 continue
                 ;;
+                
             esac
+
             MATCHEDCOUNT=$((MATCHEDCOUNT + 1))
-            # Preview Deletion Without Changing GitHub
-            if [[ "$DRYRUN" == "true" ]]; then
-              echo "🔍 Would Delete Run ID: $ID"
-              DELETEDCOUNT=$((DELETEDCOUNT + 1))
-            else
-              # Delete the Selected Workflow Run
-              echo "🔧 Deleting Run ID: $ID"
-              if gh api -X DELETE "repos/$REPO/actions/runs/$ID"; then
-                DELETEDCOUNT=$((DELETEDCOUNT + 1))
-              else
-                echo "⚠️ Delete Failed: $ID"
-              fi
-            fi
+            deleterun "$ID" "Workflow"
             
           done < "$DELETEFILE"
-          
-          # Clean Previous Cleaner Runs Only When a Specific Workflow Was Selected
+
+          # Clean Previous Cleaner Runs Only When Another Specific Workflow was Selected
+          # (All Workflows and the Cleaner Workflow Itself Already Include Cleaner Runs)
           if [[ "$WORKFLOWNAME" != "All Workflows" ]]; then
             echo "🧹 Cleaning Previous Cleaner Workflow Runs..."
+
             # Resolve the Cleaner Workflow ID
-            SELFWORKFLOWID=$(gh api "repos/$REPO/actions/workflows" \
+            SELFWORKFLOWID=$(gh api "repos/$REPO/actions/workflows?per_page=100" \
               | jq -r '[.workflows[] | select(.name == "🧹 Cleaner") | .id][0] // empty')
-            # Continue Only if Cleaner Workflow Exists
-            if [[ -n "$SELFWORKFLOWID" ]]; then
-              # Initialize Temporary Storage for Cleaner Runs
-              SELFFILE="$TEMPDIR/cleaner-runs.jsonl"
-              SELFPAGE=1
-              : > "$SELFFILE"
+
+            if [[ -z "$SELFWORKFLOWID" ]]; then
+              # Continue Only if Cleaner Workflow Exists
+              echo "⚠️ Cleaner Workflow ID Not Found"
+            elif [[ "$SELFWORKFLOWID" == "$WORKFLOWID" ]]; then
+              # Avoid Processing the Same Runs Twice
+              echo "📌 Cleaner Workflow Already Processed, Skipping Extra Pass"
+            else
               # Retrieve Cleaner Runs Using Pagination
-              while true; do
-                RESPFILE="$TEMPDIR/cleaner-response.json"
-                # Fetch Current Cleaner Runs Page
-                if ! gh api \
-                  "repos/$REPO/actions/workflows/$SELFWORKFLOWID/runs?per_page=100&page=$SELFPAGE" \
-                  > "$RESPFILE"; then
-                  echo "⚠️ Failed to Fetch Previous Cleaner Runs"
-                  break
-                fi
+              SELFFILE="$TEMPDIR/cleaner-runs.jsonl"
+              : > "$SELFFILE"
+              fetchruns "repos/$REPO/actions/workflows/$SELFWORKFLOWID/runs" "$SELFFILE" \
+                || echo "⚠️ Failed to Fetch Previous Cleaner Runs"
 
-                # Validate Cleaner Runs API Response
-                if ! jq -e '.workflow_runs | type == "array"' "$RESPFILE" >/dev/null; then
-                  echo "⚠️ Invalid Cleaner Runs API Response"
-                  break
-                fi
-
-                # Count Cleaner Runs on Page
-                SELFCOUNT=$(jq '.workflow_runs | length' "$RESPFILE")
-                # Stop When No More Cleaner Runs Exist
-                if (( SELFCOUNT == 0 )); then
-                  break
-                fi
-
-                # Append Cleaner Runs to Temporary Storage
-                jq -c '.workflow_runs[]' "$RESPFILE" >> "$SELFFILE"
-                # Stop After Final Partial Page
-                if (( SELFCOUNT < 100 )); then
-                  break
-                fi
-
-                # Advance to Next Cleaner Runs Page
-                SELFPAGE=$((SELFPAGE + 1))
-              done
-
-              # Process Previously Retrieved Cleaner Runs
+              # Process Previously Retrieved Completed Cleaner Runs
               while IFS= read -r RUN; do
                 [[ -z "$RUN" ]] && continue
-                # Extract Cleaner Run ID
+
+                # Extract Cleaner Run ID and Current State
                 ID=$(jq -r '.id' <<< "$RUN")
+                STATE=$(jq -r '.status // ""' <<< "$RUN")
+
                 # Never Delete Current Cleaner Workflow Run
                 if [[ "$ID" == "$CURRENTRUNID" ]]; then
                   continue
                 fi
 
-                # Preview Cleaner Run Deletion When Dry Run is Enabled
-                if [[ "$DRYRUN" == "true" ]]; then
-                  echo "🔍 Would Delete Cleaner Run ID: $ID"
-                  DELETEDCOUNT=$((DELETEDCOUNT + 1))
-                else
-                  # Delete the Previous Cleaner Workflow Run
-                  echo "📌 Deleting Previous Cleaner Run ID: $ID"
-                  if gh api -X DELETE "repos/$REPO/actions/runs/$ID"; then
-                    DELETEDCOUNT=$((DELETEDCOUNT + 1))
-                  else
-                    echo "⚠️ Delete Failed: $ID"
-                  fi
+                # Skip Cleaner Runs That Have Not Finished Yet
+                if [[ "$STATE" != "completed" ]]; then
+                  continue
                 fi
+
+                deleterun "$ID" "Previous Cleaner"
+                
               done < "$SELFFILE"
-            else
-              echo "⚠️ Cleaner Workflow ID Not Found"
             fi
           fi
 
-          # Format Counter Values for Summary
+          # Format Counter Values For Summary
           formatcount() {
             local value="$1"
             if [[ -z "$value" ]]; then
-              echo "⚠️ Unknown"
+              echo "❓ Unknown"
             elif [[ "$value" -eq 0 ]]; then
-              echo "✔️ None"
+              echo "🖊️ None"
             else
               echo "$value"
             fi
@@ -413,11 +438,12 @@ jobs:
           MATCHEDDISPLAY=$(formatcount "$MATCHEDCOUNT")
           DELETEDDISPLAY=$(formatcount "$DELETEDCOUNT")
           CANCELDISPLAY=$(formatcount "$CANCELCOUNT")
-          # Report Whether Dry Run Was Enabled
+
+          # Report Whether Dry Run was Enabled
           if [[ "$DRYRUN" == "true" ]]; then
-            DRYRUNSTATUS="✔️ Enabled"
+            DRYRUNSTATUS="🟢 Enabled"
           else
-            DRYRUNSTATUS="⚠️ Disabled"
+            DRYRUNSTATUS="🔴 Disabled"
           fi
 
           # Write Workflow Cleanup Summary to GitHub Actions
@@ -436,76 +462,95 @@ jobs:
 
   clean-caches:
     runs-on: ubuntu-latest
+    # Stop a Stuck Cache Cleanup Instead of Burning Runner Minutes
+    timeout-minutes: 15
+    # Run Only When a Cache Cleaning Mode was Selected
     if: ${{ inputs.cachemode && inputs.cachemode != 'None' }}
     permissions:
       actions: write
     steps:
       - name: 🔧 Clean Caches Based on Selected Mode
         uses: actions/github-script@v9
+        env:
+          # Pass Inputs Through Environment Variables Instead of Inline Expressions
+          CACHEMODE: ${{ inputs.cachemode }}
+          DRYRUN: ${{ inputs.dryrun }}
         with:
           script: |
             const { owner, repo } = context.repo;
-            const mode = process.env.CACHEMODE || '${{ inputs.cachemode }}';           
+            const mode = process.env.CACHEMODE;
+            const dryRun = process.env.DRYRUN === 'true';
             console.log(`🧹 Current Cache Clean Mode: ${mode}`);
+
+            // Define How Each Cache Mode Matches a Cache Key
+            const matchers = {
+              'All': () => true,
+              'CCache': (key) => key.startsWith('CCache-'),
+              'APT-Cache': (key) => key.includes('APT'),
+            };
+
+            // Stop on an Unknown Cache Mode
+            const matcher = matchers[mode];
+            if (!matcher) {
+              core.setFailed(`⚠️ Unknown Cache Clean Mode: ${mode}`);
+              return;
+            }
+
+            // Retrieve Every Cache Before Deleting Anything
+            // (Deleting While Paging Shifts Pages and Skips Caches)
+            const caches = await github.paginate(
+              github.rest.actions.getActionsCacheList,
+              { owner, repo, per_page: 100 }
+            );
+            console.log(`📌 Total Caches Fetched: ${caches.length}`);
+
+            // Select Caches Matching the Chosen Mode
+            const matched = caches.filter((cache) => matcher(cache.key));
             let totalDeleted = 0;
-            let totalFound = 0;
-            let page = 1;
-            while (true) {
-              const res = await github.rest.actions.getActionsCacheList({
-                owner,
-                repo,
-                per_page: 100,
-                page
-              });
-              const caches = res.data.actions_caches || [];
-              if (caches.length === 0) {
-                break;
+
+            // Delete or Preview Each Matching Cache
+            for (const cache of matched) {
+              // Preview Deletion Without Changing GitHub
+              if (dryRun) {
+                console.log(`🔍 Would Delete Cache: ${cache.key}`);
+                totalDeleted++;
+                continue;
               }
-              let matchedThisPage = 0;
-              for (const cache of caches) {
-                const key = cache.key;
-                let matched = false;
-                switch (mode) {
-                  case 'All':
-                    matched = true;
-                    break;            
-                  case 'CCache':
-                    matched = key.startsWith('CCache-');
-                    break;            
-                  case 'APT-Cache':
-                    matched = key.includes('APT-Cache') || key.includes('APT');
-                    break;             
-                  default:
-                    console.log(`⚠️ Unknown Cache Clean Mode: ${mode}`);
-                    return;
-                }
-                if (!matched) {
-                  continue;
-                }
-                matchedThisPage++;
-                totalFound++;
-                console.log(`🧹 Deleting Cache: ${key}`);
-                try {
-                  await github.rest.actions.deleteActionsCacheById({
-                    owner,
-                    repo,
-                    cache_id: cache.id
-                  });
-                  totalDeleted++;
-                  console.log(`✔️ Deleted: ${key}`);
-                } catch (err) {
-                  console.log(`⚠️ Failed to Delete: ${key}`);
-                  console.log(`   ${err.message}`);
-                }
-              }
-              if (matchedThisPage === 0) {
-                break;
+
+              console.log(`🧹 Deleting Cache: ${cache.key}`);
+              try {
+                await github.rest.actions.deleteActionsCacheById({
+                  owner,
+                  repo,
+                  cache_id: cache.id
+                });
+                totalDeleted++;
+                console.log(`🔴 Deleted: ${cache.key}`);
+              } catch (err) {
+                console.log(`⚠️ Failed to Delete: ${cache.key}`);
+                console.log(`   ${err.message}`);
               }
             }
-            if (totalFound === 0) {
-              console.log("⚠️ No Caches Found Matching The Criteria");
+
+            // Report the Final Cache Cleanup Result
+            if (matched.length === 0) {
+              console.log("📃 No Caches Found Matching the Criteria");
             } else {
               console.log(
-                `🔎 Found ${totalFound} Matching Caches, Successfully Deleted ${totalDeleted}`
+                `🔎 Found ${matched.length} Matching Caches, ${dryRun ? '🟡 Would Delete' : '🟢 Successfully Deleted'} ${totalDeleted}`
               );
             }
+
+            // Write Cache Cleanup Summary to GitHub Actions
+            await core.summary
+              .addHeading('🧹 Cache Cleanup Summary')
+              .addTable([
+                [{ data: 'Metric Description', header: true }, { data: 'Reported Value', header: true }],
+                ['Selected Cache Mode', mode],
+                ['Total Caches Retrieved', String(caches.length)],
+                ['Caches Matching Mode', String(matched.length)],
+                [dryRun ? 'Caches that Would be Deleted' : 'Caches Successfully Deleted', String(totalDeleted)],
+                ['Dry Run Mode Enabled (No Changes Applied)', dryRun ? '🟢 Enabled' : '🔴 Disabled'],
+              ])
+              .write();
+              
