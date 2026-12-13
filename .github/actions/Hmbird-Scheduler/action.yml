@@ -22,12 +22,6 @@ inputs:
     description: Enable Windspeed Scheduler Integration
     required: false
     default: "false"
-  # Optional Full Commit SHA to Pin the Fengchi Patch Repository
-  # Leave Empty to Use the Latest Commit of the CPU Branch
-  PATCHCOMMIT:
-    description: Optional Fengchi Patch Repository Commit SHA
-    required: false
-    default: ""
 # Result Values : Applied, Present, or Empty When the Stage did Not Run
 outputs:
   conversion:
@@ -121,12 +115,10 @@ runs:
       shell: bash
       env:
         COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
+        PATCHDIR: ${{ env.PATCHDIR }}
         FILE: ${{ inputs.FILE }}
         CPU: ${{ inputs.CPU || env.CPUD }}
-        PATCHCOMMIT: ${{ inputs.PATCHCOMMIT }}
         REJECTCHECKER: ${{ env.REJECTCHECKER }}
-        # Runner Temp Directory Taken From the runner Context (No Underscore Needed)
-        RUNNERTEMP: ${{ runner.temp }}
       run: |
         # Enable Strict Bash Error Handling
         set -Eeuo pipefail
@@ -135,19 +127,25 @@ runs:
 
         # Validate Everything Before Touching the Source Tree
         [[ -d "$COMMONKERNELFOLDER" ]] || die "Kernel Common Directory Not Found : ${COMMONKERNELFOLDER:-<Empty>}"
+        [[ -d "$PATCHDIR" ]] || die "Patch Directory Not Found : ${PATCHDIR:-<Empty>}"
         [[ -f "$REJECTCHECKER" ]] || die "RejectChecker Not Found : ${REJECTCHECKER:-<Empty>}"
-        [[ -d "$RUNNERTEMP" ]] || die "Runner Temporary Directory Not Found : ${RUNNERTEMP:-<Empty>}"
         [[ "$FILE" =~ ^[A-Za-z0-9._+-]+$ ]] || die "Invalid Manifest File Name"
-        [[ -z "$PATCHCOMMIT" || "$PATCHCOMMIT" =~ ^[0-9a-f]{40}$ ]] || die "PATCHCOMMIT must be a Full Commit SHA"
 
+        # The Fengchi Patch Comes From the Local Patch Directory, Nothing is Downloaded
+        FENGCHIPATCH="${PATCHDIR}/Fengchi/Fenghi-${FILE}.patch"
+        if [[ ! -f "$FENGCHIPATCH" ]]; then
+          echo "::error::Patch '${FENGCHIPATCH}' Not Found, Device may Not be Supported Yet"
+          exit 12
+        fi
+
+        # Resolve Absolute Paths Before Changing Directory
+        FENGCHIPATCH=$(realpath "$FENGCHIPATCH")
         REJECTCHECKER=$(realpath "$REJECTCHECKER")
-        cd "$COMMONKERNELFOLDER"
 
-        # Branch Names are Lowercase
-        CPU="${CPU,,}"
-        
-        # Backup Manifests Share the Patch of the Main Manifest
-        CFILE="${FILE//_bak/}"
+        echo "└─ 🚀 Fengchi Patch Stage"
+        echo "└─ 📂 Target CPU    : ${CPU}"
+        echo "└─ 📄 Fengchi Patch : ${FENGCHIPATCH}"
+        cd "$COMMONKERNELFOLDER"
 
         # Skip Sources that Already Ship the Hmbird Scheduler
         for p in ./kernel/sched/hmbird* ./vendor/oplus/kernel/cpu/sched_ext/hmbird*; do
@@ -159,48 +157,12 @@ runs:
 
         done
 
-        # Download Outside the Kernel Tree and Always Clean Up on Exit
-        WORKTEMP=$(mktemp -d "${RUNNERTEMP}/hmbird.XXXXXX")
+        # Keep the Converted Patch Outside the Kernel Tree and Always Clean Up on Exit
+        WORKTEMP=$(mktemp -d)
         trap 'rm -rf "$WORKTEMP"' EXIT
-        REPOURL="https://github.com/AndreiMikh/Kernel-Hmbird-Patch.git"
-
-        # Exit Code 2 Means the Branch is Missing; Other Failures are Network Errors
-        lsstatus=0
-        git ls-remote --exit-code --heads "$REPOURL" "refs/heads/${CPU}" >/dev/null || lsstatus=$?
-        if [[ "$lsstatus" -eq 2 ]]; then
-          echo "::error::CPU Branch '${CPU}' Does Not Exist, Device may Not be Supported Yet"
-          exit 11
-        fi
-
-        [[ "$lsstatus" -eq 0 ]] || die "Cannot Reach the Hmbird Patch Repository"
-
-        # Retry the Clone to Survive Short Network Problems
-        echo "└─ 📥 Cloning Hmbird Patch Repository..."
-        for ATTEMPT in 1 2 3; do
-          rm -rf "$WORKTEMP/repo"
-          git clone --depth=1 -b "$CPU" "$REPOURL" "$WORKTEMP/repo" && break
-          [[ "$ATTEMPT" -lt 3 ]] || die "Failed to Clone the Hmbird Patch Repository"
-          sleep 5
-
-        done
-
-        # Switch to the Pinned Commit When One is Supplied
-        if [[ -n "$PATCHCOMMIT" ]]; then
-          git -C "$WORKTEMP/repo" fetch --depth=1 origin "$PATCHCOMMIT"
-          git -C "$WORKTEMP/repo" checkout --detach "$PATCHCOMMIT"
-        fi
-
-        # Record the Exact Patch Revision for Reproducing the Build
-        echo "└─ 📌 Patch Commit : $(git -C "$WORKTEMP/repo" rev-parse HEAD)"
-
-        FENGCHIPATCH="fengchi_${CFILE}.patch"
-        if [[ ! -f "$WORKTEMP/repo/$FENGCHIPATCH" ]]; then
-          echo "::error::Patch '${FENGCHIPATCH}' Not Found, Device may Not be Supported Yet"
-          exit 12
-        fi
 
         # Convert Windows Line Endings Without Needing DOS2UNIX
-        sed 's/\r$//' "$WORKTEMP/repo/$FENGCHIPATCH" > "$WORKTEMP/fengchi.patch"
+        sed 's/\r$//' "$FENGCHIPATCH" > "$WORKTEMP/fengchi.patch"
         PATCHFILE="$WORKTEMP/fengchi.patch"
 
         if patch -p1 -R --force --dry-run -F3 < "$PATCHFILE" >/dev/null 2>&1; then
