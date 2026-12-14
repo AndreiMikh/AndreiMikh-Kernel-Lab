@@ -49,23 +49,23 @@ inputs:
     description: SuSFS Revision
     required: false
     default: ""
-  # Pass 'rootsourcefallback' Output of Root Source Resolver
+  # Pass 'ROOTSOURCEFALLBACK' Output of Root Source Resolver
   ROOTSOURCEFALLBACK:
     description: True When the SukiSU-Nova-Main Fallback Source is in Use
     required: false
     default: "false"
-  # Pass 'rootsourcebranch' Output of Root Source Resolver
+  # Pass 'ROOTSOURCEBRANCH' Output of Root Source Resolver
   ROOTSOURCEBRANCH:
     description: Effective Root Source Branch (Fallback Branch When Fallback is Active)
     required: false
     default: ""
-  # Pass 'rootsourceprimaryrepo' Output of Root Source Resolver
+  # Pass 'ROOTSOURCEPRIMARYREPO' Output of Root Source Resolver
   ROOTSOURCEPRIMARYREPO:
     description: Primary Source Repository Replaced by the Fallback (Used to Redirect Clones)
     required: false
     default: ""
 # Expose Root Engine Metadata to Calling Workflow
-# Values are Written to $GITHUB_OUTPUT at the End of Step Below
+# Values are Written to Output at the End of Step Below
 outputs:
   ksuversion:
     description: Configured Root Engine Version
@@ -102,6 +102,8 @@ runs:
         ROOTSOURCEPRIMARYREPO: ${{ inputs.ROOTSOURCEPRIMARYREPO }}
         # Directory Holding SuSFS Patch Files (Caller Environment)
         PATCHDIR: ${{ env.PATCHDIR }}
+        # Temporary Working Directory Provided by the Runner
+        WORKTEMP: ${{ runner.temp }}
         # Never Block a Clone Waiting For Credentials
         # (Fails Fast Instead of Hanging the Runner on a Login Prompt)
         GIT_TERMINAL_PROMPT: "0"
@@ -115,14 +117,14 @@ runs:
         # Return Success When Repository is a Full URL (Self-Hosted)
         isselfhosted() { [[ "${1:-}" =~ ^https?://. ]]; }
         
-        # Convert a Repository URL Into its Raw Web Base (Used For Raw File Downloads)
+        # Convert a Repository URL into its Raw Web Base (Used For Raw File Downloads)
         # Strips Trailing Slash and 'Git' Suffix, so Both Forms Give Same Base
         giteaweb() {
           local url="${1%/}"
           echo "${url%.git}"
         }
 
-        # Convert Either Repository Format Into a Cloneable Git URL
+        # Convert Either Repository Format into a Cloneable Git URL
         repourl() {
           if isselfhosted "$1"; then
             echo "$(giteaweb "$1").git"
@@ -139,14 +141,16 @@ runs:
         # Only Way to Change its Behavior Without Editing it is to Put a Wrapper
         # Named 'Git' Earlier in Path
         # Source Fallback : When Environment Variables REMAPFROM / REMAPTO / REMAPBRANCH
-        # are Set For the Setup Script, the Shim Also Rewrites the Clone Arguments
+        # Set For the Setup Script, the Shim Also Rewrites the Clone Arguments
+        # Web Page Clone URLs ('<Repository> /SRC / Branch / <Name>') are Not Git Repositories
+        # Shim Always Turns them Back into the Repository URL
         #   REMAPFROM   : Repository URL that Failed (Primary Server)
         #   REMAPTO     : Repository URL to Clone Instead (GitHub Fallback)
-        #   REMAPBRANCH : Branch to Use Instead of the One Requested ('-B' / '--Branch')
-        # Without Those Variables the Shim Behaves Exactly as Before
+        #   REMAPBRANCH : Branch to Use Instead of the One Requested ('<B>' / '<Branch>')
+        # Without those Variables the Shim Behaves Exactly as Before
         # Prints Shim Directory so Caller can Prepend it to Path
         makegitshim() {
-          local shimdir="${RUNNER_TEMP:-/tmp}/gitshim"
+          local shimdir="${WORKTEMP:-/tmp}/gitshim"
           local realgit
           
           # Resolve Real Git Binary Before Path is Modified (Avoids Recursion)
@@ -166,6 +170,9 @@ runs:
             '  prev=""' \
             '  for arg in "$@"; do' \
             '    orig="$arg"' \
+            '    if [[ "$arg" == http*://*/src/branch/* ]]; then' \
+            '      arg="${arg%%/src/branch/*}.git"' \
+            '    fi' \
             '    if [[ -n "${REMAPFROM:-}" && "${arg%.git}" == "${REMAPFROM%.git}" ]]; then' \
             '      arg="$REMAPTO"' \
             '    elif [[ -n "${REMAPBRANCH:-}" && ( "$prev" == "-b" || "$prev" == "--branch" ) ]]; then' \
@@ -242,7 +249,7 @@ runs:
           # '${3-}' Allows an Intentionally Empty Argument Without Tripping
           local argument="${3-}"
           local commit="${4:-}"
-          local sourcedir="${RUNNER_TEMP:-/tmp}/RootSource-${ROOTENGINE:-Unknown}"
+          local sourcedir="${WORKTEMP:-/tmp}/RootSource-${ROOTENGINE:-Unknown}"
           local setupscript="$sourcedir/setup.sh"
           local shimdir
           
@@ -261,7 +268,7 @@ runs:
           echo "└─ [Info] 📌 Setup Argument   : ${argument:-None}"
           echo "└─ [Info] 🔖 Setup Commit     : $commit"
           
-          # Fallback Active : Setup Script Must Clone From the Fallback Repository
+          # Fallback Active : Setup Script must Clone From the Fallback Repository
           # Instead Failed Primary Server, Whatever URL the Script has Written Inside it
           if [[ "$ROOTSOURCEFALLBACK" == "true" && -n "${ROOTSOURCEPRIMARYREPO:-}" ]]; then
             remapfrom="$(giteaweb "$ROOTSOURCEPRIMARYREPO")"
@@ -304,8 +311,18 @@ runs:
 
           # Execute Setup Script with Fast (Blobless) Cloning Enabled
           # Path is Overridden For Single Command Only, Not Globally
-          # Remap Variables Reach the Shim Through Same Single-Command Environment
+          # Re-Map Variables Reach the Shim Through Same Single-Command Environment
           shimdir="$(makegitshim)"
+          # SukiSU-Nova-Builtin : Setup Script Carries a Broken Clone URL, so Clone
+          # Source Here First (Setup Script then Reuses Existing Root Source Directory)
+          if [[ "$ROOTBRANCHSOURCE" == "SukiSU-Nova-Builtin" && ! -d KernelSU ]]; then
+            echo "└─ [Info] 📥 Pre-Cloning Builtin Source : $(repourl "$repo")"
+            git clone --filter=blob:none "$(repourl "$repo")" KernelSU || {
+              echo "└─ [Warn] ⚠️ Failed to Clone Builtin Source"
+              return 1
+            }
+          fi
+
           echo "└─ [Info] 🚀 Executing Setup Script (Blobless Clone)..."
           if [[ -n "$argument" ]]; then
             REMAPFROM="$remapfrom" REMAPTO="$remapto" REMAPBRANCH="$remapbranch" \
@@ -386,7 +403,7 @@ runs:
           # Remove Untracked and Ignored Files so Nothing From Branch Tip Lingers
           git -C "$dir" clean -fdxq
           
-          # Reject Commit if Checked Out SHA does Not Match
+          # Reject Commit if Checked Out SHA Does Not Match
           # (Compared Lowercase so Upper / Lower Case SHAs are Treated Equally)
           actual="$(git -C "$dir" rev-parse HEAD)"
           if [[ "${actual,,}" != "${commit,,}" ]]; then
@@ -428,8 +445,8 @@ runs:
 
         # Update Fallback Version in Kernel / Kernel Build When Present
         # Fallback is Used by Kbuild When Git History Cannot be Counted
-        # (In a Shallow Clone), so Builds Still Reports Right Version
-        # Must Run From Inside Engine Source Directory (Relative Path)
+        # (Shallow Clone) Builds Still Reports Right Version
+        # Should Run From Inside Engine Source Directory (Relative Path)
         configureksuversionfallback() {
           if [[ -f kernel/Kbuild ]] &&
              grep -q '^KSU_VERSION_FALLBACK := ' kernel/Kbuild; then
@@ -514,7 +531,7 @@ runs:
           fi
 
           # Apply Optional Hook Mode Replacement
-          # Missing or Mismatched Patch is Non-Fatal, Only Skipped
+          # Missing or Mis-Matched Patch is Non-Fatal, Only Skipped
           if [[ ! -f "$OVERWRITEHOOK" ]]; then
             echo "└─ [Warn] ⚠️ Hook Mode Patch Not Found : $OVERWRITEHOOK"
             echo "└─ [Info] ℹ️ Skipping Hook Mode Replacement"
@@ -542,43 +559,6 @@ runs:
           echo "└─ [Info] 🎉 Additional SuSFS Integration Completed Successfully"
         }
 
-        # Apply SukiSU-Nova Main Build Fix (Undeclared 'KSU STOP INPUT HOOK RUNTIME')
-        # Runs After SuSFS Integration so Context Lines Match Final Source
-        # Missing or Mismatched Patch is Non-Fatal, Only Skipped
-        applysukisufix() {
-          # Skip Fix For Other Source Branches
-          if [[ "$ROOTBRANCHSOURCE" != "SukiSU-Nova-Main" ]]; then
-            echo "└─ [Info] ⏭️ SukiSU-Nova Main Build Fix Not Required"
-            return 0
-          fi
-
-          local FIXPATCH="${PATCHDIR}/SuSFS/SukiSU-Main-KSU-Fix.patch"
-
-          # Verify Build Fix Patch
-          if [[ ! -f "$FIXPATCH" ]]; then
-            echo "└─ [Warn] ⚠️ Build Fix Patch Not Found : $FIXPATCH"
-            echo "└─ [Info] ℹ️ Skipping SukiSU-Nova Main Build Fix"
-            return 0
-          fi
-
-          echo "└─ [Info] 🔧 Applying SukiSU-Nova Main Build Fix..."
-          # Dry Run First : Applies Cleanly -> Apply For Real
-          if patch --dry-run --forward -p1 < "$FIXPATCH" >/dev/null 2>&1; then
-            if patch --forward -p1 < "$FIXPATCH"; then
-              echo "└─ [Info] 📌 SukiSU-Nova Main Build Fix Applied Successfully"
-            else
-              echo "└─ [Warn] ⚠️ SukiSU-Nova Main Build Fix Failed"
-            fi
-
-          # Reverse Dry Run Succeeds -> Patch is Already Present (Idempotent Re-Run)
-          elif patch --dry-run --reverse -p1 < "$FIXPATCH" >/dev/null 2>&1; then
-            echo "└─ [Info] 📌 SukiSU-Nova Main Build Fix Already Applied"
-          else
-            echo "└─ [Warn] ⚠️ Build Fix Patch does Not Match Source"
-            echo "└─ [Info] ℹ️ Skipping SukiSU-Nova Main Build Fix"
-          fi
-        }
-
         # Section 7 : Engine-Specific Setup
         # Execute Setup and Configuration Steps For Selected Engine
         case "$ROOTENGINE" in
@@ -600,29 +580,50 @@ runs:
             
             # Apply Additional SuSFS Integration For SukiSU-Nova Main Branch
             applysukisususfs
-
-            # Apply SukiSU-Nova Main Build Fix
-            applysukisufix
             
             # Locate Makefile or Kbuild Containing Kernel Full Version
             # First Match Wins, Search Order : Kernel / Files Before Root Files
+            # (Built-in can Use '=' / '?=' or Keep it in Another Build File, so Every
+            #  Build File Under 'Kernel' is Searched Last)
             KVERSIONFILE=""
-            for file in kernel/Makefile kernel/Kbuild Makefile Kbuild; do
+            mapfile -t BUILDFILES < <(
+              find kernel -type f \( -name Makefile -o -name Kbuild -o -name '*.mk' \) 2>/dev/null | sort
+            )
+            for file in kernel/Makefile kernel/Kbuild Makefile Kbuild "${BUILDFILES[@]}"; do
               if [[ -f "$file" ]] &&
-                 grep -qE '^[[:space:]]*KSU_VERSION_FULL[[:space:]]*:=' "$file"; then
+                 grep -qE '^[[:space:]]*(override[[:space:]]+)?KSU_VERSION_FULL[[:space:]]*[:?]*=' "$file"; then
                 KVERSIONFILE="$file"
                 break
               fi
 
             done
 
+            # No Variable Assignment : Look For the Compiler Flag Itself
+            KFLAGFILE=""
+            if [[ -z "$KVERSIONFILE" ]]; then
+              for file in kernel/Makefile kernel/Kbuild Makefile Kbuild "${BUILDFILES[@]}"; do
+                if [[ -f "$file" ]] && grep -q -e '-DKSU_VERSION_FULL=' "$file"; then
+                  KFLAGFILE="$file"
+                  break
+                fi
+
+              done
+            fi
+
             # Apply Custom SukiSU-Nova Kernel Full Version
             if [[ -n "$KVERSIONFILE" ]]; then
               # Use Resolved Manager Tag and Custom 'Crimson' Branding
               sed -i -E \
-                "s|^[[:space:]]*KSU_VERSION_FULL[[:space:]]*:=.*|KSU_VERSION_FULL := Crimson-${MANAGERTAG}|" \
+                "s|^[[:space:]]*(override[[:space:]]+)?KSU_VERSION_FULL[[:space:]]*[:?]*=.*|KSU_VERSION_FULL := Crimson-${MANAGERTAG}|" \
                 "$KVERSIONFILE"
               echo "└─ [Info] 📌 Modified File       : $KVERSIONFILE"
+              echo "└─ [Info] 📌 Kernel Full Version : Crimson-${MANAGERTAG}"
+            elif [[ -n "$KFLAGFILE" ]]; then
+              # Replace the Quoted Value Passed to the Compiler
+              sed -i -E \
+                's|-DKSU_VERSION_FULL=\\"[^"]*"|-DKSU_VERSION_FULL=\\"Crimson-'"${MANAGERTAG}"'\\"|g' \
+                "$KFLAGFILE"
+              echo "└─ [Info] 📌 Modified File       : $KFLAGFILE"
               echo "└─ [Info] 📌 Kernel Full Version : Crimson-${MANAGERTAG}"
             else
               # Warn if Full Version Definition Cannot be Located
@@ -631,7 +632,18 @@ runs:
               echo "└─ [Info] 📂 Current Directory : $PWD"
               
               # Display Existing Definitions to Help Diagnose Missing Entry
-              grep -n 'KSU_VERSION_FULL' Makefile Kbuild kernel/Makefile kernel/Kbuild 2>/dev/null || true
+              grep -rnE 'VERSION_FULL|KSU_VERSION[A-Z_]*[[:space:]]*[:?+]?=' kernel Makefile Kbuild 2>/dev/null || true
+            fi
+
+            # SukiSU-Nova-Builtin : Last Compiler Flags Win, so Version and Full Version
+            # Stay Correct Even Though Git History Here Belongs to 'Builtin'
+            if [[ "$ROOTBRANCHSOURCE" == "SukiSU-Nova-Builtin" ]]; then
+              printf '\n%s\n%s\n' \
+                "CFLAGS_core/init.o += -UKSU_VERSION -DKSU_VERSION=${KSUVERSION}" \
+                "CFLAGS_core/init.o += -UKSU_VERSION_FULL -DKSU_VERSION_FULL=\\\"Crimson-${MANAGERTAG}\\\"" \
+                >> kernel/Kbuild
+              echo "└─ [Info] 📌 Built-in Version      : $KSUVERSION"
+              echo "└─ [Info] 📌 Built-in Full Version : Crimson-${MANAGERTAG}"
             fi
 
             # Export Version Metadata and Configure Fallback Version
@@ -737,7 +749,7 @@ runs:
         esac
 
         # Section 8 : Outputs and Final Summary
-        # Publish Resolved Version and Manager Tag as Composite Outputs
+        # Publish Re-Solved Version and Manager Tag as Composite Outputs
         # (Read by 'Outputs:' Block at Top of File)
         {
           echo "ksuversion=$KSUVERSION"
@@ -757,4 +769,3 @@ runs:
         echo "└─ [Info] 📁 Setup Argument    : ${BRANCHPATH:-None}"
         echo "└─ [Info] 🔄 Source Fallback   : $ROOTSOURCEFALLBACK"
         echo "------------------------------"
-        
