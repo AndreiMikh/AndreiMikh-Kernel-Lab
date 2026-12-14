@@ -179,7 +179,7 @@ index 05888d7..208e7f0 100644
 +
  # Keep a new line here!! Because someone may append config
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2d..e2b1d52 100644
+index 5941f2d..b4b93d3 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -6,6 +6,7 @@
@@ -284,7 +284,7 @@ index 5941f2d..e2b1d52 100644
      if (allow_shell) {
          pr_alert("shell is allowed at init!");
      }
-@@ -161,89 +125,49 @@ int __init kernelsu_init(void)
+@@ -161,89 +125,50 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -302,7 +302,7 @@ index 5941f2d..e2b1d52 100644
 -    ksu_shell_su_adb_only_init();
  
      ksu_supercalls_init();
--    ksu_app_profile_init();
+     ksu_app_profile_init();
      ksu_extension_init();
      ksu_extension_register_all();
  
@@ -392,7 +392,7 @@ index 5941f2d..e2b1d52 100644
  
      // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
      synchronize_rcu();
-@@ -258,7 +182,6 @@ void __exit kernelsu_exit(void)
+@@ -258,7 +183,6 @@ void __exit kernelsu_exit(void)
      ksu_shell_su_adb_only_exit();
      ksu_avc_spoof_exit();
      ksu_selinux_hide_exit();
@@ -2620,7 +2620,7 @@ index 5e2cfe1..f2f1f3f 100644
 +#endif
 \ No newline at end of file
 diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
-index e2a816a..2864113 100644
+index e2a816a..8cdf6e2 100644
 --- a/kernel/hook/setuid_hook.c
 +++ b/kernel/hook/setuid_hook.c
 @@ -11,6 +11,8 @@
@@ -2632,7 +2632,7 @@ index e2a816a..2864113 100644
  
  #include "policy/allowlist.h"
  #include "hook/setuid_hook.h"
-@@ -18,39 +20,137 @@
+@@ -18,39 +20,148 @@
  #include "manager/manager_identity.h"
  #include "infra/seccomp_cache.h"
  #include "supercall/supercall.h"
@@ -2643,7 +2643,6 @@ index e2a816a..2864113 100644
 -int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
 +extern u32 susfs_zygote_sid;
 +extern u32 susfs_zygote_next_sid;
-+extern void disable_seccomp(void);
 +extern struct work_struct susfs_extra_works;
 +
 +static inline void ksu_handle_extra_susfs_work(void)
@@ -2654,7 +2653,8 @@ index e2a816a..2864113 100644
 +
 +    schedule_work(&susfs_extra_works);
 +}
-+
+ 
+-    if (unlikely(is_uid_manager(new_uid))) {
 +static int handle_zygote_setresuid(uid_t ruid) {
 +    // Check if spawned process is isolated service first, and force to do umount if so
 +    if (is_isolated_process(ruid)) {
@@ -2668,7 +2668,10 @@ index e2a816a..2864113 100644
 +    //   ksu manager.
 +    // - Disable seccomp restriction for KSU manager since running with "su" will disable seccomp anyway
 +    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
-+        disable_seccomp();
+         spin_lock_irq(&current->sighand->siglock);
+         ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+-        ksu_set_task_tracepoint_flag(current);
+         spin_unlock_irq(&current->sighand->siglock);
 +        pr_info("install fd for manager: %d\n", ruid);
 +        ksu_install_fd();
 +        return 0;
@@ -2682,9 +2685,13 @@ index e2a816a..2864113 100644
 +        goto do_umount;
 +    }
 +
-+    // Disable seccomp restriction for root allowed apps since running with "su" will disable seccomp anyway
++    // Keep __NR_reboot allowed through seccomp for root-allowed apps (Nova behavior)
 +    if (ksu_is_allow_uid_for_current(ruid)) {
-+        disable_seccomp();
++        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
++            spin_lock_irq(&current->sighand->siglock);
++            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
++            spin_unlock_irq(&current->sighand->siglock);
++        }
 +        return 0;
 +    }
 +
@@ -2703,12 +2710,7 @@ index e2a816a..2864113 100644
 +
 +    return 0;
 +}
- 
--    if (unlikely(is_uid_manager(new_uid))) {
--        spin_lock_irq(&current->sighand->siglock);
--        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
--        ksu_set_task_tracepoint_flag(current);
--        spin_unlock_irq(&current->sighand->siglock);
++
 +static int handle_zygote_next_setresuid(uid_t ruid) {
 +    // Check if spawned process is isolated service first, and force to do umount if so
 +    if (is_isolated_process(ruid)) {
@@ -2723,21 +2725,15 @@ index e2a816a..2864113 100644
 +    //   ksu manager.
 +    // - Disable seccomp restriction for KSU manager since running with "su" will disable seccomp anyway
 +    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
-+        disable_seccomp();
++        spin_lock_irq(&current->sighand->siglock);
++        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
++        spin_unlock_irq(&current->sighand->siglock);
 +        pr_info("install fd for manager: %d\n", ruid);
          ksu_install_fd();
          return 0;
      }
  
 -    if (ksu_is_allow_uid_for_current(new_uid)) {
--        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
--            spin_lock_irq(&current->sighand->siglock);
--            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
--            spin_unlock_irq(&current->sighand->siglock);
--        }
--        ksu_set_task_tracepoint_flag(current);
--    } else {
--        ksu_clear_task_tracepoint_flag_if_needed(current);
 +    // - Check if spawned process is normal user app and needs to be umounted
 +    // - Now app_profile for webview_zygote is available in KernelSU manager
 +    if (likely(is_appuid(ruid) && ksu_uid_should_umount(ruid))) {
@@ -2747,9 +2743,16 @@ index e2a816a..2864113 100644
 +        goto do_susfs_work;
 +    }
 +
-+    // Disable seccomp restriction for root allowed apps since running with "su" will disable seccomp anyway
++    // Keep __NR_reboot allowed through seccomp for root-allowed apps (Nova behavior)
 +    if (ksu_is_allow_uid_for_current(ruid)) {
-+        disable_seccomp();
+         if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
+             spin_lock_irq(&current->sighand->siglock);
+             ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+             spin_unlock_irq(&current->sighand->siglock);
+         }
+-        ksu_set_task_tracepoint_flag(current);
+-    } else {
+-        ksu_clear_task_tracepoint_flag_if_needed(current);
 +        return 0;
 +    }
 +
@@ -2928,17 +2931,10 @@ index 0aa3c5f..5f81fe2 100644
      return !__ksu_is_allow_uid(uid);
  #else
 diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
-index 01f13a2..11fdbc5 100644
+index 01f13a2..2ad8868 100644
 --- a/kernel/policy/app_profile.c
 +++ b/kernel/policy/app_profile.c
-@@ -1,6 +1,3 @@
--#include "hook/patch_memory.h"
--#include "infra/symbol_resolver.h"
--#include "linux/kallsyms.h"
- #include <linux/capability.h>
- #include <linux/cred.h>
- #include <linux/sched.h>
-@@ -19,7 +16,6 @@
+@@ -19,7 +19,6 @@
  #include "klog.h" // IWYU pragma: keep
  #include "selinux/selinux.h"
  #include "infra/su_mount_ns.h"
@@ -2946,44 +2942,7 @@ index 01f13a2..11fdbc5 100644
  
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
  static struct group_info root_groups = { .usage = REFCOUNT_INIT(2) };
-@@ -68,18 +64,7 @@ void setup_groups(struct root_profile *profile, struct cred *cred)
- 
- void seccomp_filter_release(struct task_struct *tsk);
- 
--// https://cs.android.com/android/_/android/kernel/common/+/5346453405bf12d7ed6003f45dd47b71744fe1be
--// Some 15-6.6 kernel have this backport while others don't have, e.g. Pixel 10
--// See also:
--// https://github.com/tiann/KernelSU/issues/3629
--#define NEED_BACKPORT_COMPAT                                                                                           \
--    LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
--
--#if NEED_BACKPORT_COMPAT
--static bool has_call_to_spin_lock = false;
--#endif
--
--static void disable_seccomp(void)
-+void disable_seccomp(void)
- {
-     struct task_struct *fake;
- 
-@@ -106,15 +91,9 @@ static void disable_seccomp(void)
-     atomic_set(&current->seccomp.filter_count, 0);
-     spin_unlock_irq(&current->sighand->siglock);
- 
--#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
-+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-     // https://github.com/torvalds/linux/commit/bfafe5efa9754ebc991750da0bcca2a6694f3ed3#diff-45eb79a57536d8eccfc1436932f093eb5c0b60d9361c39edb46581ad313e8987R576-R577
-     fake->flags |= PF_EXITING;
--#elif NEED_BACKPORT_COMPAT
--    if (has_call_to_spin_lock) {
--        fake->flags |= PF_EXITING;
--    } else {
--        fake->sighand = NULL;
--    }
- #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
-     // https://github.com/torvalds/linux/commit/0d8315dddd2899f519fe1ca3d4d5cdaf44ea421e#diff-45eb79a57536d8eccfc1436932f093eb5c0b60d9361c39edb46581ad313e8987R556-R558
-     fake->sighand = NULL;
-@@ -128,8 +107,6 @@ int escape_with_root_profile(void)
+@@ -128,8 +127,6 @@ int escape_with_root_profile(void)
  {
      int ret = 0;
      struct cred *cred;
@@ -2992,7 +2951,7 @@ index 01f13a2..11fdbc5 100644
      struct root_profile *profile = NULL;
      struct user_struct *new_user;
  
-@@ -139,11 +116,6 @@ int escape_with_root_profile(void)
+@@ -139,11 +136,6 @@ int escape_with_root_profile(void)
          return -ENOMEM;
      }
  
@@ -3004,7 +2963,7 @@ index 01f13a2..11fdbc5 100644
      if (test_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT)) {
          pr_warn("TIF_KSU_DISABLE_ESCAPE_WITH_ROOT found, don't escape!\n");
          goto out_abort_creds;
-@@ -193,7 +165,11 @@ int escape_with_root_profile(void)
+@@ -193,7 +185,11 @@ int escape_with_root_profile(void)
      }
  #endif
  
@@ -3017,15 +2976,7 @@ index 01f13a2..11fdbc5 100644
      memcpy(&cred->cap_permitted, &profile->capabilities.effective, sizeof(cred->cap_permitted));
      memcpy(&cred->cap_bset, &profile->capabilities.effective, sizeof(cred->cap_bset));
      if (profile->uid != 0) {
-@@ -206,16 +182,13 @@ int escape_with_root_profile(void)
- 
-     commit_creds(cred);
- 
--    disable_seccomp();
-+    if (likely(test_thread_flag(TIF_SECCOMP)))
-+        disable_seccomp();
- 
-     if (profile->flags & FLAG_KSU_NO_NEW_PRIVS) {
+@@ -212,10 +208,6 @@ int escape_with_root_profile(void)
          set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
      }
  
@@ -3036,7 +2987,7 @@ index 01f13a2..11fdbc5 100644
      setup_mount_ns(profile->namespaces);
      ksu_put_root_profile(profile);
      return 0;
-@@ -227,31 +200,16 @@ out_abort_creds:
+@@ -227,16 +219,18 @@ out_abort_creds:
      return ret;
  }
  
@@ -3052,46 +3003,23 @@ index 01f13a2..11fdbc5 100644
  
      setup_selinux(KERNEL_SU_CONTEXT, cred);
      commit_creds(cred);
--}
- 
--void __init ksu_app_profile_init(void)
--{
--#if NEED_BACKPORT_COMPAT
--    unsigned long size = 0;
--    int ret;
--    void *raw_spin_lock_irq_sym = find_kernel_symbol_exact("_raw_spin_lock_irq");
--    void *seccomp_filter_release_sym = find_kernel_symbol_exact("seccomp_filter_release");
--    ret = kallsyms_lookup_size_offset(seccomp_filter_release_sym, &size, NULL);
--    if (!ret || !size) {
--        pr_err("failed to get size of seccomp_filter_release: %d, use 128\n", ret);
--        size = 128;
--    }
--    has_call_to_spin_lock = scan_call_to(seccomp_filter_release_sym, size, raw_spin_lock_irq_sym) != NULL;
--    pr_info("seccomp_filter_release has_call_to_spin_lock = %d\n", has_call_to_spin_lock);
--#endif
++
 +    return 0;
  }
+ 
+ void __init ksu_app_profile_init(void)
 diff --git a/kernel/policy/app_profile.h b/kernel/policy/app_profile.h
-index 4776099..93c930f 100644
+index 4776099..63f7f94 100644
 --- a/kernel/policy/app_profile.h
 +++ b/kernel/policy/app_profile.h
-@@ -2,16 +2,13 @@
- #define __KSU_H_APP_PROFILE
- 
- #include "uapi/app_profile.h"
--#include "linux/init.h"
- 
- #define TIF_KSU_DISABLE_ESCAPE_WITH_ROOT 63
- 
+@@ -9,7 +9,7 @@
  // Escalate current process to root with the appropriate profile
  int escape_with_root_profile(void);
  
 -void escape_to_root_for_init(void);
--
--void __init ksu_app_profile_init(void);
 +int escape_to_root_for_init(void);
  
- void escape_to_root_for_cmd_su(uid_t target_uid, pid_t target_pid);
+ void __init ksu_app_profile_init(void);
  
 diff --git a/kernel/policy/feature.h b/kernel/policy/feature.h
 index e393607..50d1891 100644
