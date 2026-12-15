@@ -1,17 +1,20 @@
 # Telegram Push
 # Composite Action Used by the Telegram Job of the Main Workflow
-# Flow : Resolve the Source Run -> Draw the Info Card -> Send the Card -> Send Every Package as a Double Zip
+# Flow : Resolve the Source Run -> Draw the Info Card -> Send the Card -> Send Every Package as a Double Zip -> Add the Download Buttons to the Card
 # Notes :
 #   - Only Artifacts Named 'Package-1+*' are Considered, Everything Else is Ignored
 #   - Card Copies the Native Telegram Table Look (Bordered Tables, Rounded Pills, Soft Green and Red States)
 #   - Card Starts with a Centered Title with the Device Name (Example 1+13, 1+12)
-#   - Card Buttons are Build Run and Repository Only, Artifact Links Need a GitHub Sign in so they Were Removed
+#   - Card Buttons are Build Run, Download Artifact and Repository
+#   - Download Artifact Opens the Package File Message Inside Telegram (t.me Link), so there is No 'Open Link' Prompt and No GitHub Sign in
+#       Telegram Always Asks 'Open Link' For External Websites and a Bot Cannot Turn that Off, a t.me Link is the Only Link that Opens Instantly
+#       The Button is Added to the Card After the Packages are Sent, Because the Link Needs the Message ID of the Package File
 #   - Every 'Package-1+*' Artifact of the Source Run is Listed on the Card
 #   - Every Package is Sent to Telegram as a Double Zip Right After the Card
 #       Outer Zip : Named After the Device (Example 1+13.zip, 1+13S.zip), Telegram Only Touches this Name
 #       Inner Zip : AnyKernel3 Zip with its Exact Original Name (Example 6.6.118-*), Never Renamed
 #   - Artifact Download of GitHub is Already a Zip that Holds the AnyKernel3 Zip, so it Only Needs the Outer Rename
-#   - Caption Shows the Exact Inner File Name in a Tap to Copy Format
+#   - Caption Shows the Artifact Name in a Tap to Copy Format (Example Package-1+13-SukiSU-Nova-Main(35192))
 #   - Bot API Upload Limit is 50 MB, a Bigger Package is Skipped and Telegram Gets a Short Note Instead
 #   - Composite Actions Cannot Read the Secrets or Needs Contexts, so the Caller Passes Everything in Through Inputs
 #   - Both Steps Run on the Same Runner, so Temporary Files Written by the First Step are Readable by the Second
@@ -230,7 +233,7 @@ runs:
         echo "sourcerun=$SOURCERUN" >> "$GITHUB_OUTPUT"
 
     # Step 2 : Draw the Card and Send Everything
-    # Render the Info Card, Send it with the Link Buttons, then Send Every Package as a Double Zip
+    # Render the Info Card, Send it with the Link Buttons, Send Every Package as a Double Zip, then Add the Download Buttons
     - name: ✈️ Send to Telegram
       shell: bash
       # Values Go Through Environment, Never Directly into the Script
@@ -497,7 +500,7 @@ runs:
 
         # Build the Inline Link Buttons (JQ Escapes Everything Safely)
         # (Order : Build Run, Repository)
-        # (Artifact Links are Not Used Because GitHub Asks For a Sign in, the Packages are Sent as Files Instead)
+        # (Download Artifact Buttons are Added Later, Once the Package Files have Message IDs to Link to)
         MARKUP="$(jq -nc \
           --arg run "${RUNURL}/${SOURCERUN}" \
           --arg repo "$REPOURL" \
@@ -523,11 +526,25 @@ runs:
           exit 1
         fi
 
+        # Remember the Card Message ID (Needed Later to Add the Download Buttons)
+        CARDID="$(jq -r '.result.message_id' "$PHOTORESP")"
+
         echo "└─ 🎉 Info Card Sent to Telegram"
 
+        # Base of the t.me Links Pointing at the Package Files Inside Telegram
+        # (Telegram Links Open Instantly Inside Telegram, Without the 'Open Link' Prompt)
+        if [[ "$CHATID" == @* ]]; then
+          LINKBASE="https://t.me/${CHATID#@}"
+        else
+          LINKBASE="https://t.me/c/${CHATID#-100}"
+        fi
+
+        # Download Buttons Collected While Sending the Packages ('Label|Link')
+        declare -a DOWNLOADS=()
+
         # Send Every Package as a Double Zip
-        # Outer Zip : Named After the Device (Example 1+13.zip, 1+13S.zip), Telegram Only Cleans this Name
-        # Inner Zip : AnyKernel3 Zip with its Exact Original Name (Example 6.6.118-*), Untouched
+        # Outer Zip : Named After the Device '(Example <Device>.zip)', Telegram Only Cleans this Name
+        # Inner Zip : AnyKernel3 Zip with its Exact Original Name '(Example <KMI>-*)', Untouched
         # (Artifact Download of GitHub is Already a Zip Holding the AnyKernel3 Zip, so it Only Needs a New Outer Name)
         DOCRESP="/tmp/telegram-document.json"
 
@@ -578,13 +595,9 @@ runs:
           echo "└─ [Info] 🗜️ Inside ${UPLOADNAME}.zip :"
           unzip -Z1 "$OUTER" < /dev/null
 
-          # Caption : Exact Inner File Name in Tap to Copy Format (HTML Escaped, Folders Ignored, Max 5 Lines)
-          INNER="$(unzip -Z1 "$OUTER" < /dev/null | grep -v '/$' | head -n 5 || true)"
-          if [ -z "$INNER" ]; then
-            INNER="$NAME"
-          fi
-
-          CAPTION="$(printf '%s\n' "$INNER" \
+          # Caption : Artifact Name in Tap to Copy Format (HTML Escaped)
+          # (Example 'Package-<Device>-<Root Solution>(<Version>*)')
+          CAPTION="$(printf '%s' "$NAME" \
             | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
                   -e 's/^/<code>/' -e 's/$/<\/code>/')"
 
@@ -606,11 +619,42 @@ runs:
             exit 1
           fi
 
+          # Remember the Link of the Package File Message (Topic ID and Message ID Make a Valid Forum Message Link)
+          DOCID="$(jq -r '.result.message_id' "$DOCRESP")"
+          DOWNLOADS+=("${DEVICE}|${LINKBASE}/${TOPICID}/${DOCID}")
+
           # Free the Disk Space and Stay Below the Telegram Rate Limit
           rm -f "$OUTER"
           sleep 1
 
         done < "$ARTIFACTLIST"
+
+        # Add the Download Artifact Buttons to the Card
+        # (Order : Build Run, Download Artifact, Repository)
+        # (One Package Shows 'Download Artifact', Several Packages Show 'Download <Device>' Each)
+        # (Tapping a Button Jumps Straight to the Package File Message Where One Tap Downloads it)
+        if [ "${#DOWNLOADS[@]}" -gt 0 ]; then
+          MARKUP="$(jq -nc \
+            --arg run "${RUNURL}/${SOURCERUN}" \
+            --arg repo "$REPOURL" \
+            --args '
+              [$ARGS.positional[] | split("|")] as $dl
+              | {inline_keyboard:
+                  ([[{text: "🔗 Build Run", url: $run}]]
+                   + [$dl[] | [{text: (if ($dl | length) > 1 then "⬇️ Download " + .[0] else "⬇️ Download Artifact" end), url: .[1]}]]
+                   + [[{text: "📂 Repository", url: $repo}]])}' \
+            "${DOWNLOADS[@]}")"
+
+          # Update the Buttons of the Card (Failure Only Warns, the Packages are Already Delivered)
+          curl -sS --fail-with-body \
+            --connect-timeout 20 --max-time 60 \
+            --form-string "chat_id=${CHATID}" \
+            --form-string "message_id=${CARDID}" \
+            --form-string "reply_markup=${MARKUP}" \
+            -o /dev/null \
+            "https://api.telegram.org/bot${BOTTOKEN}/editMessageReplyMarkup" < /dev/null \
+            || echo "::warning::Could Not Add the Download Buttons to the Card"
+        fi
 
         # Completion Report
         echo "└─ 🎉 Packages Sent to Telegram"
