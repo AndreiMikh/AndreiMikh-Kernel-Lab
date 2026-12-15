@@ -1,17 +1,22 @@
 # Telegram Push
 # Composite Action Used by the Telegram Job of the Main Workflow
-# Flow : Resolve the Source Run -> Draw the Info Card -> Send the Card with the Link Buttons
+# Flow : Resolve the Source Run -> Draw the Info Card -> Send the Card -> Send Every Package as a Double Zip
 # Notes :
 #   - Only Artifacts Named 'Package-1+*' are Considered, Everything Else is Ignored
 #   - Card Copies the Native Telegram Table Look (Bordered Tables, Rounded Pills, Soft Green and Red States)
 #   - Card Starts with a Centered Title with the Device Name (Example 1+13, 1+12)
-#   - Only the PNG Card is Pushed to Telegram, no Artifact File is Sent
-#   - Download Artifact Button Sits Between Build Run and Repository, it Downloads the Package Directly
+#   - Card Buttons are Build Run and Repository Only, Artifact Links Need a GitHub Sign in so they Were Removed
 #   - Every 'Package-1+*' Artifact of the Source Run is Listed on the Card
+#   - Every Package is Sent to Telegram as a Double Zip Right After the Card
+#       Outer Zip : Named After the Device (Example 1+13.zip, 1+13S.zip), Telegram Only Touches this Name
+#       Inner Zip : The AK3 Zip with its Exact Original Name (Example 6.6.118-*), Never Renamed
+#   - Artifact Download of GitHub is Already a Zip that Holds the AK3 Zip, so it Only Needs the Outer Rename
+#   - Caption Shows the Exact Inner File Name in a Tap to Copy Format
+#   - Bot API Upload Limit is 50 MB, a Bigger Package is Skipped and Telegram Gets a Short Note Instead
 #   - Composite Actions Cannot Read the Secrets or Needs Contexts, so the Caller Passes Everything in Through Inputs
 #   - Both Steps Run on the Same Runner, so Temporary Files Written by the First Step are Readable by the Second
 name: Telegram Push
-description: Resolves the 'Package-1+*' Artifacts of a Run, Renders an Info Card and Pushes the PNG with a Download Artifact Button to Telegram
+description: Resolves the 'Package-1+*' Artifacts of a Run, Renders an Info Card and Sends it to Telegram Together with Every Package as a Double Zip
 inputs:
   # Telegram Connection
   BOTTOKEN:
@@ -195,7 +200,7 @@ runs:
 
         echo "└─ [Info] 📦 Source Run : $SOURCERUN"
 
-        # Save the Artifact List of the Source Run (Used by the Card)
+        # Save the Artifact List of the Source Run (Used by the Card and the Package Upload)
         # (Retry a Few Times, a Fresh Run's Artifacts can Take a Moment to Show Up)
         ARTIFACTLIST="/tmp/artifacts.tsv"
         for ATTEMPT in 1 2 3; do
@@ -205,7 +210,7 @@ runs:
           if [ -s "$ARTIFACTLIST" ]; then
             break
           fi
-          
+
           echo "└─ [Info] ⏳ No 'Package-1+*' Artifact Yet (Attempt $ATTEMPT), Waiting"
           sleep 5
 
@@ -224,8 +229,8 @@ runs:
         # Export the Source Run for the Next Step and the Caller
         echo "sourcerun=$SOURCERUN" >> "$GITHUB_OUTPUT"
 
-    # Step 2 : Draw the Card and Send it
-    # Render the Info Card and Send Only the PNG with the Link Buttons
+    # Step 2 : Draw the Card and Send Everything
+    # Render the Info Card, Send it with the Link Buttons, then Send Every Package as a Double Zip
     - name: ✈️ Send to Telegram
       shell: bash
       # Values Go Through Environment, Never Directly into the Script
@@ -236,7 +241,11 @@ runs:
         TOPICID: ${{ inputs.TOPICID }}
         BUILT: ${{ inputs.BUILT }}
 
-        # Artifact List of the Source Run (Name, Size and ID, Drawn in the Card and Used by the Download Buttons)
+        # GitHub Access (Used to Download the Package Artifacts of the Source Run)
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+
+        # Artifact List of the Source Run (Name, Size and ID, Drawn in the Card and Used by the Package Upload)
         # (Written by the Resolve Step Above)
         ARTIFACTLIST: /tmp/artifacts.tsv
 
@@ -340,7 +349,7 @@ runs:
         info = [r for r in info if r[2]]
 
         # Feature Rows (Only For a Package Built in this Run)
-        # (An Older Package Has Unknown Settings, so Drawing them Would be Misleading)
+        # (Older Package has Unknown Settings, so Drawing them Would be Misleading)
         feats = []
         if val("BUILT") == "true":
             # BORE Wins, it Forces Windspeed Off Even When the Input Says True
@@ -374,13 +383,24 @@ runs:
         # W = Card Width, M = Margin, RH = Info Row Height, GAP = Space Between Tables, HEAD = Title Height Above the First Table
         # RHA = Artifact Row Height, TITLEH = Space Above the Artifact Table, LW = Label Column Width
         # (Matches the Native Telegram Table Look: White Background, Thin Borders, Big Red Centered Title)
-        W, M, RH, GAP, HEAD = 1080, 30, 96, 30, 150
+        W, M, RH, GAP = 1080, 30, 96, 30
         RHA, TITLEH = 84, 0
+
+        # Subtitle : Root Engine Name and Version Under the Device Title (Example SukiSU-Nova (35192), BakaSU (35000))
+        sub = val("ROOTENGINE")
+        if sub and val("KSUVERSION"):
+            sub = sub + " (" + val("KSUVERSION") + ")"
+
+        # Title Area Height (Taller When the Subtitle is Drawn)
+        HEAD = 220 if sub else 150
         LW = int((W - 2 * M) * 0.52)
 
         # Fonts : Label, Value, Pill, Artifact Name, Artifact Size, Device Title
         f_l, f_v, f_p = font(False, 36), font(False, 36), font(False, 34)
         f_n, f_s, f_h = font(False, 30), font(False, 28), font(True, 104)
+
+        # Font : Root Engine Subtitle (Smaller than the Device Title)
+        f_t = font(False, 50)
 
         # Pill Colors as (Background, Text)
         # (Blue is a Solid Pill, Green and Red are Soft Tinted Pills Like the Native Table)
@@ -399,7 +419,13 @@ runs:
         d = ImageDraw.Draw(img)
 
         # Title: Device Name in Big Red Bold Text, Centered at the Top
-        d.text((W // 2, M + HEAD // 2), val("FILE"), font=f_h, fill="#E53935", anchor="mm")
+        # (Moves Up a Little When the Subtitle is Drawn Below it)
+        title_y = M + 80 if sub else M + HEAD // 2
+        d.text((W // 2, title_y), val("FILE"), font=f_h, fill="#E53935", anchor="mm")
+
+        # Subtitle: Root Engine Name and Version in Black, Centered Under the Title
+        if sub:
+            d.text((W // 2, M + 170), fit(sub, f_t, W - 2 * M - 40), font=f_t, fill="#111111", anchor="mm")
 
         # Shorten Text with an Ellipsis Until it Fits the Available Width
         def fit(text, f, maxw):
@@ -469,19 +495,14 @@ runs:
         PY
 
         # Build the Inline Link Buttons (JQ Escapes Everything Safely)
-        # (Order : Build Run, Download Artifact, Repository, One Download Button per 'Package-1+*' Artifact)
-        # (Download Link is the GitHub Artifact URL of the Run, it Starts the Zip Download Right Away When Signed in to GitHub)
-        MARKUP="$(awk -F'\t' 'NF >= 3 { print $3 }' "$ARTIFACTLIST" | jq -Rsc \
+        # (Order : Build Run, Repository)
+        # (Artifact Links are Not Used Because GitHub Asks for a Sign in, the Packages are Sent as Files Instead)
+        MARKUP="$(jq -nc \
           --arg run "${RUNURL}/${SOURCERUN}" \
           --arg repo "$REPOURL" \
-          --arg dl "${RUNURL}/${SOURCERUN}/artifacts" \
-          '(split("\n") | map(select(length > 0))) as $ids
-           | {inline_keyboard: (
-               [[{text: "🔗 Build Run", url: $run}]]
-               + ($ids | to_entries | map([{
-                   text: (if ($ids | length) > 1 then "⬇️ Download Artifact \(.key + 1)" else "⬇️ Download Artifact" end),
-                   url: ($dl + "/" + .value)}]))
-               + [[{text: "📂 Repository", url: $repo}]])}')"
+          '{inline_keyboard: [
+             [{text: "🔗 Build Run", url: $run}],
+             [{text: "📂 Repository", url: $repo}]]}')"
 
         # Send the Card as a Photo into the Topic
         PHOTORESP="/tmp/telegram-photo.json"
@@ -501,5 +522,94 @@ runs:
           exit 1
         fi
 
+        echo "└─ 🎉 Info Card Sent to Telegram"
+
+        # Send Every Package as a Double Zip
+        # Outer Zip : Named After the Device (Example 1+13.zip, 1+13S.zip), Telegram Only Cleans this Name
+        # Inner Zip : The AK3 Zip with its Exact Original Name (Example 6.6.118-*), Untouched
+        # (Artifact Download of GitHub is Already a Zip Holding the AK3 Zip, so it Only Needs a New Outer Name)
+        DOCRESP="/tmp/telegram-document.json"
+
+        # Bot API Upload Limit in Bytes (50 MB)
+        LIMIT=$((50 * 1024 * 1024))
+
+        # Count How Many Times a Device Name Was Used (Keeps Two Packages of the Same Device Apart)
+        declare -A USED=()
+
+        while IFS=$'\t' read -r NAME SIZE ID; do
+          # Device Name From the Artifact Name
+          # ('Package-1+13S-Root(1.2.3)' -> '1+13S')
+          DEVICE="${NAME#Package-}"
+          DEVICE="${DEVICE%%-*}"
+          if [ -z "$DEVICE" ]; then
+            DEVICE="Package"
+          fi
+
+          # Second Package of the Same Device Gets '2', Third '3' and so on
+          COUNT=$(( ${USED[$DEVICE]:-0} + 1 ))
+          USED[$DEVICE]=$COUNT
+          UPLOADNAME="$DEVICE"
+          if [ "$COUNT" -gt 1 ]; then
+            UPLOADNAME="${DEVICE}_${COUNT}"
+          fi
+          
+          OUTER="/tmp/${UPLOADNAME}.zip"
+
+          echo "└─ [Info] 📦 ${NAME} -> ${UPLOADNAME}.zip"
+
+          # Skip a Package that Telegram Cannot Accept and Tell the Topic Instead
+          if [ "$SIZE" -gt "$LIMIT" ]; then
+            echo "::warning::${UPLOADNAME}.zip is Larger than 50 MB, Telegram Bots Cannot Upload it"
+            curl -sS --fail-with-body \
+              --connect-timeout 20 --max-time 60 \
+              --form-string "chat_id=${CHATID}" \
+              --form-string "message_thread_id=${TOPICID}" \
+              --form-string "text=⚠️ ${UPLOADNAME}.zip is Larger than 50 MB, Download it From the Build Run : ${RUNURL}/${SOURCERUN}" \
+              -o /dev/null \
+              "https://api.telegram.org/bot${BOTTOKEN}/sendMessage" < /dev/null || true
+            continue
+          fi
+
+          # Download the Artifact, it Becomes the Outer Zip
+          gh api "repos/${REPO}/actions/artifacts/${ID}/zip" > "$OUTER" < /dev/null
+
+          # Show What is Inside the Outer Zip (Confirms the Inner Name is Intact)
+          echo "└─ [Info] 🗜️ Inside ${UPLOADNAME}.zip :"
+          unzip -Z1 "$OUTER" < /dev/null
+
+          # Caption : Exact Inner File Name in Tap to Copy Format (HTML Escaped, Folders Ignored, Max 5 Lines)
+          INNER="$(unzip -Z1 "$OUTER" < /dev/null | grep -v '/$' | head -n 5 || true)"
+          if [ -z "$INNER" ]; then
+            INNER="$NAME"
+          fi
+          
+          CAPTION="$(printf '%s\n' "$INNER" \
+            | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+                  -e 's/^/<code>/' -e 's/$/<\/code>/')"
+
+          # Send the Outer Zip as a Document with the Safe Name
+          curl -sS --fail-with-body \
+            --connect-timeout 20 --max-time 300 \
+            --form-string "chat_id=${CHATID}" \
+            --form-string "message_thread_id=${TOPICID}" \
+            --form-string "parse_mode=HTML" \
+            --form-string "caption=${CAPTION}" \
+            -F "document=@${OUTER};filename=${UPLOADNAME}.zip" \
+            -o "$DOCRESP" \
+            "https://api.telegram.org/bot${BOTTOKEN}/sendDocument" < /dev/null
+
+          # Confirm Telegram Accepted the Package
+          if ! grep -q '"ok":true' "$DOCRESP"; then
+            echo "::error::Telegram Did Not Confirm ${UPLOADNAME} Zip File"
+            cat "$DOCRESP"
+            exit 1
+          fi
+
+          # Free the Disk Space and Stay Below the Telegram Rate Limit
+          rm -f "$OUTER"
+          sleep 1
+
+        done < "$ARTIFACTLIST"
+
         # Completion Report
-        echo "└─ 🎉 Info Card Sent to Telegram"        
+        echo "└─ 🎉 Packages Sent to Telegram"
