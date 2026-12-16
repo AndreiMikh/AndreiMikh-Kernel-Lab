@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 # APT Package Cache Configuration
-BASEDIR="${1:-${APT_CACHE_DIR:-$HOME/.apt-pkg-cache}}"
+BASEDIR="${1:-${APTCACHEDIR:-$HOME/.apt-pkg-cache}}"
 
 # Validate Required Environment Variables
 if [[ -z "${APTPACKAGES:-}" ]]; then
@@ -25,9 +25,10 @@ mapfile -t PACKAGES < <(
 
 # Build a Cache Key From the Distro Codename, Architecture, and Script Revision
 # Archives From a Different Runner Image or Script Version are Never Reused
-CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME:-unknown}")"
+SCRIPTPATH="$0"
+CODENAME="$(. /etc/os-release && echo "${VERSIONCODENAME:-unknown}")"
 ARCH="$(dpkg --print-architecture)"
-SCRIPTHASH="$(sha256sum "${BASH_SOURCE[0]}" | cut -c1-12)"
+SCRIPTHASH="$(sha256sum "$SCRIPTPATH" | cut -c1-12)"
 CACHEKEY="${CODENAME}-${ARCH}-${SCRIPTHASH}"
 
 # Keep the key in the directory path so actions/cache can key on it directly
@@ -44,7 +45,7 @@ mkdir -p "$DEBDIR"
 exec 9>"$CACHEDIR/.cache.lock"
 flock -x 9
 
-# Generate the Expected Request Manifest (cache key first, then packages)
+# Generate the Expected Request Manifest (Cache Key First, Then Packages)
 expectedrequest() {
     {
         echo "$CACHEKEY"
@@ -102,12 +103,12 @@ if cachevalidity; then
     echo "📦 APT File Cache Hit"
     echo "📌 Requested: ${PACKAGES[*]}"
 
-    # Composite Action Clears APT Lists, so the Index must Exist Before
-    # APT-Get can Resolve the Cached Archives
+    # Composite Action Clears APT Lists, so the Index Must Exist Before
+    # APT-Get Can Resolve the Cached Archives
     ensuredindex
 
     if restoredfromcache; then
-        echo "APT Cache Restore Completed"
+        echo "✔️ APT Cache Restore Completed"
         exit 0
     fi
 
@@ -126,8 +127,8 @@ trap 'rm -rf "$WORKDIR"' EXIT
 mkdir -p "$WORKDIR/archives/partial"
 
 # Download the Exact APT-Resolved Installation Transaction
-# Reinstall Forces Every Package to be Downloaded, so the Cache is Complete
-# Even For Packages Already Present on the Runner Image
+# Reinstall Forces Every Package to Be Downloaded, so the Cache Is Complete
+# Even for Packages Already Present on the Runner Image
 echo "⬇️ Downloading APT Installation Transaction"
 sudo DEBIAN_FRONTEND=noninteractive apt-get install \
     --download-only \
@@ -142,7 +143,7 @@ shopt -s nullglob
 DEBFILES=("$WORKDIR/archives"/*.deb)
 shopt -u nullglob
 if [[ ${#DEBFILES[@]} -eq 0 ]]; then
-    echo "⚠️ No DEB Archives were Downloaded" >&2
+    echo "⚠️ No DEB Archives Were Downloaded" >&2
     exit 1
 fi
 
@@ -164,7 +165,7 @@ for deb in "${DEBFILES[@]}"; do
 done
 
 # Generate the File Manifest and Checksums
-# Reading the Manifest Line by Line with Xargs and handles File Names
+# Reading the Manifest Line by Line with xargs Handles File Names
 # Containing Spaces or Other Unusual Characters, Unlike Word Splitting
 (
     cd "$NEWCACHE"
@@ -172,10 +173,10 @@ done
     xargs -r -d '\n' -a full-manifest.txt sha256sum > checksums.txt
 )
 
-# Write the Request Manifest into the Staging Area
+# Write the Request Manifest Into the Staging Area
 expectedrequest > "$NEWCACHE/request-manifest.txt"
 
-# Validate the New Cache Before Publishing it
+# Validate the New Cache Before Publishing It
 if ! (
     cd "$NEWCACHE"
     sha256sum --quiet -c checksums.txt
@@ -184,8 +185,8 @@ if ! (
     exit 1
 fi
 
-# Publish the Cache; Request Manifest is Removed First and Written Last
-# so an Interrupted Publish Leaves No Manifest and is Treated as a Cache Miss
+# Publish the Cache; the Request Manifest Is Removed First and Written Last
+# Interrupted Publish Leaves No Manifest and Is Treated as a Cache Miss
 rm -f "$REQMANIFEST"
 rm -rf "$DEBDIR"
 mv "$NEWCACHE/debs" "$DEBDIR"
