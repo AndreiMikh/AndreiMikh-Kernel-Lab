@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # LZ4-Upgrade.sh
 # Upgrade the Kernel LZ4 Implementation to the Unified Upstream Version
-# Usage: LZ4-Upgrade.sh [--dry-run] [--force] [--skip-workqueue] [KernelDir]
+# Usage: LZ4-Upgrade [Dry-Run] [Require-Clean] [Skip-Workqueue] [KernelDir]
 
 set -Eeuo pipefail
 
@@ -15,9 +15,12 @@ SOURCEDIR="${REPODIR}/lib/lz4"
 
 # Command-Line Option Defaults
 DRYRUN=0
-FORCE=0
+REQUIRECLEAN=0
 SKIPWQ=0
 KERNELDIR=""
+
+# Whether the Git Tree was Verified Clean at the Start, Used For the Rollback Hint
+TREECLEAN=0
 
 # Result Counters
 PATCHED=0
@@ -53,22 +56,24 @@ INCFSPATTERN='(\t+)result = LZ4_decompress_safe\(src\.data, dst\.data, src\.len,
 usage() {
   cat <<'EOF'
 Usage: LZ4-Upgrade.sh [Options] [KernelDir]
+KernelDir Defaults to the Current Directory
+Dirty Git Tree Only Warns by Default, Because Earlier Integration Steps may Already have Modified the Tree
 EOF
 }
 
 # Print an Informational Message
 info() { echo "ℹ️ [Info] $*"; }
 
-# Record A Successful Step
+# Record a Successful Step
 pass() { echo "📜 [Pass] $*"; PATCHED=$((PATCHED + 1)); }
 
-# Record A Skipped Step
+# Record a Skipped Step
 skip() { echo "⏭️ [Skip] $*"; SKIPPED=$((SKIPPED + 1)); }
 
-# Record A Failed Step
+# Record a Failed Step
 fail() { echo "⚠️ [Fail] $*"; FAILED=$((FAILED + 1)); }
 
-# Record A Non-Fatal Warning
+# Record a Non-Fatal Warning
 warn() { echo "🔎 [Warn] $*"; WARNED=$((WARNED + 1)); }
 
 # Check Whether a File Contains a Fixed String
@@ -76,7 +81,7 @@ contains() {
   grep -qF -- "$1" "$2" 2>/dev/null
 }
 
-# Run A Command Unless Dry Run is Enabled
+# Run a Command Unless Dry Run is Enabled
 run() {
   if [[ "$DRYRUN" -eq 1 ]]; then
     return 0
@@ -229,8 +234,11 @@ while [[ $# -gt 0 ]]; do
     -n|--dry-run)
       DRYRUN=1
       ;;
+    -c|--require-clean)
+      REQUIRECLEAN=1
+      ;;
     -f|--force)
-      FORCE=1
+      # Deprecated no-op, Kept so Existing Callers Do Not Break
       ;;
     --skip-workqueue)
       SKIPWQ=1
@@ -297,22 +305,25 @@ done
 
 abortiffailed
 
-# Preflight: Require a Clean Git Tree so Git Restore Works as Rollback
+# Preflight: Check the Git Tree State
+# A Dirty Tree Only Warns by Default, because Earlier CI Steps Often Modify
+# the Tree Before this Script Runs, Use --require-clean to Make it Fatal
 if [[ "$DRYRUN" -eq 0 ]]; then
   if command -v git >/dev/null 2>&1 &&
      git -C "$KERNELDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if ! git -C "$KERNELDIR" diff --quiet ||
        ! git -C "$KERNELDIR" diff --cached --quiet; then
-      if [[ "$FORCE" -eq 1 ]]; then
-        warn "Git Tree Has Uncommitted Changes, Continuing Because Of --force"
-      else
-        fail "Git Tree Has Uncommitted Changes, Commit Or Stash Them Or Use --force"
+      if [[ "$REQUIRECLEAN" -eq 1 ]]; then
+        fail "Git Tree Has Uncommitted Changes, Commit or Stash Them or Drop --require-clean"
         exit 1
       fi
+      warn "Git Tree Has Uncommitted Changes, Continuing Without a Clean Rollback Point"
+    else
+      TREECLEAN=1
     fi
-    
+
   else
-    warn "Not A Git Work Tree, No Easy Rollback Is Available"
+    warn "Not a Git Work Tree, No Easy Rollback is Available"
   fi
 fi
 
@@ -578,7 +589,12 @@ if [[ "$DRYRUN" -eq 1 ]]; then
   echo "--- LZ4-Upgrade Dry Run Completed: ${PATCHED} Planned, ${SKIPPED} Skipped, ${WARNED} Warnings, ${FAILED} Failed ---"
 else
   echo "--- LZ4-Upgrade Completed: ${PATCHED} Successful, ${SKIPPED} Skipped, ${WARNED} Warnings, ${FAILED} Failed ---"
-  info "Rollback: git restore --staged --worktree . && git clean -fd lib/lz4 fs/f2fs"
+  # Only Suggest a Full Restore When Nothing Else was Changed Before this Script
+  if [[ "$TREECLEAN" -eq 1 ]]; then
+    info "Rollback: git restore --staged --worktree . && git clean -fd lib/lz4 fs/f2fs"
+  else
+    info "Tree was Not Clean at the Start, Review Changes With git diff Before Any Rollback"
+  fi
 fi
 
 if [[ "$FAILED" -gt 0 ]]; then
