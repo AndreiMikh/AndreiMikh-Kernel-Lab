@@ -120,60 +120,79 @@ filedescription() {
     lib/lz4/lz4.c)
       echo "Lib/LZ4/LZ4 Source"
       ;;
+      
     lib/lz4/lz4.h)
       echo "Lib/LZ4/LZ4 Header"
       ;;
+      
     lib/lz4/lz4hc.c)
       echo "Lib/LZ4/LZ4HC Source"
       ;;
+      
     lib/lz4/lz4hc.h)
       echo "Lib/LZ4/LZ4HC Header"
       ;;
+      
     lib/lz4/Makefile)
       echo "Lib/LZ4/Makefile"
       ;;
+      
     lib/lz4/lz4armv8/lz4accel.c)
       echo "Lib/LZ4/LZ4ARMv8/LZ4Accel Source"
       ;;
+      
     lib/lz4/lz4armv8/lz4accel.h)
       echo "Lib/LZ4/LZ4ARMv8/LZ4Accel Header"
       ;;
+      
     lib/lz4/lz4armv8/lz4armv8.S)
       echo "Lib/LZ4/LZ4ARMv8/LZ4ARMv8 Assembly Source"
       ;;
+      
     lib/lz4/lz4_compress.c)
       echo "Lib/LZ4/LZ4 Compress Source"
       ;;
+      
     lib/lz4/lz4_decompress.c)
       echo "Lib/LZ4/LZ4 Decompress Source"
       ;;
+      
     lib/lz4/lz4defs.h)
       echo "Lib/LZ4/LZ4 Definitions Header"
       ;;
+      
     lib/lz4/lz4hc_compress.c)
       echo "Lib/LZ4/LZ4HC Compress Source"
       ;;
+      
     crypto/lz4.c)
       echo "Crypto/LZ4 Source"
       ;;
+      
     crypto/lz4hc.c)
       echo "Crypto/LZ4HC Source"
       ;;
+      
     fs/f2fs/Makefile)
       echo "FS/F2FS/Makefile"
       ;;
+      
     fs/f2fs/compress.c)
       echo "FS/F2FS/Compress Source"
       ;;
+      
     fs/incfs/data_mgmt.c)
       echo "FS/INCFS/DataMgmt Source"
       ;;
+      
     include/linux/lz4.h)
       echo "Include/Linux/LZ4 Header"
       ;;
+      
     *)
       echo "$1"
       ;;
+      
   esac
 }
 
@@ -234,27 +253,34 @@ while [[ $# -gt 0 ]]; do
     -n|--dry-run)
       DRYRUN=1
       ;;
+      
     -c|--require-clean)
       REQUIRECLEAN=1
       ;;
+      
     -f|--force)
-      # Deprecated no-op, Kept so Existing Callers Do Not Break
+      # Deprecated No-OP, Kept so Existing Callers Do Not Break
       ;;
+      
     --skip-workqueue)
       SKIPWQ=1
       ;;
+      
     -h|--help)
       usage
       exit 0
       ;;
+      
     -*)
       echo "⚠️ [Fail] Unknown Option: $1" >&2
       usage >&2
       exit 2
       ;;
+      
     *)
       KERNELDIR="$1"
       ;;
+      
   esac
   shift
   
