@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # LZ4-Upgrade.sh
 # Upgrade the Kernel LZ4 Implementation to the Unified Upstream Version
-# Usage: LZ4-Upgrade [Dry-Run] [Require-Clean] [Skip-Workqueue] [KernelDir]
+# Usage: LZ4-Upgrade.sh [--dry-run] [--require-clean] [--skip-workqueue] [KernelDir]
 
 set -Eeuo pipefail
 
@@ -56,6 +56,14 @@ INCFSPATTERN='(\t+)result = LZ4_decompress_safe\(src\.data, dst\.data, src\.len,
 usage() {
   cat <<'EOF'
 Usage: LZ4-Upgrade.sh [Options] [KernelDir]
+
+Options:
+  -n, --dry-run         Show What Would Change Without Modifying Any File
+  -c, --require-clean   Abort When the Git Tree Has Uncommitted Changes
+  -f, --force           Deprecated No-OP, Kept so Existing Callers Do Not Break
+      --skip-workqueue  Skip the Unrelated Power-Efficient Workqueue Tweak
+  -h, --help            Show This Help
+
 KernelDir Defaults to the Current Directory
 Dirty Git Tree Only Warns by Default, Because Earlier Integration Steps may Already have Modified the Tree
 EOF
@@ -337,8 +345,8 @@ abortiffailed
 if [[ "$DRYRUN" -eq 0 ]]; then
   if command -v git >/dev/null 2>&1 &&
      git -C "$KERNELDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    if ! git -C "$KERNELDIR" diff --quiet ||
-       ! git -C "$KERNELDIR" diff --cached --quiet; then
+    # Porcelain Status Also Reports Untracked Files, Unlike Git Diff
+    if [[ -n "$(git -C "$KERNELDIR" status --porcelain)" ]]; then
       if [[ "$REQUIRECLEAN" -eq 1 ]]; then
         fail "Git Tree Has Uncommitted Changes, Commit or Stash Them or Drop --require-clean"
         exit 1
