@@ -9,9 +9,9 @@ inputs:
 runs:
   using: composite
   steps:
-    # Apply DroidSpaces and NT Synchronization When Selected
-    - name: 🧩 DroidSpaces / NT Synchronization Primitives
-      if: ${{ inputs.LINUXCNTSYNC == 'DroidSpaces+NTSync' }}
+    # Apply DroidSpaces System V IPC Fixes When DroidSpaces is Selected (Alone or With NTSync)
+    - name: 🧩 DroidSpaces Primitives
+      if: ${{ inputs.LINUXCNTSYNC == 'DroidSpaces+NTSync' || inputs.LINUXCNTSYNC == 'DroidSpaces' }}
       shell: bash
       # Declare the Environment Contract Used by this Composite Action
       # (Values are Inherited From the Calling Workflow Job)
@@ -22,6 +22,7 @@ runs:
         WORKDIR: ${{ env.WORKDIR }}
         REJECTCHECKER: ${{ env.REJECTCHECKER }}
         ENABLERUSTC: ${{ env.ENABLERUSTC }}
+        LINUXCNTSYNC: ${{ inputs.LINUXCNTSYNC }}
       # Enable Strict Error Handling
       run: |
         set -euo pipefail
@@ -34,7 +35,7 @@ runs:
         }
 
         echo "------------------------------"
-        echo "🧩 DroidSpaces / NT Synchronization Primitives"
+        echo "🧩 DroidSpaces Primitives"
         echo "------------------------------"
 
         # Validate Required Environment Variables Before Doing Any Work
@@ -109,7 +110,7 @@ runs:
         }
 
         # Idempotency Guard: if the Original SYSVSEM Field is Already Commented
-        # Out, a Previous Run Injected the ABI Fix and it Must Not be Repeated
+        # Out, a Previous Run Injected the ABI Fix and it must Not be Repeated
         if grep -Eq '^[[:space:]]*//[[:space:]]*struct sysv_sem' "$SCHEDFILE"; then
           echo "└─ 🎉 System V IPC Injection Already Present — Skipping Injection"
         else
@@ -184,15 +185,14 @@ runs:
         echo "🎉 DroidSpaces System V IPC Injection Completed Successfully"
 
         # Report NT Synchronization Primitives Enabled Through DroidSpaces
-        echo "└─ 🧠 NT Synchronization Enabled Via DroidSpaces"
+        # (Only Meaningful When NTSync is Also Selected, the NTSync Step Applies its Patches)
+        if [[ "$LINUXCNTSYNC" == "DroidSpaces+NTSync" ]]; then
+          echo "└─ 🧠 NT Synchronization Enabled Via DroidSpaces"
+        fi
 
         # Apply Compatibility Fixes When Rust Toolchain is Enabled
         if [[ "$ENABLERUSTC" == "true" ]]; then
           echo "└─ 🔧 Applying Compatibility Fixes..."
-
-          # Remove Conflicting NT Synchronization Source Files
-          # (Rust Binder Build Provides its Own, rm -f is Safe When Absent)
-          rm -f include/uapi/linux/ntsync.h drivers/misc/ntsync.c
 
           # Export IPC Namespace Symbols for Rust Binder Module
           # (Guarded so Repeated Runs Never Append Duplicate Exports)
@@ -209,6 +209,89 @@ runs:
           grep -qE '^[[:space:]]*EXPORT_SYMBOL_GPL\(put_ipc_ns\);' ipc/namespace.c || fail "IPC Namespace Symbol Export Missing"
           grep -qE '^[[:space:]]*EXPORT_SYMBOL_GPL\(init_ipc_ns\);' ipc/msgutil.c || fail "Init IPC Namespace Symbol Export Missing"
           echo "└─ 📌 IPC Namespace Symbol Exports Verified"
+        fi
+
+        # Report Successful Completion
+        echo "└─ 🎉 DroidSpaces Primitives Done!"
+
+    # Apply NT Synchronization Patches When Selected (Alone or With DroidSpaces)
+    - name: 🧩 NT Synchronization Primitives
+      if: ${{ inputs.LINUXCNTSYNC == 'DroidSpaces+NTSync' || inputs.LINUXCNTSYNC == 'NTSync' }}
+      shell: bash
+      # Declare the Environment Contract Used by this Composite Action
+      # (Values are Inherited From the Calling Workflow Job)
+      env:
+        KERNELMODULE: ${{ env.KERNELMODULE }}
+        COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
+        PATCHDIR: ${{ env.PATCHDIR }}
+        WORKDIR: ${{ env.WORKDIR }}
+        REJECTCHECKER: ${{ env.REJECTCHECKER }}
+        ENABLERUSTC: ${{ env.ENABLERUSTC }}
+      # Enable Strict Error Handling
+      run: |
+        set -euo pipefail
+        # Function: Print Error Annotation, Log Line and Exit
+        # Usage: Fail 'Message' [Exit-Code]
+        fail() {
+          echo "::error::$1"
+          echo "└─ ⚠️ $1"
+          exit "${2:-1}"
+        }
+
+        echo "------------------------------"
+        echo "🧩 NT Synchronization Primitives"
+        echo "------------------------------"
+
+        # Validate Required Environment Variables Before Doing Any Work
+        # (Done First so Every Later Step can Trust these Values)
+        for requiredvar in KERNELMODULE COMMONKERNELFOLDER PATCHDIR WORKDIR REJECTCHECKER; do
+          if [[ -z "${!requiredvar:-}" ]]; then
+            fail "Required Environment Variable is Not Set : $requiredvar"
+          fi
+          
+        done
+
+        # Normalize Optional Rust Toolchain Flag (Defaults to Disabled)
+        ENABLERUSTC="${ENABLERUSTC:-false}"
+        echo "└─ 🔄 Target Kernel Module Version : $KERNELMODULE"
+        echo "└─ 🦀 Rust Toolchain Enabled       : $ENABLERUSTC"
+
+        # Verify Kernel Common Directory Exists, then Move Into it
+        [[ -d "$COMMONKERNELFOLDER" ]] || fail "Kernel Common Folder Missing : $COMMONKERNELFOLDER"
+        cd "$COMMONKERNELFOLDER"
+
+        # Function: Apply Patch with Already-Applied Detection
+        # Usage: Apply / Full / Path to Patch File
+        apply() {
+          local patchfile="$1"
+
+          # Fail Early if the Patch File Does Not Exist
+          [[ -f "$patchfile" ]] || fail "Patch File Not Found : $patchfile"
+
+          # Detect Whether Patch has Already been Applied (Reverse Dry Run)
+          if patch -R -p1 --dry-run < "$patchfile" >/dev/null 2>&1; then
+            echo "└─ 🎉 Already Applied : $(basename "$patchfile")"
+            return 0
+          fi
+
+          # Verify Patch Applicability Before Touching Any File
+          if patch -p1 --dry-run < "$patchfile" >/dev/null 2>&1; then
+            # Apply the Patch Forward Without Leaving Backup Files Behind
+            patch -p1 --forward --no-backup-if-mismatch < "$patchfile"
+            echo "└─ 📌 Applied         : $(basename "$patchfile")"
+          else
+            # Stop if Patch Cannot be Applied Cleanly
+            fail "Failed Applying : $(basename "$patchfile")"
+          fi
+        }
+
+        # Apply Compatibility Fixes When Rust Toolchain is Enabled
+        if [[ "$ENABLERUSTC" == "true" ]]; then
+          echo "└─ 🔧 Applying Compatibility Fixes..."
+
+          # Remove Conflicting NT Synchronization Source Files
+          # (Rust Binder Build Provides its Own, Safe When Absent)
+          rm -f include/uapi/linux/ntsync.h drivers/misc/ntsync.c
         fi
 
         # Apply NT Synchronization Compatibility and Base Patches
@@ -255,8 +338,8 @@ runs:
           echo "└─ ℹ️ No Compatibility Patch For $KERNELMODULE : $NTSYNCCOMPATPATCH"
         fi
 
-        # NT Synchronization Base Patch Is Mandatory
-        # (Skipping It Silently Would Produce a Kernel Without NTSync)
+        # NT Synchronization Base Patch is Mandatory
+        # (Skipping it Silently Would Produce a Kernel Without NT Sync)
         apply "$NTSYNCDIR/$NTSYNCBASEPATCH"
         echo "└─ ☘️ NT Synchronization Patch Process Completed Successfully"
 
@@ -269,9 +352,10 @@ runs:
         # Report Successful Completion
         echo "└─ 🎉 NT Synchronization Primitives Done!"
 
-    # Report Skipped Configuration So Logs Explain Why Nothing Was Patched
+    # Report Skipped Configuration so Logs Explain Why Nothing Was Patched
     - name: ⏭️ DroidSpaces / NT Synchronization Skipped
-      if: ${{ inputs.LINUXCNTSYNC != 'DroidSpaces+NTSync' }}
+      if: ${{ inputs.LINUXCNTSYNC == 'None' }}
       shell: bash
       run: |
         echo "└─ ⏭️ Skipping DroidSpaces / NT Synchronization (Selected : ${{ inputs.LINUXCNTSYNC }})"
+        
