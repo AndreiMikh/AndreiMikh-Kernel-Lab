@@ -993,11 +993,20 @@ jobs:
           NOMOUNTZIP: ${{ steps.nomount.outputs.nomountzip }}
           NOMOUNTSHA: ${{ steps.nomount.outputs.nomountsha }}
 
-          # Pass Compiler Cache Save Status
-          CCACHESAVE: ${{ steps.manageccache.outputs.ccachesave }}
-
-          # Pass CCache Tarball
-          TAR: ${{ steps.manageccache.outputs.tar }}
+      # Stage CCache Tarball as a Short-Lived Artifact so the Upload Job Can Reach it
+      # (Jobs Don't Share Files, Only Outputs, so the Tarball Must Travel as an Artifact)
+      - name: 📦 Stage CCache Tarball
+        if: ${{ steps.manageccache.outputs.ccachesave == 'true' && steps.manageccache.outputs.tar != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: CCache-Tarball
+          path: ${{ steps.manageccache.outputs.tar }}
+          # A Missing Cache Should Not Fail a Successful Kernel Build
+          if-no-files-found: warn
+          # Tarball is Already Compressed, so Skip Re-Compression
+          compression-level: 0
+          # Only Needed Until the Upload Job Finishes
+          retention-days: 1
 
       # Display Final Build Details
       - name: 📋 Display Final Build Details
@@ -1085,6 +1094,91 @@ jobs:
 
           # Completion Report
           echo "└─ 🎉 Post-Build Disk Usage Check Completed"
+
+  upload-ccache:
+    name: 💾 Upload Compiler Cache
+    needs: [kernel-build]
+    # Runs Only When the Build Succeeded and Saved a Tarball
+    if: ${{ needs.kernel-build.result == 'success' && needs.kernel-build.outputs.ccachesave == 'true' && needs.kernel-build.outputs.tar != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: 📥 Download CCache Tarball
+        uses: actions/download-artifact@v8
+        with:
+          name: CCache-Tarball
+          path: ccache
+
+      - name: 📤 Upload CCache Release Asset
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TARSRC: ${{ needs.kernel-build.outputs.tar }}
+          TAG: ${{ needs.kernel-build.outputs.cpu }}
+        run: |
+          set -Eeuo pipefail
+
+          # Artifact Keeps Only the File Name, so Rebuild the Downloaded Path
+          TAR="ccache/$(basename "$TARSRC")"
+
+          # A Missing Cache Should Not Fail a Successful Kernel Build
+          if [[ ! -f "$TAR" ]]; then
+            echo "::warning::CCache Tarball Not Found, Skipping Upload : $TAR"
+            exit 0
+          fi
+
+          if [[ -z "$TAG" ]]; then
+            echo "::error::Release Tag is Empty (CPU Output is Missing)"
+            exit 1
+          fi
+
+          # Each Release Asset must be Smaller than 2 GiB
+          if (( $(stat -c %s "$TAR") >= 2147483648 )); then
+            echo "::warning::CCache Tarball is 2 GiB or Larger, Skipping Upload"
+            exit 0
+          fi
+
+          ls -lh "$TAR"
+
+          TIMESTAMP=$(TZ='Asia/Manila' date '+%Y-%m-%d %H:%M:%S GMT+0800')
+          NOTES=$(printf '%s\n' \
+            "📦 Compiler Cache Tarball" \
+            "└─ [Info] 🏷️ Tag      : $TAG" \
+            "└─ [Info] 🤖 Workflow : $GITHUB_WORKFLOW" \
+            "└─ [Info] 📅 Updated  : $TIMESTAMP")
+
+          # Latest = False Keeps Cache Releases From Replacing your Real
+          # 'Latest' Release; Second Check Handles Parallel Runs
+          # Trying to Create the Same Release at Once
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "└─ [Info] 🚀 Creating GitHub Release : $TAG"
+            gh release create "$TAG" --repo "$REPO" --latest=false \
+              --title "CCache - $TAG" --notes "$NOTES" \
+              || gh release view "$TAG" --repo "$REPO" >/dev/null
+          fi
+
+          # Retry Temporary Network or API Failures
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "$TAR" --repo "$REPO" --clobber; then
+              break
+            fi
+
+            if (( attempt == 3 )); then
+              echo "::error::CCache Upload Failed After 3 Attempts"
+              exit 1
+            fi
+
+            echo "└─ [Info] 🔁 Upload Failed, Retrying ($attempt/3)..."
+            sleep $(( attempt * 10 ))
+          done
+
+          # Refresh the 'Updated' Time (Failure Here is Not Critical)
+          gh release edit "$TAG" --repo "$REPO" --notes "$NOTES" \
+            || echo "::warning::Could Not Update Release Notes"
+          echo "└─ [Info] 🎉 CCache Uploaded : $TAG ($TIMESTAMP)"
 
   repack-kernel:
     name: 📦 Repack Kernel
