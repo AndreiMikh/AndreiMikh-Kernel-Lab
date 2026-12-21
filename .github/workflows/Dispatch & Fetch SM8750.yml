@@ -235,12 +235,13 @@ jobs:
           set -Eeuo pipefail
 
           # Read One Workflow Input as Text
-          get() { jq -r --arg key "$1" '.[$key] | tostring' <<< "$INPUTSJSON"; }
+          # Empty Inputs Become Blank Text, Never the Word null
+          get() { jq -r --arg key "$1" '.[$key] | if . == null then "" else tostring end' <<< "$INPUTSJSON"; }
 
           # Workflow File Selected in the Form
           WORKFLOW="$(get TARGETWORKFLOW)"
 
-          # Fixed Values For the Triggered Workflow Inputs Not Exposed here
+          # Fixed Values For Main.yml Inputs Not Exposed here
           ARGS=(
             --repo "$REPO"
             --ref "$TARGETREF"
@@ -377,7 +378,16 @@ jobs:
         run: |
           MAX=270
           for ((i=1; i<=MAX; i++)); do
-            DATA=$(gh api "repos/$REPO/actions/runs/$RUNID" || echo '{}')
+            # A Deleted or Missing Run Fails at Once, Other API Errors are Retried
+            if ! DATA=$(gh api "repos/$REPO/actions/runs/$RUNID"); then
+              if [[ "$(jq -r '.status // empty' <<< "$DATA")" == "404" ]]; then
+                echo "::error::Run $RUNID Not Found : https://github.com/$REPO/actions/runs/$RUNID"
+                exit 1
+              fi
+              echo "$i/$MAX → API Request Failed, Retrying"
+              sleep 20
+              continue
+            fi
             STATUS=$(jq -r .status <<< "$DATA")
             CONCLUSION=$(jq -r .conclusion <<< "$DATA")
             echo "$i/$MAX → $STATUS | $CONCLUSION"
@@ -386,11 +396,8 @@ jobs:
               echo "::error::Build Failed : $CONCLUSION"
               exit 1
             fi
-          
             sleep 20
-          
           done
-          
           echo "::error::Timeout Waiting For Run $RUNID"
           exit 1
 
@@ -475,12 +482,9 @@ jobs:
                 echo "⚠️ Invalid Summary Metadata: $FILE"
                 continue
               fi
-          
               echo "| $DEVICE | [View Build]($BASE/$RUNID) | [View Fetch Run]($BASE/$FETCHRUNID) | $COUNT Files |"
               FOUND=true
-          
             done
-          
             if [[ "$FOUND" != true ]]; then
               echo "| No Summaries Found | — | — | — |"
             fi
@@ -495,7 +499,6 @@ jobs:
             dev=$(basename "$dir" | sed 's/^Final-//')
             mkdir -p "Final/$dev"
             cp -r "$dir"/. "Final/$dev/"
-          
           done
 
       # Write Text Shown on the Release Page
@@ -506,7 +509,8 @@ jobs:
           BRANCHNAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          get() { jq -r --arg key "$1" '.[$key] | tostring' <<< "$INPUTSJSON"; }
+          # Empty Inputs Become Blank Text, Never the Word null
+          get() { jq -r --arg key "$1" '.[$key] | if . == null then "" else tostring end' <<< "$INPUTSJSON"; }
 
           # Same Effective Values as the Build Profile Step in the Triggered Workflow
           CLEANSPACE=Enabled
@@ -646,9 +650,7 @@ jobs:
             stable) TAG="SM8750-Stable";  PRERELEASE=false; LATEST=true ;;
             beta)   TAG="SM8750-Beta";    PRERELEASE=true;  LATEST=false ;;
             *)      TAG="SM8750-Nightly"; PRERELEASE=true;  LATEST=false ;;
-          
           esac
-          
           TITLE="🚀 OnePlus SM8750 ${CHANNEL}"
 
           [[ -s Release.txt ]] || { echo "::error::Release.txt is Missing / Empty"; exit 1; }
@@ -694,4 +696,3 @@ jobs:
 
           # Show the Finished Release in the Log
           gh release view "$TAG" --repo "$REPO"
-          
