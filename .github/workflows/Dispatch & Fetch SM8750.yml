@@ -233,7 +233,6 @@ jobs:
           TARGETREF: LiquidAndrei
         run: |
           set -Eeuo pipefail
-
           # Read One Workflow Input as Text
           # Empty Inputs Become Blank Text, Never the Word null
           get() { jq -r --arg key "$1" '.[$key] | if . == null then "" else tostring end' <<< "$INPUTSJSON"; }
@@ -259,7 +258,7 @@ jobs:
           
           done
 
-          # Rebuild the Run Name Exactly as Main.yml Formats it
+          # Re-Build the Run Name Exactly the Same as the Triggered Workflow Formats it
           if [[ -z "$(get ROOTCOMMIT)" ]]; then
             RUNNAME="🟢 $(get ROOTBRANCHSOURCE) | $DEVICE"
           else
@@ -278,8 +277,8 @@ jobs:
           # Send the Build Request
           gh workflow run "$WORKFLOW" "${ARGS[@]}"
           echo "🔎 Expected Run Name: $RUNNAME"
-
           RUNID=""
+          
           # Check Up to 30 Times For the New Run to Appear
           for ATTEMPT in {1..30}; do
             sleep 3
@@ -325,10 +324,11 @@ jobs:
       map: ${{ steps.map.outputs.map }}
     steps:
       # Download Only the Run ID Files
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: Meta-*
-          path: Meta
+      - name: 📥 Download Run ID Files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCHRUNID: ${{ github.run_id }}
+        run: gh run download "$FETCHRUNID" --repo "$REPO" --pattern 'Meta-*' --dir Meta
 
       # Build a JSON Map of Device Name to Run ID
       - id: map
@@ -341,7 +341,7 @@ jobs:
             [[ -z "$ID" ]] && continue
             JSON=$(jq -c --arg d "$DEV" --arg i "$ID" '. + {($d): $i}' <<< "$JSON")
           
-          done < <(find Meta -name Device.txt)
+          done < <(find Meta -name Device.txt)     
           
           echo "map=$JSON" >> "$GITHUB_OUTPUT"
 
@@ -384,20 +384,26 @@ jobs:
                 echo "::error::Run $RUNID Not Found : https://github.com/$REPO/actions/runs/$RUNID"
                 exit 1
               fi
+          
               echo "$i/$MAX → API Request Failed, Retrying"
               sleep 20
               continue
             fi
+          
             STATUS=$(jq -r .status <<< "$DATA")
             CONCLUSION=$(jq -r .conclusion <<< "$DATA")
             echo "$i/$MAX → $STATUS | $CONCLUSION"
+          
             if [[ "$STATUS" == "completed" ]]; then
               [[ "$CONCLUSION" == "success" ]] && exit 0
               echo "::error::Build Failed : $CONCLUSION"
               exit 1
             fi
+          
             sleep 20
+          
           done
+          
           echo "::error::Timeout Waiting For Run $RUNID"
           exit 1
 
@@ -406,8 +412,7 @@ jobs:
         env:
           RUNID: ${{ steps.resolve.outputs.runid }}
         run: |
-          set -euo pipefail
-          
+          set -euo pipefail          
           mkdir -p "artifacts/$DEVICE"
           gh run download "$RUNID" \
             --repo "$REPO" \
@@ -420,8 +425,7 @@ jobs:
         env:
           RUNID: ${{ steps.resolve.outputs.runid }}
         run: |
-          set -euo pipefail
-          
+          set -euo pipefail          
           COUNT=$(find "artifacts/$DEVICE" -type f | wc -l | tr -d ' ')
           mkdir -p "summary/$DEVICE"
           {
@@ -455,17 +459,17 @@ jobs:
     steps:
       # Collect Everything Uploaded by Earlier Jobs
       - name: 📥 Download Artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCHRUNID: ${{ github.run_id }}
+        run: gh run download "$FETCHRUNID" --repo "$REPO" --dir bundle
 
       # Show One Table with Links to Every Build
       - name: 📊 Combined Device Build Summary
         env:
           FETCHRUNID: ${{ github.run_id }}
         run: |
-          set -euo pipefail
-          
+          set -euo pipefail          
           BASE="https://github.com/$REPO/actions/runs"
           {
             echo "## 📱 Device Build Summary"
@@ -482,12 +486,16 @@ jobs:
                 echo "⚠️ Invalid Summary Metadata: $FILE"
                 continue
               fi
+          
               echo "| $DEVICE | [View Build]($BASE/$RUNID) | [View Fetch Run]($BASE/$FETCHRUNID) | $COUNT Files |"
               FOUND=true
+          
             done
+          
             if [[ "$FOUND" != true ]]; then
               echo "| No Summaries Found | — | — | — |"
             fi
+          
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Sort the Files Into One Folder Per Device
@@ -499,6 +507,7 @@ jobs:
             dev=$(basename "$dir" | sed 's/^Final-//')
             mkdir -p "Final/$dev"
             cp -r "$dir"/. "Final/$dev/"
+          
           done
 
       # Write Text Shown on the Release Page
@@ -539,6 +548,7 @@ jobs:
           for dir in Final/*; do
             [[ -d "$dir" ]] || continue
             printf '   - %s\n' "$(basename "$dir")" >> Release.txt
+          
           done
 
           cat >> Release.txt <<EOF
@@ -643,16 +653,16 @@ jobs:
           CHANNEL: ${{ inputs.RELEASECHANNEL }}
           TEMPDIR: ${{ runner.temp }}
         run: |
-          set -Eeuo pipefail
-          
+          set -Eeuo pipefail          
           # Choose the Tag and Release Type For the Channel
           case "${CHANNEL,,}" in
             stable) TAG="SM8750-Stable";  PRERELEASE=false; LATEST=true ;;
             beta)   TAG="SM8750-Beta";    PRERELEASE=true;  LATEST=false ;;
             *)      TAG="SM8750-Nightly"; PRERELEASE=true;  LATEST=false ;;
+          
           esac
+          
           TITLE="🚀 OnePlus SM8750 ${CHANNEL}"
-
           [[ -s Release.txt ]] || { echo "::error::Release.txt is Missing / Empty"; exit 1; }
 
           # Collect Zip Files and Skip Duplicate Asset File Names
@@ -696,3 +706,4 @@ jobs:
 
           # Show the Finished Release in the Log
           gh release view "$TAG" --repo "$REPO"
+          
