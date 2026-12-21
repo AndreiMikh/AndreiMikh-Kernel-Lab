@@ -2,13 +2,10 @@
 # Uploads:
 #   1. Flashable AnyKernel3 Package  -> Workflow Artifact
 #   2. NoMount Userspace Module      -> Workflow Artifact (Optional)
-#   3. Compiler Cache Tarball        -> GitHub Release Asset (Optional)
 # Caller Requirements:
-#   - Permissions: Contents: Write   (Needed For the Release Upload)
 #   - AnyKernel3 Exists in the Workspace Root
-#   - Tag Input, or the CPU Environment Variable, When Saving CCache
 name: 📤 Upload Kernel Artifacts
-description: Upload Flashable Kernel, NoMount Userspace and Compiler Cache Artifacts
+description: Upload Flashable Kernel and NoMount Userspace Artifacts
 inputs:
   FULLVERSION:
     description: Complete Kernel Version
@@ -34,18 +31,6 @@ inputs:
     description: NoMount Commit SHA (Shown in the Job Summary)
     required: false
     default: ''
-  CCACHESAVE:
-    description: Set to 'TRUE' to Save CCache
-    required: false
-    default: 'false'
-  TAR:
-    description: CCache Tarball Path
-    required: false
-    default: ''
-  TAG:
-    description: CCache Release Tag; Empty Uses CPU Environment Variable
-    required: false
-    default: ''
   RETENTION:
     description: Artifact Retention in Days
     required: false
@@ -69,7 +54,7 @@ runs:
             echo "::error::Required Input $var is Empty"
             exit 1
           fi
-          
+
         done
 
     # Hidden Files are Excluded by Default
@@ -95,13 +80,13 @@ runs:
           echo "::error::NoMount ZIP Not Found: $ZIPPATTERN"
           exit 1
         fi
-        
+
         for zip in "${zips[@]}"; do
           if [[ ! -f "$zip.sha256" ]]; then
             echo "::error::Checksum File Missing : $zip.sha256"
             exit 1
           fi
-          
+
           # Compare Hashes Only, so Paths Inside the SHA256 File Don't Matter
           expected=$(awk 'NR==1 {print tolower($1)}' "$zip.sha256")
           actual=$(sha256sum < "$zip" | awk '{print $1}')
@@ -109,9 +94,9 @@ runs:
             echo "::error::Checksum Mismatch : $zip"
             exit 1
           fi
-          
+
           echo "└─ [Info] 🎉 Checksum Verified : $zip"
-          
+
         done
 
     # Full Build Identity in the Name Prevents Matrix Collisions
@@ -128,74 +113,6 @@ runs:
         if-no-files-found: error
         retention-days: ${{ inputs.RETENTION }}
 
-    # Release Assets Persist Beyond the Artifact Retention Period
-    - name: 📤 Upload Compiler Cache Tarball
-      if: ${{ inputs.CCACHESAVE == 'true' && inputs.TAR != '' }}
-      shell: bash
-      env:
-        REPO: ${{ github.repository }}
-        GH_TOKEN: ${{ github.token }}
-        TAR: ${{ inputs.TAR }}
-        TAG: ${{ inputs.TAG || env.CPU }}
-      run: |
-        set -Eeuo pipefail
-        # A Missing Cache Should Not Fail a Successful Kernel Build
-        if [[ ! -f "$TAR" ]]; then
-          echo "::warning::CCache Tarball Not Found, Skipping Upload : $TAR"
-          exit 0
-        fi
-        
-        if [[ -z "$TAG" ]]; then
-          echo "::error::Release Tag is Empty (Set Tag or  Environment CPU)"
-          exit 1
-        fi
-        
-        # Each Release Asset must be Smaller than 2 GiB
-        if (( $(stat -c %s "$TAR") >= 2147483648 )); then
-          echo "::warning::CCache Tarball is 2 GiB or Larger, Skipping Upload"
-          exit 0
-        fi
-        
-        ls -lh "$TAR"
-
-        TIMESTAMP=$(TZ='Asia/Manila' date '+%Y-%m-%d %H:%M:%S GMT+0800')
-        NOTES=$(printf '%s\n' \
-          "📦 Compiler Cache Tarball" \
-          "└─ [Info] 🏷️ Tag      : $TAG" \
-          "└─ [Info] 🤖 Workflow : $GITHUB_WORKFLOW" \
-          "└─ [Info] 📅 Updated  : $TIMESTAMP")
-
-        # Latest = False Keeps Cache Releases From Replacing your Real
-        # 'Latest' Release; Second Check Handles Parallel Jobs
-        # Try to Create the Same Release at Once
-        if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-          echo "└─ [Info] 🚀 Creating GitHub Release : $TAG"
-          gh release create "$TAG" --repo "$REPO" --latest=false \
-            --title "CCache - $TAG" --notes "$NOTES" \
-            || gh release view "$TAG" --repo "$REPO" >/dev/null
-        fi
-
-        # Retry Temporary Network or API Failures
-        for attempt in 1 2 3; do
-          if gh release upload "$TAG" "$TAR" --repo "$REPO" --clobber; then
-            break
-          fi
-          
-          if (( attempt == 3 )); then
-            echo "::error::CCache Upload Failed After 3 Attempts"
-            exit 1
-          fi
-          
-          echo "└─ [Info] 🔁 Upload Failed, Retrying ($attempt/3)..."
-          sleep $(( attempt * 10 ))
-          
-        done
-
-        # Refresh the 'Updated' Time (Failure Here is Not Critical)
-        gh release edit "$TAG" --repo "$REPO" --notes "$NOTES" \
-          || echo "::warning::Could Not Update Release Notes"
-        echo "└─ [Info] 🎉 CCache Uploaded : $TAG ($TIMESTAMP)"
-
     - name: 📝 Write Job Summary
       shell: bash
       env:
@@ -210,5 +127,6 @@ runs:
           if [[ -n "$NOMOUNTSHA" ]]; then
             echo "└─ NoMount Commit : \`$NOMOUNTSHA\`"
           fi
-          
+
         } >> "$GITHUB_STEP_SUMMARY"
+        
