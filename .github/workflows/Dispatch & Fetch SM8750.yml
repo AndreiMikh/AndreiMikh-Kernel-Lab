@@ -1,5 +1,5 @@
 name: ☘️ Dispatch & Fetch SM8750
-# Inputs, Choices and Defaults Mirror Main.yml
+# Inputs, Choices and Defaults Mirror of the Selected Workflow to Trigger
 on:
   workflow_dispatch:
     inputs:
@@ -240,7 +240,7 @@ jobs:
           # Workflow File Selected in the Form
           WORKFLOW="$(get TARGETWORKFLOW)"
 
-          # Fixed Values For Main.yml Inputs Not Exposed here
+          # Fixed Values For the Triggered Workflow Inputs Not Exposed here
           ARGS=(
             --repo "$REPO"
             --ref "$TARGETREF"
@@ -315,7 +315,7 @@ jobs:
           name: Meta-${{ matrix.device }}
           path: Meta/
 
-  # Combine All Run IDs Into One Device Map
+  # Combine All Run IDs into One Device Map
   merge:
     name: 🔗 Merge Run IDs
     needs: dispatch
@@ -361,7 +361,7 @@ jobs:
       matrix:
         device: ${{ fromJson(needs.matrix.outputs.devices) }}
     steps:
-      # Look Up the Run ID of This Device
+      # Look up the Run ID of this Device
       - name: 🔍 Resolve Run ID
         id: resolve
         env:
@@ -420,19 +420,26 @@ jobs:
             --pattern 'Package-*' \
             --pattern 'ManagerAPK-*'
 
-      # Count the Downloaded Files For the Summary Table
+      # Count the Downloaded Files and Read the Kernel Zip Name
       - name: 📊 Save Device Build Summary Data
+        id: summary
         env:
           RUNID: ${{ steps.resolve.outputs.runid }}
         run: |
-          set -euo pipefail          
+          set -euo pipefail
+          # Matches the Kernel Zip
+          ZIP=$(find "artifacts/$DEVICE" -type f -name "*-${DEVICE}-*.zip" -print -quit)
+          [[ -n "$ZIP" ]] || { echo "::error::No Kernel Zip Found For $DEVICE"; exit 1; }
+          NAME=$(basename "$ZIP" .zip)
           COUNT=$(find "artifacts/$DEVICE" -type f | wc -l | tr -d ' ')
-          mkdir -p "summary/$DEVICE"
+          mkdir -p "summary/$DEVICE"          
           {
             echo "DEVICE=$DEVICE"
             echo "RUNID=$RUNID"
             echo "COUNT=$COUNT"
+            echo "NAME=$NAME"
           } > "summary/$DEVICE/summary.txt"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
       # Pass the Summary to the Bundle Job
       - name: 📤 Upload Device Summary Data
@@ -446,12 +453,12 @@ jobs:
       - name: 📤 Upload Final Device Artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: Final-${{ matrix.device }}
+          name: ${{ steps.summary.outputs.name }}
           path: artifacts/${{ matrix.device }}/
           if-no-files-found: error
           retention-days: 1
 
-  # Combine All Device Files and Publish the Release
+  # Combine All Device Files and Publish Release
   bundle:
     name: 📦 Bundle SM8750
     needs: fetch
@@ -501,12 +508,15 @@ jobs:
       # Sort the Files Into One Folder Per Device
       - name: 📂 Organize
         run: |
+          set -euo pipefail
           mkdir -p Final
-          for dir in bundle/Final-*; do
-            [[ -d "$dir" ]] || continue
-            dev=$(basename "$dir" | sed 's/^Final-//')
-            mkdir -p "Final/$dev"
-            cp -r "$dir"/. "Final/$dev/"
+          for FILE in bundle/Summary-*/summary.txt; do
+            [[ -f "$FILE" ]] || continue
+            DEVICE=$(sed -n 's/^DEVICE=//p' "$FILE")
+            NAME=$(sed -n 's/^NAME=//p' "$FILE")
+            [[ -n "$NAME" && -d "bundle/$NAME" ]] || { echo "::error::Missing Files For $DEVICE"; exit 1; }
+            mkdir -p "Final/$DEVICE"
+            cp -r "bundle/$NAME"/. "Final/$DEVICE/"
           
           done
 
