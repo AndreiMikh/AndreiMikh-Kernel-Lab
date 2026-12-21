@@ -1,15 +1,19 @@
 # Upload Compiler Cache
-# Called by the Upload-Compiler Cache Job, Which Needs a Checkout Step First
+# Called by the Upload Compiler Cache Job, Which Needs a Checkout Step First
 name: Upload Compiler Cache
 description: Download the Compiler Cache Tarball Artifact, Upload it as a GitHub Release Asset, then Delete the Artifact
+
 # Composite Actions Cannot Read the Needs Context of the Calling Job, Job Passes those Values in as Inputs
 inputs:
+  # Tarball Path From the Build Job
   TARSRC:
     description: Tarball Path Reported by the Build Job (Only the File Name is Used)
     required: true
+  # Release Tag, Which is the Target CPU
   TAG:
     description: Release Tag (Target CPU)
     required: true
+  # Token Used by the GitHub CLI
   GHTOKEN:
     description: GitHub Token With Contents Write and Actions Write Permission
     required: true
@@ -17,6 +21,7 @@ inputs:
 # Job Settings, Stay in the Workflow
 runs:
   using: composite
+  # Steps Run in Order, and a Failed Step Stops the Ones After it
   steps:
     # Fetch the Tarball Staged by the Kernel Build Job
     - name: 📥 Download Compiler Cache Tarball
@@ -33,10 +38,10 @@ runs:
       # Values Go Through Environment, Never Directly into the Script
       env:
         REPO: ${{ github.repository }}
-        WORKFLOWNAME: ${{ github.workflow }}
-        GHTOKEN: ${{ inputs.GHTOKEN }}
+        GH_TOKEN: ${{ inputs.GHTOKEN }}
         TARSRC: ${{ inputs.TARSRC }}
         TAG: ${{ inputs.TAG }}
+        WORKFLOWNAME: ${{ github.workflow }}
       run: |
         # Enable Strict Bash Error Handling
         set -Eeuo pipefail
@@ -44,13 +49,13 @@ runs:
         # Artifact Keeps Only the File Name, so Rebuild the Downloaded Path
         TAR="ccache/$(basename "$TARSRC")"
 
-        # Missing Cache Should Not Fail a Successful Kernel Build
+        # A Missing Cache Should Not Fail a Successful Kernel Build
         if [[ ! -f "$TAR" ]]; then
           echo "::warning::Compiler Cache Tarball Not Found, Skipping Upload : $TAR"
           exit 0
         fi
 
-        # Release Tag Comes From the CPU Output, so it must Exist
+        # The Release Tag Comes From the CPU Output, so it Must Exist
         if [[ -z "$TAG" ]]; then
           echo "::error::Release Tag is Empty (CPU Output is Missing)"
           exit 1
@@ -77,6 +82,7 @@ runs:
         # 'Latest' Release; Second Check Handles Parallel Runs
         # Trying to Create the Same Release at Once
         if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+          # Create the Release Only When it Does Not Exist Yet
           echo "└─ [Info] 🚀 Creating GitHub Release : $TAG"
           gh release create "$TAG" --repo "$REPO" --latest=false \
             --title "CCache - $TAG" --notes "$NOTES" \
@@ -85,17 +91,20 @@ runs:
 
         # Retry Temporary Network or API Failures
         for attempt in 1 2 3; do
+          # Clobber Replaces an Older Cache With the Same File Name
           if gh release upload "$TAG" "$TAR" --repo "$REPO" --clobber; then
             # Mark the Upload as Successful so the Artifact Can be Deleted
             echo "uploaded=true" >> "$GITHUB_OUTPUT"
             break
           fi
 
+          # Give Up After the Third Failed Attempt
           if (( attempt == 3 )); then
             echo "::error::Compiler Cache Upload Failed After 3 Attempts"
             exit 1
           fi
 
+          # Wait Longer Before Each New Attempt (10s, then 20s)
           echo "└─ [Info] 🔁 Upload Failed, Retrying ($attempt/3)..."
           sleep $(( attempt * 10 ))
         
@@ -104,33 +113,37 @@ runs:
         # Refresh the 'Updated' Time (Failure Here is Not Critical)
         gh release edit "$TAG" --repo "$REPO" --notes "$NOTES" \
           || echo "::warning::Could Not Update Release Notes"
+        
         echo "└─ [Info] 🎉 Compiler Cache Uploaded : $TAG ($TIMESTAMP)"
 
     # Delete the Staged Artifact Only After the Release Upload Succeeded
     # (Skipped or Failed Uploads Keep it Until its 1-Day Retention Expires)
+    # Frees the Artifact Storage Used by the Tarball
     - name: 🧹 Delete Compiler Cache Tarball Artifact
       if: ${{ steps.upload.outputs.uploaded == 'true' }}
+      # Bash Shell for the Cleanup Script
       shell: bash
+      # Repository, Token and Run ID Needed by the GitHub API
       env:
         REPO: ${{ github.repository }}
-        GHTOKEN: ${{ inputs.GHTOKEN }}
+        GH_TOKEN: ${{ inputs.GHTOKEN }}
         RUNID: ${{ github.run_id }}
       run: |
         # Enable Strict Bash Error Handling
         set -Eeuo pipefail
 
-        # Find the Artifact of this Run (Cleanup Failure Should Not Fail the Job)
+        # Find the Artifact of This Run (Cleanup Failure Should Not Fail the Job)
         if ! IDS=$(gh api "repos/$REPO/actions/runs/$RUNID/artifacts?name=CCache-Tarball" --jq '.artifacts[].id'); then
-          echo "::warning::Could Not List the Compiler Cache-Tarball Artifact"
+          echo "::warning::Could Not List the Compiler Cache Tarball Artifact"
           exit 0
         fi
 
         # Delete Each Matching Artifact by ID
         for id in $IDS; do
           if gh api -X DELETE "repos/$REPO/actions/artifacts/$id"; then
-            echo "└─ [Info] 🧹 Deleted Compiler Cache-Tarball Artifact : $id"
+            echo "└─ [Info] 🧹 Deleted Compiler Cache Tarball Artifact : $id"
           else
-            echo "::warning::Could Not Delete Compiler Cache-Tarball Artifact : $id"
+            echo "::warning::Could Not Delete Compiler Cache Tarball Artifact : $id"
           fi
         
         done
