@@ -7,13 +7,15 @@ import kotlin.system.exitProcess
 // ====================================================
 val workDir = args.getOrNull(0) ?: "kernel_workspace/kernel_platform/common"
 val patchPath = args.getOrNull(1) ?: run {
-    println("Usage: kotlin Fork-SuSFS-Context.kts <WorkDir> <PatchFile>")
+    println("usage: <script> <workdir> <patchfile>")
     exitProcess(1)
 }
 
 fun f(relPath: String) = File(workDir, relPath)
 fun File.rel(): String = this.path.removePrefix("$workDir/").removePrefix("$workDir\\")
-fun logContext(file: File, detail: String) = println("[Context] ${file.rel()} | $detail")
+// keep printed names in small letters without underscores
+fun String.plain(): String = replace(Regex("_+"), " ").lowercase()
+fun logContext(file: File, detail: String) = println("[context] ${file.rel()} | $detail".plain())
 
 // ====================================================
 // SUSFS Patch Context Restoration
@@ -82,7 +84,7 @@ fun ensureContextStub(inc: String): File? {
 // Restore Missing Include Context Before the SUSFS Patch is Applied
 fun restoreContext(patch: File) {
     if (!patch.exists()) {
-        println("[Context] patch not found: ${patch.path}")
+        println("[context] patch not found: ${patch.path.plain()}")
         exitProcess(2)
     }
     val plan = parsePatchContext(patch.readLines())
@@ -119,7 +121,7 @@ fun restoreContext(patch: File) {
             touched = true
         }
     }
-    if (!touched) println("[Context] already complete, nothing to restore")
+    if (!touched) println("[context] already complete, nothing to restore")
 }
 
 restoreContext(File(patchPath))
