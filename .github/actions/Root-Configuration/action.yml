@@ -6,7 +6,7 @@ description: Configure and Install Selected Kernel Root Engine
 #   2. Downloads Engine's Setup Script From Exact Requested Commit
 #   3. Runs setup Script, then Pins Cloned Source to Same Commit
 #   4. Applies Engine-Specific Tweaks (Branding, SuSFS, Fallback Version)
-# Supported Engines : SukiSU-Nova, BakaSU, KernelSU-Next, KernelSU
+# Supported Engines : SukiSU-Nova, BakaSU, KernelSU-Next, KernelSU, FinaSU
 # SukiSU-Nova-Main Source Fallback :
 #   When the Resolver Switched to the GitHub Fallback Repository (ROOTSOURCEFALLBACK = TRUE)
 #   Setup Script Comes From the Fallback Commit and Any 'Git Clone' of the Failed
@@ -64,6 +64,20 @@ inputs:
     description: Primary Source Repository Replaced by the Fallback (Used to Redirect Clones)
     required: false
     default: ""
+  # Custom Kernel Full Version (SukiSU-Nova and FinaSU)
+  KERNELFULLVERSION:
+    description: Custom Kernel Full Version (Empty = Crimson-<Manager Tag>)
+    required: false
+    default: ""
+  # Signature of the FinaSU Manager APK to Trust (FinaSU Only)
+  FINASUMANAGERSIZE:
+    description: FinaSU Manager Certificate Size in Hex
+    required: false
+    default: ""
+  FINASUMANAGERHASH:
+    description: FinaSU Manager Certificate SHA-256 Hash
+    required: false
+    default: ""
 # Expose Root Engine Metadata to Calling Workflow
 # Values are Written to Output at the End of Step Below
 outputs:
@@ -100,6 +114,9 @@ runs:
         ROOTSOURCEFALLBACK: ${{ inputs.ROOTSOURCEFALLBACK }}
         ROOTSOURCEBRANCH: ${{ inputs.ROOTSOURCEBRANCH }}
         ROOTSOURCEPRIMARYREPO: ${{ inputs.ROOTSOURCEPRIMARYREPO }}
+        KERNELFULLVERSION: ${{ inputs.KERNELFULLVERSION }}
+        FINASUMANAGERSIZE: ${{ inputs.FINASUMANAGERSIZE }}
+        FINASUMANAGERHASH: ${{ inputs.FINASUMANAGERHASH }}
         # Directory Holding SuSFS Patch Files (Caller Environment)
         PATCHDIR: ${{ env.PATCHDIR }}
         # Temporary Working Directory Provided by the Runner
@@ -559,6 +576,74 @@ runs:
           echo "└─ [Info] 🎉 Additional SuSFS Integration Completed Successfully"
         }
 
+        # Section 6B : Kernel Full Version (SukiSU-Nova and FinaSU)
+        # Edit the Default Below, or Pass 'KERNELFULLVERSION' From the Workflow
+        KERNELFULLNAME="${KERNELFULLVERSION:-Crimson-${MANAGERTAG}}"
+        
+        # Value is Written Into 'sed' and Build Files, so Only Safe Characters are Accepted
+        if [[ ! "$KERNELFULLNAME" =~ ^[A-Za-z0-9._@+-]+$ ]]; then
+          echo "└─ [Warn] ⚠️ Invalid Kernel Full Version : $KERNELFULLNAME"
+          echo "└─ [Info] Allowed : Letters, Numbers and . _ @ + -"
+          exit 1
+        fi
+
+        # Should Run From Inside Engine Source Directory (Relative Path)
+        applykernelfullversion() {
+          # Locate Makefile or Kbuild Containing Kernel Full Version
+          # First Match Wins, Search Order : Kernel / Files Before Root Files
+          # (Built-in can Use '=' / '?=' or Keep it in Another Build File, so Every
+          #  Build File Under 'Kernel' is Searched Last)
+          KVERSIONFILE=""
+          mapfile -t BUILDFILES < <(
+            find kernel -type f \( -name Makefile -o -name Kbuild -o -name '*.mk' \) 2>/dev/null | sort
+          )
+          for file in kernel/Makefile kernel/Kbuild Makefile Kbuild "${BUILDFILES[@]}"; do
+            if [[ -f "$file" ]] &&
+               grep -qE '^[[:space:]]*(override[[:space:]]+)?KSU_VERSION_FULL[[:space:]]*[:?]*=' "$file"; then
+              KVERSIONFILE="$file"
+              break
+            fi
+
+          done
+
+          # No Variable Assignment : Look For the Compiler Flag Itself
+          KFLAGFILE=""
+          if [[ -z "$KVERSIONFILE" ]]; then
+            for file in kernel/Makefile kernel/Kbuild Makefile Kbuild "${BUILDFILES[@]}"; do
+              if [[ -f "$file" ]] && grep -q -e '-DKSU_VERSION_FULL=' "$file"; then
+                KFLAGFILE="$file"
+                break
+              fi
+
+            done
+          fi
+
+          # Apply Custom Kernel Full Version
+          if [[ -n "$KVERSIONFILE" ]]; then
+            # Use Custom Name, Default is Resolved Manager Tag with 'Crimson' Branding
+            sed -i -E \
+              "s|^[[:space:]]*(override[[:space:]]+)?KSU_VERSION_FULL[[:space:]]*[:?]*=.*|KSU_VERSION_FULL := ${KERNELFULLNAME}|" \
+              "$KVERSIONFILE"
+            echo "└─ [Info] 📌 Modified File       : $KVERSIONFILE"
+            echo "└─ [Info] 📌 Kernel Full Version : ${KERNELFULLNAME}"
+          elif [[ -n "$KFLAGFILE" ]]; then
+            # Replace the Quoted Value Passed to the Compiler
+            sed -i -E \
+              's|-DKSU_VERSION_FULL=\\"[^"]*"|-DKSU_VERSION_FULL=\\"'"${KERNELFULLNAME}"'\\"|g' \
+              "$KFLAGFILE"
+            echo "└─ [Info] 📌 Modified File       : $KFLAGFILE"
+            echo "└─ [Info] 📌 Kernel Full Version : ${KERNELFULLNAME}"
+          else
+            # Warn if Full Version Definition Cannot be Located
+            # (Non-Fatal, Build Continues with Upstream Version String)
+            echo "└─ [Warn] ⚠️ Kernel Full Version Not Found"
+            echo "└─ [Info] 📂 Current Directory : $PWD"
+            
+            # Display Existing Definitions to Help Diagnose Missing Entry
+            grep -rnE 'VERSION_FULL|KSU_VERSION[A-Z_]*[[:space:]]*[:?+]?=' kernel Makefile Kbuild 2>/dev/null || true
+          fi
+        }
+
         # Section 7 : Engine-Specific Setup
         # Execute Setup and Configuration Steps For Selected Engine
         case "$ROOTENGINE" in
@@ -581,69 +666,18 @@ runs:
             # Apply Additional SuSFS Integration For SukiSU-Nova Main Branch
             applysukisususfs
             
-            # Locate Makefile or Kbuild Containing Kernel Full Version
-            # First Match Wins, Search Order : Kernel / Files Before Root Files
-            # (Built-in can Use '=' / '?=' or Keep it in Another Build File, so Every
-            #  Build File Under 'Kernel' is Searched Last)
-            KVERSIONFILE=""
-            mapfile -t BUILDFILES < <(
-              find kernel -type f \( -name Makefile -o -name Kbuild -o -name '*.mk' \) 2>/dev/null | sort
-            )
-            for file in kernel/Makefile kernel/Kbuild Makefile Kbuild "${BUILDFILES[@]}"; do
-              if [[ -f "$file" ]] &&
-                 grep -qE '^[[:space:]]*(override[[:space:]]+)?KSU_VERSION_FULL[[:space:]]*[:?]*=' "$file"; then
-                KVERSIONFILE="$file"
-                break
-              fi
-
-            done
-
-            # No Variable Assignment : Look For the Compiler Flag Itself
-            KFLAGFILE=""
-            if [[ -z "$KVERSIONFILE" ]]; then
-              for file in kernel/Makefile kernel/Kbuild Makefile Kbuild "${BUILDFILES[@]}"; do
-                if [[ -f "$file" ]] && grep -q -e '-DKSU_VERSION_FULL=' "$file"; then
-                  KFLAGFILE="$file"
-                  break
-                fi
-
-              done
-            fi
-
-            # Apply Custom SukiSU-Nova Kernel Full Version
-            if [[ -n "$KVERSIONFILE" ]]; then
-              # Use Resolved Manager Tag and Custom 'Crimson' Branding
-              sed -i -E \
-                "s|^[[:space:]]*(override[[:space:]]+)?KSU_VERSION_FULL[[:space:]]*[:?]*=.*|KSU_VERSION_FULL := Crimson-${MANAGERTAG}|" \
-                "$KVERSIONFILE"
-              echo "└─ [Info] 📌 Modified File       : $KVERSIONFILE"
-              echo "└─ [Info] 📌 Kernel Full Version : Crimson-${MANAGERTAG}"
-            elif [[ -n "$KFLAGFILE" ]]; then
-              # Replace the Quoted Value Passed to the Compiler
-              sed -i -E \
-                's|-DKSU_VERSION_FULL=\\"[^"]*"|-DKSU_VERSION_FULL=\\"Crimson-'"${MANAGERTAG}"'\\"|g' \
-                "$KFLAGFILE"
-              echo "└─ [Info] 📌 Modified File       : $KFLAGFILE"
-              echo "└─ [Info] 📌 Kernel Full Version : Crimson-${MANAGERTAG}"
-            else
-              # Warn if Full Version Definition Cannot be Located
-              # (Non-Fatal, Build Continues with Upstream Version String)
-              echo "└─ [Warn] ⚠️ Kernel Full Version Not Found"
-              echo "└─ [Info] 📂 Current Directory : $PWD"
-              
-              # Display Existing Definitions to Help Diagnose Missing Entry
-              grep -rnE 'VERSION_FULL|KSU_VERSION[A-Z_]*[[:space:]]*[:?+]?=' kernel Makefile Kbuild 2>/dev/null || true
-            fi
-
+            # Apply Custom Kernel Full Version
+            applykernelfullversion
+            
             # SukiSU-Nova-Buil-tin : Last Compiler Flags Win, so Version and Full Version
             # Stay Correct Even Though Git History Here Belongs to 'Built-in'
             if [[ "$ROOTBRANCHSOURCE" == "SukiSU-Nova-Builtin" ]]; then
               printf '\n%s\n%s\n' \
                 "CFLAGS_core/init.o += -UKSU_VERSION -DKSU_VERSION=${KSUVERSION}" \
-                "CFLAGS_core/init.o += -UKSU_VERSION_FULL -DKSU_VERSION_FULL=\\\"Crimson-${MANAGERTAG}\\\"" \
+                "CFLAGS_core/init.o += -UKSU_VERSION_FULL -DKSU_VERSION_FULL=\\\"${KERNELFULLNAME}\\\"" \
                 >> kernel/Kbuild
               echo "└─ [Info] 📌 Built-in Version      : $KSUVERSION"
-              echo "└─ [Info] 📌 Built-in Full Version : Crimson-${MANAGERTAG}"
+              echo "└─ [Info] 📌 Built-in Full Version : ${KERNELFULLNAME}"
             fi
 
             # Export Version Metadata and Configure Fallback Version
@@ -740,6 +774,60 @@ runs:
             echo "└─ [Info] 🎉 KernelSU Setup Complete"
             ;;
 
+          FinaSU)
+            # Install FinaSU Using Pinned Commit
+            # Note : FinaSU 'Setup Script' Takes a Commit / Tag as its Argument (Defaults to 'Dev'),
+            #        so the Full Commit SHA is Passed, and Source is Cloned into 'FinaSU'
+            echo "└─ [Info] 🚀 Setting Up FinaSU..."
+            
+            # Validate Manager Signature Settings Before Any Setup Work
+            if [[ -n "$FINASUMANAGERSIZE" || -n "$FINASUMANAGERHASH" ]]; then
+              if [[ ! "$FINASUMANAGERSIZE" =~ ^0x[0-9a-fA-F]+$ ||
+                    ! "$FINASUMANAGERHASH" =~ ^[a-f0-9]{64}$ ]]; then
+                echo "└─ [Warn] ⚠️ Invalid FinaSU Manager Signature (Both Size and Hash are Required)"
+                exit 1
+              fi
+            fi
+
+            setupengine "$KSUREPO" "$MANAGERBRANCH" "$ROOTCOMMIT" "$ROOTCOMMIT"
+            
+            # Enter Installed FinaSU Directory
+            cd FinaSU || {
+              echo "└─ [Warn] ⚠️ FinaSU Directory Not Found"
+              exit 1
+            }
+
+            # Pin Existing Clone to Exact Verified Commit
+            checkoutrootcommit "$PWD" "$ROOTCOMMIT" "$MANAGERBRANCH"
+            
+            # Apply Custom Kernel Full Version
+            applykernelfullversion
+            
+            # Trust the FinaSU Manager Signature (Second Signature Slot)
+            # Written into Kbuild so it Works Without Passing Variables to 'Make'
+            if [[ -n "$FINASUMANAGERSIZE" ]]; then
+              sed -i "1i KSU_EXPECTED_SIZE2 := ${FINASUMANAGERSIZE}\nKSU_EXPECTED_HASH2 := ${FINASUMANAGERHASH}\nKSU_SECOND_SIGNATURE_RELEASE := 1" kernel/Kbuild
+              echo "└─ [Info] 📌 FinaSU Manager Signature : $FINASUMANAGERSIZE"
+            else
+              echo "::warning::FinaSU Manager Signature Not Set, the Official FinaSU Manager may Not be Recognized"
+            fi
+
+            # Export Version Metadata and Configure Fallback Version
+            recordrootversion
+            configureksuversionfallback
+            
+            # Options Required by a Built-in FinaSU (Skipped When Not Defined / Missing)
+            if [[ -n "${DEFCONFIG:-}" && -f "$DEFCONFIG" ]]; then
+              for option in CONFIG_KSU CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL CONFIG_HEADERS_INSTALL; do
+                sed -i "/^${option}=/d;/^# ${option} is not set/d" "$DEFCONFIG"
+                echo "${option}=y" >> "$DEFCONFIG"
+        
+              done
+            fi
+
+            echo "└─ [Info] 🎉 FinaSU Setup Complete"
+            ;;
+
           *)
             # Reject Any Root Engine that is Not Explicitly Supported
             echo "└─ [Warn] ⚠️ Unsupported Root Engine : $ROOTENGINE"
@@ -769,3 +857,4 @@ runs:
         echo "└─ [Info] 📁 Setup Argument    : ${BRANCHPATH:-None}"
         echo "└─ [Info] 🔄 Source Fallback   : $ROOTSOURCEFALLBACK"
         echo "------------------------------"
+        
