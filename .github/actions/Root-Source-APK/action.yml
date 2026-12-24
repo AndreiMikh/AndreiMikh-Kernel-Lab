@@ -1,11 +1,16 @@
 # Root Source Manager APK Resolver Composite Action
 # Purpose :
 #   Finds, Downloads, Verifies and Uploads the Manager APK that Belongs to
-#   Selected Root Engine AND the Selected Commit, Using Whatever Host
+#   Selected Root Engine and the Selected Commit, Using Whatever Host
 #   Engine's Releases / Artifacts Live on
 # Supports Two Host Types :
 #   - Self-Hosted Forgejo + Codeberg (SukiSU-Nova)  -> Source Chain Below
 #   - GitHub (KernelSU-Next, BakaSU, KernelSU)       -> APK From Artifacts of a Successful Build Manager Run
+#   - GitHub (FinaSU)                                -> Source Chain Below
+# FinaSU Source Chain (First Source That Yields a Verified APK Wins) :
+#   1. 'Manager' Artifact of a Build Manager Run on the Exact Commit
+#   2. 'Manager' Artifact of the Newest Build Manager Run on the Branch   (Skipped When STRICTCOMMIT = TRUE)
+#   3. APK of the Latest Stable GitHub Release                            (Skipped When STRICTCOMMIT = TRUE)
 # SukiSU-Nova Source Chain (First Source That Yields a Verified APK Wins) :
 #   Exact Phase (Commit / Version Code Must Match)
 #     1. Codeberg Artifact Repository   <CODEBERGARTIFACTREPO>  (CI Artifact 'sukisu-manager')
@@ -325,6 +330,7 @@ runs:
                 index(tolower($1), tolower(abi)) > 0 || index(tolower($1), "universal") > 0
               ' <<< "$list"
             )"
+        
             if [[ -n "$filtered" ]]; then
               list="$filtered"
             else
@@ -358,7 +364,7 @@ runs:
 
         # Section 3 : Self-Hosted Sources (SukiSU-Nova)
         # Every Source Function Below Fills MANAGERAPKDIR and Returns 0 / 1
-        # They Also Set MATCHLEVEL and Selected Run When They Know Them
+        # Also Set MATCHLEVEL and Selected Run When they Know them
         # Source A : Codeberg Artifact Repository
         #   Layout of Repository is Written by CI ('CI Artifact Put' / Codeberg-Release. Script)
         #   So the Matcher is Tolerant : Commit may be in Tag, Name, Body or Asset Names
@@ -506,7 +512,7 @@ runs:
         # Source C : LAN Artifact Server (Scripts / Host / Artifact-Server Script)
         #   Serves /ci/runs Read-Only : <Host>:18080 / <Run ID> / <Artifact> / <File>
         #   Only Reachable From Self-Hosted Runners, Silently Skipped Everywhere Else
-        #   Argument : Exact = Only Runs Proven to Belong to The Commit
+        #   Argument : Exact = Only Runs Proven to Belong to the Commit
         fromlan() {
           local mode="${1:-any}" base runidx runsha rundb id listing files f tried=0
           if [[ -z "${ARTIFACTLANURLS//[[:space:]]/}" ]]; then
@@ -566,7 +572,7 @@ runs:
 
         # Source E : Forgejo Actions Runs (Job Page / Artifact Link, Same Way a Browser Does)
         #   Argument : Exact = Only Runs Built on Commit, Any = Newest Run that has Artifact
-        # Open Job Page in Headless Chromium and Tap Red Chinese 下载 (Download) Link
+        # Open Job Page in Headless Chromium and Tap (Download) Link
         # (Last Resort, Used Only When Plain HTTP Could Not Get the Artifact)
         PWOK=""
         PWTRIES=0
@@ -795,7 +801,7 @@ runs:
               fi
 
             done <<< "$urls"
-            # Nothing Worked Over Plain HTTP : Tap Red 下载 Link in a Real Browser
+            # Nothing Worked Over Plain HTTP : Tap Link in a Real Browser
             if [[ "$found" != true && -n "${JOBPAGE:-}" && "$PWTRIES" -lt 3 ]]; then
               PWTRIES=$((PWTRIES + 1))
               if tapdownload "$JOBPAGE" "$ARTIFACTHINT"; then
@@ -821,7 +827,7 @@ runs:
               return 0
             fi
 
-            echo "└─ [Skip] ♻️ No Manager APK in This Run"
+            echo "└─ [Skip] ♻️ No Manager APK in this Run"
           done <<< "$CANDIDATES"
           return 1
         }
@@ -847,7 +853,7 @@ runs:
 
         # Whole SukiSU-Nova Source Chain (See File Header For the Order)
         selfhostedchain() {
-          # ---- Exact Phase : Build Must Belong to The Selected Commit -----------
+          # Exact Phase : Build Must Belong to The Selected Commit
           trysource "codeberg-artifact" fromcodebergartifacts 50 && return 0
           trysource "lan-artifact" fromlan exact && return 0
           trysource "codeberg-release" fromreleaserepo "$CODEBERGREPOSITORY" 50 \
@@ -1108,8 +1114,187 @@ runs:
           fi
         }
 
+        # Section 4B : GitHub Source (FinaSU)
+        # Authenticated GET Against the GitHub REST API (Extra Arguments Become Query Parameters)
+        finasuget() {
+          local path="$1"
+          shift
+          curl --fail --silent --show-error --get \
+            --retry 3 --connect-timeout 30 \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$@" \
+            "https://api.github.com/repos/${RELEASEREPOSITORY}/${path}"
+        }
+
+        # Walk Runs of a Run List (JSON), Newest First, Until One Gives the 'Manager' Artifact
+        #   Pull Request and Fork Runs are Ignored (Signed with a Temporary Key)
+        #   Artifact Name must Match Exactly ('manager-Gradle' is an Unfinished APK)
+        #   Run Conclusion is Not Checked : 'Manager' is Only Uploaded After Signing Succeeds
+        finasufromruns() {
+          local runsjson="$1" runid runsha url tmp
+          while read -r runid runsha; do
+            [[ -n "${runid:-}" ]] || continue
+            echo "└─ [Info] 🔍 Run ID : $runid (${runsha:0:7})"
+            url="$(
+              finasuget "actions/runs/${runid}/artifacts" \
+                --data-urlencode "name=${ARTIFACTHINT}" 2>/dev/null |
+              jq -r --arg name "$ARTIFACTHINT" '
+                [.artifacts[]? | select(.expired == false and .name == $name)]
+                | .[0].archive_download_url // empty
+              ' || true
+            )"
+        
+            if [[ -z "$url" ]]; then
+              echo "└─ [Skip] ♻️ No '$ARTIFACTHINT' Artifact in This Run"
+              continue
+            fi
+
+            echo "└─ [Info] ⬇️ Downloading Manager Artifact"
+            tmp="${TEMPDIR}/finasu-artifact.zip"
+            rm -f "$tmp"
+            if ! curl --location --fail --silent --show-error \
+                 --retry 5 --retry-all-errors --retry-delay 3 \
+                 --connect-timeout 30 --max-time 600 \
+                 -H "Authorization: Bearer $GITHUB_TOKEN" \
+                 -H "Accept: application/vnd.github+json" \
+                 -o "$tmp" "$url"; then
+              echo "└─ [Warn] ⚠️ Artifact Download Failed, Skipping"
+              rm -f "$tmp"
+              continue
+            fi
+
+            unpackfile "$tmp" || true
+            verifyapks
+            if haveapk; then
+              selectedrun="$runid"
+              if [[ "${runsha,,}" == "${ROOTCOMMIT,,}" ]]; then
+                MATCHLEVEL="commit"
+              else
+                MATCHLEVEL="none"
+              fi
+
+              return 0
+            fi
+
+          done < <(
+            jq -r --arg repo "$RELEASEREPOSITORY" '
+              [
+                .workflow_runs[]?
+                | select(.status == "completed")
+                | select(.event != "pull_request")
+                | select((.head_repository.full_name // "" | ascii_downcase) == ($repo | ascii_downcase))
+              ]
+              | sort_by(.created_at)
+              | reverse
+              | .[]
+              | "\(.id) \(.head_sha)"
+            ' <<< "$runsjson" 2>/dev/null || true
+          )
+          return 1
+        }
+
+        # Download the APK Assets of the Latest Stable Release (Manager Tag First)
+        finasufromrelease() {
+          local rel=""
+          if [[ -n "$MANAGERTAG" ]]; then
+            rel="$(finasuget "releases/tags/$(urlencode "$MANAGERTAG")" 2>/dev/null || true)"
+          fi
+
+          if ! jq -e '[.assets[]? | select(.name | test("\\.apk$"; "i"))] | length > 0' >/dev/null 2>&1 <<< "${rel:-null}"; then
+            rel="$(finasuget "releases/latest" 2>/dev/null || true)"
+          fi
+
+          rel="$(
+            jq -c '
+              . + {_assets: [.assets[]? | select(.name | test("\\.apk$"; "i"))]}
+              | select((._assets | length) > 0)
+            ' <<< "${rel:-null}" 2>/dev/null || true
+          )"
+        
+          if [[ -z "$rel" ]]; then
+            echo "└─ [Skip] ♻️ No Release with APK Assets"
+            return 1
+          fi
+
+          echo "└─ [Info] 🏷️ Release : $(jq -r '.tag_name' <<< "$rel")"
+          downloadassets "$rel"
+          verifyapks
+          haveapk || return 1
+          selectedrun="$(jq -r '.id // empty' <<< "$rel")"
+          MATCHLEVEL="none"
+        }
+
+        fromfinasu() {
+          local workflowid runsjson
+          ARTIFACTHINT="${MANAGERARTIFACT:-manager}"
+          echo "└─ [Info] 🔎 Discovering Manager Build Workflow..."
+          echo "└─ [Info] 🔖 Requested Commit : $ROOTCOMMIT"
+          workflowid="$(
+            finasuget "actions/workflows" --data-urlencode "per_page=100" |
+            jq -r '
+              [
+                .workflows[]?
+                | select(.state == "active")
+                | select((.name // "" | ascii_downcase) == "build manager")
+              ]
+              | .[0].id // empty
+            ' || true
+          )"
+
+          if [[ -n "$workflowid" ]]; then
+            echo "└─ [Info] 🆔 Discovered Workflow ID: $workflowid"
+            echo "------------------------------"
+            echo "└─ [Info] 🧭 Source : Exact Commit Run"
+            runsjson="$(
+              finasuget "actions/workflows/${workflowid}/runs" \
+                --data-urlencode "head_sha=${ROOTCOMMIT}" \
+                --data-urlencode "per_page=20" || true
+            )"
+            if finasufromruns "$runsjson"; then
+              MANAGERSOURCE="github-actions"
+              return 0
+            fi
+
+          else
+            echo "└─ [Warn] ⚠️ No Active Manager Build Workflow Found"
+          fi
+
+          if [[ "$STRICTCOMMIT" == "true" ]]; then
+            echo "└─ [Warn] ⚠️ STRICTCOMMIT Enabled, Not Falling Back to a Build of Another Commit"
+            return 0
+          fi
+
+          if [[ -n "$workflowid" ]]; then
+            echo "------------------------------"
+            echo "└─ [Info] 🧭 Source : Newest Run on Branch '$BRANCH'"
+            runsjson="$(
+              finasuget "actions/workflows/${workflowid}/runs" \
+                --data-urlencode "branch=${BRANCH}" \
+                --data-urlencode "status=completed" \
+                --data-urlencode "per_page=20" || true
+            )"
+     
+            if finasufromruns "$runsjson"; then
+              MANAGERSOURCE="github-actions (newest)"
+              echo "::warning::No FinaSU Manager Build For ${ROOTCOMMIT:0:7}, Using the Newest Build on '$BRANCH'"
+              return 0
+            fi
+          fi
+
+          echo "------------------------------"
+          echo "└─ [Info] 🧭 Source : Latest Stable Release"
+          if finasufromrelease; then
+            MANAGERSOURCE="github-release"
+            echo "::warning::No FinaSU Manager Build Artifact Found, Using the Stable Release APK"
+          fi
+
+          return 0
+        }
+
         # Section 5 : Initialise
         echo "└─ [Info] 🚀 APK Resolver Started..."
+     
         # Scratch Directory : Plain Temporary
         # Every Temporary File Below Lives Under TEMPDIR
         TEMPDIR="/tmp"
@@ -1215,6 +1400,9 @@ runs:
           }
 
           selfhostedchain || true
+        elif [[ "$ROOTENGINE" == "FinaSU" ]]; then
+          # FinaSU Path (Exact Run -> Newest Run -> Stable Release)
+          fromfinasu
         else
           # GitHub Path (Actions Runs + Artifacts)
           fromgithub
@@ -1284,7 +1472,7 @@ runs:
             if [[ -z "$code" ]]; then
               echo "└─ [Info] ℹ️ $(basename -- "$apkfile") : No Version Code in Name"
             elif [[ "$code" == "$KSUVERSION" ]]; then
-              echo "└─ [Info] ✔️ $(basename -- "$apkfile") : Version Code $code Matches"
+              echo "└─ [Info] 📜 $(basename -- "$apkfile") : Version Code $code Matches"
               if [[ "$MATCHLEVEL" == "unknown" || "$MATCHLEVEL" == "none" ]]; then
                 MATCHLEVEL="version"
               fi
