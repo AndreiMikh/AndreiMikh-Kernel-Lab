@@ -6,8 +6,10 @@
 #   - Environment Delta Key Generation and Restored Fingerprint Validation
 #   - Hit-Rate Based Save Decision (Optional Save on Environment Change)
 #   - Stable TAR Ordering and Ownership
+#   - Automatic Cache Recompression and Trimming When the Cache is Too Large
 #   - Automatic ZSTD Compression-Level Selection
 #   - Archive Integrity Verification and Size-Limit Enforcement
+#   - Non-Fatal: a Failure Here Never Fails the Workflow Job
 # Requirements:
 #   - Linux Runner with GNU TAR, DU, STAT and NUMFMT
 #   - CCACHE DIR Set by an Earlier Step
@@ -16,8 +18,10 @@
 # Notes:
 #   - Archives must be Smaller than 2 GiB
 #   - Existing Cached Objects are Never Deleted on a Delta Mismatch
+#   - Least Recently Used Objects are Deleted Only to Satisfy the Size Limit
 name: 🗃️ Compiler Cache Management
 description: Validate, Archive, Verify and Maintain Kernel Compiler Cache
+# Values Passed In by the Calling Workflow
 inputs:
   BUILDCCACHE:
     description: Set to 'Disabled' to Skip Cache Management
@@ -58,12 +62,15 @@ outputs:
   deltakey:
     description: Compiler Cache Environment Delta Key
     value: ${{ steps.manageccache.outputs.deltakey }}
+# Composite Action: One Step Does All the Cache Work
 runs:
   using: composite
   steps:
     - name: 🗃️ Manage Compiler Cache
       id: manageccache
       if: ${{ inputs.BUILDCCACHE != 'Disabled' }}
+      # A Cache Failure Must Not Fail a Successful Kernel Build
+      continue-on-error: true
       shell: bash
       # Inputs Go Through Environment (Not Inline Expressions) to Prevent Script Injection
       env:
@@ -78,6 +85,7 @@ runs:
         INPUTKERNELVERSION: ${{ env.KERNELVERSION }}
         INPUTANDROIDVERSION: ${{ env.ANDROIDVERSION }}
       run: |
+        # Stop on Errors, Unset Variables and Failed Pipelines
         set -Eeuo pipefail
         # Print an Error Annotation and Stop
         fail() {
@@ -86,15 +94,18 @@ runs:
         }
 
         # Pre-Flight
+        # Check Every Required Tool Before Doing Any Work
         for COMMAND in git clang ccache sha256sum awk find du tar zstd stat numfmt mktemp head; do
           command -v "$COMMAND" >/dev/null 2>&1 || fail "Required Command Not Found : $COMMAND"
           
         done
         
+        # The Cache Directory Must be Set and Already Exist
         [[ -n "${CCACHE_DIR:-}" ]] || fail "CCACHE DIR is Not Set"
         [[ -d "$CCACHE_DIR" ]] || fail "CCACHE DIR does Not Exist : $CCACHE_DIR"
 
         # State
+        # Defaults Mean 'Do Not Save' Until Proven Otherwise
         DELTAFILE="$CCACHE_DIR/.deltakey"
         CCACHESAVE="false"
         TAR=""
@@ -103,6 +114,9 @@ runs:
         
         # One Byte Under 2 GiB, so the Limit is Strictly 'Smaller than'
         MAXSIZE=$((2 * 1024 * 1024 * 1024 - 1))
+
+        # Cache Size to Trim Down to When too Large (Leaves Headroom For TAR Overhead)
+        TRIMSIZEMIB=1900
 
         # Remove Temporary Files on Success, Failure or Cancellation
         cleanup() {
@@ -115,11 +129,13 @@ runs:
         # Delta Key
         # Changes When the Commit, Manifest, Versions, Clang or CCache Change
         echo "└─ 🔍 Generating Environment Delta Key..."
+        # Kernel Commit, or "no-git" When KERNELDIR is Not a Git Checkout
         KERNELSHA="$(git -C "$KERNELDIR" rev-parse HEAD 2>/dev/null || echo no-git)"
         if [[ "$KERNELSHA" == "no-git" ]]; then
           echo "::warning::No Git Commit Found in KERNELDIR = $KERNELDIR"
         fi
         
+        # Hash Tool Versions, then Combine Everything into One Key
         CLANGVER="$(clang --version | sha256sum | awk '{print $1}')"
         CCACHEVER="$(ccache -V | sha256sum | awk '{print $1}')"
         DELTARAW="${KERNELSHA}|${MANIFESTBASEFILE:-Unknown}|${INPUTKERNELVERSION:-Unknown}|${INPUTANDROIDVERSION:-Unknown}|${CLANGVER}|${CCACHEVER}"
@@ -137,10 +153,13 @@ runs:
         fi
 
         # Statistics
+        # A Missing Hit Rate Counts as 0, so the Cache Gets Saved
         if [[ -z "${KERNELCACHEHITRATE:-}" ]]; then
           echo "::warning::KERNELCACHEHITRATE is Not Set, Assuming 0.00"
         fi
+        
         HITRATE="${KERNELCACHEHITRATE:-0.00}"
+        # Reject Anything that is Not a Number from 0 to 100
         if ! [[ "$HITRATE" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
           ! awk -v rate="$HITRATE" 'BEGIN { exit !(rate <= 100) }'; then
           fail "Invalid Compiler Cache Hit Rate : $HITRATE"
@@ -170,7 +189,8 @@ runs:
 
         # Archive
         if [[ "$CCACHESAVE" == "true" ]]; then
-          # Refs Ruch as 'Feature / X' Contain '/'; which is Invalid in a File Name
+          # Refs Such as 'Feature / X' Contain '/', which is Invalid in a File Name
+          # Replace Unsafe File Name Characters with "-"
           SAFEREF="${REFNAME//[^A-Za-z0-9._-]/-}"
           TAR="Cache-${FILE}-${ROOTENGINE}-${SAFEREF}.tar.zst"
           TMPTAR="${TAR}.tmp"
@@ -190,15 +210,37 @@ runs:
             ccache -V
           } > "$CCACHE_DIR/.fpccache"
           
+          # Store the Key so the Next Run can Compare Against it
           printf '%s\n' "$DELTAKEY" > "$DELTAFILE"
 
+          # Print Statistics (Informational, Never Stops the Step)
+          # Sizes Below are Apparent File Sizes in Bytes
           ccache -s || true
           ORIGINALSIZE="$(du -sb "$CCACHE_DIR" | awk '{print $1}')"
           echo "└─ 📦 Cache Size : $(numfmt --to=iec "$ORIGINALSIZE")"
 
+          # Too Large: Recompress Entries First, Since it Keeps Every Object
+          if (( ORIGINALSIZE > MAXSIZE )); then
+            echo "└─ 🗜️ Cache Over 2 GiB, Recompressing Entries at ZSTD Level 9..."
+            ccache -X 9 || echo "::warning::CCache Recompression Failed"
+            ORIGINALSIZE="$(du -sb "$CCACHE_DIR" | awk '{print $1}')"
+            echo "└─ 📦 Recompressed Cache Size : $(numfmt --to=iec "$ORIGINALSIZE")"
+          fi
+
+          # Still too Large: Evict the Least Recently Used Objects
+          # (CCACHE MAXSIZE must be Overridden here, the Workflow Sets it to 4G)
+          if (( ORIGINALSIZE > MAXSIZE )); then
+            echo "└─ 🧹 Trimming Cache to ${TRIMSIZEMIB} MiB..."
+            CCACHE_MAXSIZE="${TRIMSIZEMIB}Mi" ccache -c
+            ORIGINALSIZE="$(du -sb "$CCACHE_DIR" | awk '{print $1}')"
+            echo "└─ 📦 Trimmed Cache Size : $(numfmt --to=iec "$ORIGINALSIZE")"
+          fi
+
           # Use the First (Fastest) Level that Fits; Each Retry Re-Compresses Everything
           # File MTimes are Preserved Because CCache Cleanup Uses them to Find Old Entries
           SELECTEDLEVEL=""
+        
+          # Stream TAR into ZSTD (T0 Uses All CPU Cores)
           for LEVEL in 1 3 5 7 9 11 13 15 17 19; do
             echo "└─ 🗜️ Testing ZSTD Level : $LEVEL"
             tar --sort=name --owner=0 --group=0 --numeric-owner \
@@ -215,17 +257,23 @@ runs:
             
           done
           
+          # Give up if Even the Highest Level is too Large
           [[ -n "$SELECTEDLEVEL" ]] || fail "No ZSTD level produced an archive under 2 GiB"
 
           # Verify Before Publishing the Final Name
           echo "└─ 🧪 Testing ZSTD and TAR Integrity..."
+        
+          # Check the Compressed Stream, then Read Back the TAR File List
           zstd -t "$TMPTAR"
           LISTING="$(mktemp)"
           tar --use-compress-program=zstd -tf "$TMPTAR" > "$LISTING"
           echo "└─ 📂 Archive Preview :"
           head -n 20 "$LISTING"
+     
+          # Only a Verified Archive Gets the Final Name
           mv -f "$TMPTAR" "$TAR"
 
+          # Report How much Compression Saved
           RATIO="$(awk -v a="$ARCHIVESIZE" -v o="$ORIGINALSIZE" 'BEGIN { printf "%.2f", a / o * 100 }')"
           echo "└─ 💽 Archive is ${RATIO}% of Original (Level ${SELECTEDLEVEL})"
         else
@@ -233,7 +281,7 @@ runs:
         fi
 
         # Export
-        # Environment Serves Later Steps; Output Serves the Sction Outputs
+        # Environment Serves Later Steps; Output Serves the Action Outputs
         {
           echo "CCACHESAVE=${CCACHESAVE}"
           echo "TAR=${TAR}"
