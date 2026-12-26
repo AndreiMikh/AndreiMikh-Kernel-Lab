@@ -1,0 +1,146 @@
+# Restore Stock Vendor Hooks Composite Action
+# Purpose:
+#   Add Back a Memory Vendor Hook that Google's Stock Kernel has
+#   OnePlus OSS Source Does Not
+# Why it Matters:
+#   Over-the-Air (OTA) Vendor Modules May Depend on this Hook
+#   Module that Fails to Load can Hang a Custom Recovery Such as AERA
+# Usage:
+#   MODE Restore: Run After Kernel Sources are Synced and Before Compilation
+#   MODE Verify: Run After Kernel Compilation
+name: 🪝 Stock Vendor Hooks
+description: Add Vendor Hooks Missing from the OnePlus Source, Needed by OTA Modules (AERA Boot)
+inputs:
+  MODE:
+    description: Restore (Before Compilation) or Verify (After Compilation)
+    required: true
+runs:
+  using: composite
+  steps:
+    # Stop if the Mode is Misspelled, so No Step is Silently Skipped
+    - name: 🚦 Check Mode
+      if: ${{ inputs.MODE != 'Restore' && inputs.MODE != 'Verify' }}
+      shell: bash
+      run: |
+        echo "[Warn] ⚠️ Unknown Mode"
+        echo "::error::MODE must be Restore or Verify"
+        exit 1
+
+    # Apply the Hook in Three Parts: Declaration, Call Site and Export
+    - name: 🪝 Restore Stock Vendor Hooks
+      if: ${{ inputs.MODE == 'Restore' }}
+      shell: bash
+      run: |
+        # Stop Immediately on Any Error, Unset Variable or Failed Pipe
+        set -euo pipefail
+
+        # Fail Early When the Kernel Source Path is Missing
+        if [[ -z "${COMMONKERNELFOLDER:-}" || ! -d "${COMMONKERNELFOLDER:-}" ]]; then
+          echo "[Warn] ⚠️ Kernel Source Folder is Missing"
+          echo "::error::COMMONKERNELFOLDER is Not Set or Does Not Exist"
+          exit 1
+        fi
+   
+        cd "$COMMONKERNELFOLDER"
+
+        # Fail Early if a Source File is Missing
+        echo "[Info] 🔎 Checking Source Files"
+        for f in include/trace/hooks/vmscan.h mm/vmscan.c drivers/android/vendor_hooks.c; do
+          if [[ ! -f "$f" ]]; then
+            echo "[Warn] ⚠️ Missing Source File: $f"
+            echo "::error::Missing Source File: $f"
+            exit 1
+          fi
+        
+        done
+
+        echo "[Info] 🪝 Restoring Vendor Hook"
+        python3 - <<'PY'
+
+        # Patch the Sources with Python For Exact Text Matching
+        import re, sys
+
+        # Read and Write Files Without Damaging Unusual Characters
+        def rd(p): return open(p, encoding="utf-8", errors="surrogateescape").read()
+        def wr(p, s): open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
+
+        # Track Failures so Every Problem Gets Reported Before Exit
+        ok = True
+        def info(m): print(f"[Info] ℹ️ {m}")
+        def warn(m): print(f"[Warn] ⚠️ {m}")
+
+        # Hook Name and the Three Source Files that Need it
+        name = "android_vh_mm_get_zone_mark"
+        h, c, v = "include/trace/hooks/vmscan.h", "mm/vmscan.c", "drivers/android/vendor_hooks.c"
+        hs, cs, vs = rd(h), rd(c), rd(v)
+
+        # Part 1: Declare the Hook, Unless it Already Exists
+        if f"DECLARE_HOOK({name}," in hs:
+            info("Declaration is Already Present")
+        else:
+            end = "#endif /* _TRACE_HOOK_VMSCAN_H */"
+            if end not in hs: warn(f"No End Marker in {h}"); ok = False
+            else:
+                hs = hs.replace(end, f"DECLARE_HOOK({name},\n\tTP_PROTO(struct zone *zone, unsigned long *mark),\n\tTP_ARGS(zone, mark));\n" + end, 1)
+                info("Declaration Prepared")
+
+        # Part 2: Call the Hook During the Memory Balance Check
+        if f"trace_{name}(" in cs:
+            info("Call Site is Already Present")
+        else:
+            # Require Exactly One Match To Avoid Patching the Wrong Place
+            pat = re.compile(r"(\t\telse\n\t\t\tmark = high_wmark_pages\(zone\);\n)(\t\tif \(zone_watermark_ok_safe\(zone, order, mark, highest_zoneidx\)\))")
+            count = len(pat.findall(cs))
+            if count != 1: warn(f"Call Site Pattern Matched {count} Times"); ok = False
+            else:
+                cs = pat.sub(lambda m: m.group(1) + f"\n\t\ttrace_{name}(zone, &mark);\n\n" + m.group(2), cs, 1)
+                info("Call Site Prepared")
+
+        # Part 3: Export the Hook so Vendor Modules can Use it
+        if f"EXPORT_TRACEPOINT_SYMBOL_GPL({name});" in vs:
+            info("Export is Already Present")
+        else:
+            # Place the Export Beside a Related One, or at the File End
+            anchor = "EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_customize_file_is_tiny);"
+            if anchor in vs: vs = vs.replace(anchor, anchor + f"\nEXPORT_TRACEPOINT_SYMBOL_GPL({name});", 1)
+            else: vs = vs.rstrip("\n") + f"\nEXPORT_TRACEPOINT_SYMBOL_GPL({name});\n"
+            info("Export Prepared")
+
+        # Confirm Both Source Files Include the Hook Header
+        if "trace/hooks/vmscan.h" not in cs or "trace/hooks/vmscan.h" not in vs:
+            warn("Hook Header is Not Included"); ok = False
+
+        # Write the Files Only After Every Check Passes
+        if not ok:
+            warn("No Files were Changed")
+            print("::error::Vendor Hook Restore Failed")
+            sys.exit(1)
+        wr(h, hs); wr(c, cs); wr(v, vs)
+        print("[Result] 🎉 Vendor Hook Restored")
+        PY
+
+    # Confirm the Hook Reached the Built Kernel
+    - name: 🔎 Verify Vendor Hook
+      if: ${{ inputs.MODE == 'Verify' }}
+      shell: bash
+      run: |
+        # Stop Immediately on Any Error, Unset Variable or Failed Pipe
+        set -euo pipefail
+
+        # Fail if the Symbol Map is Missing
+        MAP="${OUTDIR:-}/System.map"
+        echo "[Info] 🔎 Checking Symbol Map: $MAP"
+        if [[ ! -f "$MAP" ]]; then
+          echo "[Warn] ⚠️ Symbol Map is Missing"
+          echo "::error::System Map Not Found: $MAP"
+          exit 1
+        fi
+
+        # Confirm the Hook is Exported by the Built Kernel
+        if ! grep -q " __ksymtab___tracepoint_android_vh_mm_get_zone_mark$" "$MAP"; then
+          echo "[Warn] ⚠️ Vendor Hook is Not Exported"
+          echo "::error::Vendor Hook is Not Exported"
+          exit 1
+        fi
+     
+        echo "[Result] 🎉 Vendor Hook Verified"
