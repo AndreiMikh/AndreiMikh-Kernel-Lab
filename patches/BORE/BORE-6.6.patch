@@ -55,7 +55,7 @@ new file mode 100644
 index 0000000..34a5c84
 --- /dev/null
 +++ b/include/linux/sched/bore.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,42 @@
 +
 +#include <linux/sched.h>
 +#include <linux/sched/cputime.h>
@@ -90,6 +90,7 @@ index 0000000..34a5c84
 +	struct task_struct *p, struct task_struct *parent, u64 clone_flags, u64 now);
 +
 +extern void reset_task_bore(struct task_struct *p);
++extern void reset_weight_bore(struct task_struct *p);
 +extern void sched_bore_free(struct task_struct *p);
 +extern void sched_bore_init(void);
 +
@@ -221,7 +222,7 @@ new file mode 100644
 index 0000000..f24f1ec
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,502 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2024 Masahito Suzuki <firelzrd@gmail.com>
@@ -282,6 +283,8 @@ index 0000000..f24f1ec
 +static void reweight_task_by_prio(struct task_struct *p, int prio) {
 +	struct sched_entity *se = &p->se;
 +	unsigned long weight = scale_load(sched_prio_to_weight[prio]);
++
++	if (task_has_idle_policy(p)) return;
 +
 +	reweight_entity(cfs_rq_of(se), se, weight);
 +	se->load.inv_weight = sched_prio_to_wmult[prio];
@@ -546,11 +549,24 @@ index 0000000..f24f1ec
 +	return bc->score;
 +}
 +
++/* only for a task that is not on a cfs_rq */
++void reset_weight_bore(struct task_struct *p) {
++	int prio = p->static_prio - MAX_RT_PRIO;
++
++	if (task_has_idle_policy(p)) return;
++
++	p->se.load.weight = scale_load(sched_prio_to_weight[prio]);
++	p->se.load.inv_weight = sched_prio_to_wmult[prio];
++}
++
 +void sched_clone_bore(struct task_struct *p,
 +	struct task_struct *parent, u64 clone_flags, u64 now) {
 +	struct sched_entity *se = &p->se;
 +	struct sched_burst *b;
 +	u8 penalty;
++
++	/* the score restarts at 0, so drop the weight copied from the parent */
++	reset_weight_bore(p);
 +
 +	b = kzalloc(sizeof(struct sched_burst), GFP_KERNEL);
 +	se->bore = b;
@@ -587,8 +603,8 @@ index 0000000..f24f1ec
 +	b->curr_burst_penalty = 0;
 +	b->burst_penalty = 0;
 +	b->burst_score = 0;
-+	memset(&b->child_burst, 0, sizeof(struct sched_burst_cache));
-+	memset(&b->group_burst, 0, sizeof(struct sched_burst_cache));
++	memset(&b->child_burst, 0, offsetof(struct sched_burst_cache, lock));
++	memset(&b->group_burst, 0, offsetof(struct sched_burst_cache, lock));
 +}
 +
 +void sched_bore_free(struct task_struct *p) {
@@ -1020,7 +1036,7 @@ index 5965e9c..f14ba94 100644
  	place_entity(cfs_rq, se, ENQUEUE_INITIAL);
  	rq_unlock(rq, &rf);
  }
-@@ -12935,6 +13001,9 @@ static void attach_task_cfs_rq(struct task_struct *p)
+@@ -12935,6 +13001,13 @@ static void attach_task_cfs_rq(struct task_struct *p)
  
  static void switched_from_fair(struct rq *rq, struct task_struct *p)
  {
@@ -1028,6 +1044,10 @@ index 5965e9c..f14ba94 100644
 +	reset_task_bore(p);
 +#endif // CONFIG_SCHED_BORE
  	detach_task_cfs_rq(p);
++#ifdef CONFIG_SCHED_BORE
++	/* the detach above still needs the old weight */
++	reset_weight_bore(p);
++#endif // CONFIG_SCHED_BORE
  }
  
 diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
