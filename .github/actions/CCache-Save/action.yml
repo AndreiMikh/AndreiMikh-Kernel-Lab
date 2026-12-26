@@ -1,9 +1,13 @@
 # Kernel Cache Save Composite Action
+# Flow : ThinLTO Save → Hit Rate Calculation → Build Cache Save
+# Run After the Kernel Build, in the Same Job as the Cache Restore
+# Calling Workflow must Set : BUILDCCACHE and CCACHE DIR
 name: 💾 Kernel Cache Save
 description: Save ThinLTO and Compiler Build Cache
 # Define Inputs Required by Composite Action
 inputs:
   # Define Kernel Version Used to Determine ThinLTO Cache Compatibility
+  # Pass the Same Value Used For Restoration, or the Keys Will Differ
   KERNELVERSION:
     description: Kernel Version
     required: true
@@ -14,25 +18,29 @@ inputs:
     required: false
     default: 'false'
   # Define Whether CCache Should be Saved After Compilation
+  # Only the Exact Text 'TRUE' Enables Saving
   CCACHESAVE:
     description: Whether CCache Should be Saved
     required: false
     default: 'false'
-  # Define Whether a GitHub Actions CCache was Already Restored
+  # Define Whether Any CCache (Release or Local) was Restored
+  # Used to Tell a Cold Build Apart From a Low Hit Rate
   CCACHERESTORED:
     description: Whether CCache was Restored
     required: false
     default: 'false'
-  # Define Whether a Local CCache was Found
+  # Define Whether an Exact Local CCache was Found
   LOCALCACHEHIT:
     description: Whether Local CCache Was Found
     required: false
     default: 'false'
   # Define Kernel Configuration Used to Generate Cache Key
+  # Must Match the Restore Action, or the Saved Cache Will Not be Found
   FILE:
     description: Kernel Configuration
     required: true
   # Define CPU Architecture Used to Generate Cache Key
+  # Used to Prefer Caches Built For the Same CPU During Restoration
   CPU:
     description: CPU Architecture
     required: true
@@ -42,26 +50,56 @@ runs:
     # Save ThinLTO Cache
     # ThinLTO Cache is Only Used For Linux 5.x Kernel Builds
     # Skip Saving When the Cache was Already Successfully Restored
+    # Existing Keys are Not Overwritten, so an Old Entry Stays Until Removed
     - name: 💾 Save ThinLTO Cache
       if: ${{ startsWith(inputs.KERNELVERSION, '5.') && inputs.THINLTOCACHEHIT != 'true' }}
       uses: actions/cache/save@v6
       with:
         # Define ThinLTO Cache Directory
         path: ${{ github.workspace }}/kernel_workspace/.thinlto-cache
-        # Generate Unique Cache Key Using Runner OS, Branch, Kernel Configuration and Kernel Version
+   
+        # Generate Cache Key Using Runner OS, Branch, Kernel Configuration and Kernel Version
         key: thinlto-${{ runner.os }}-${{ github.ref_name }}-${{ inputs.FILE }}-${{ inputs.KERNELVERSION }}
 
-    # Save Compiler Build Cache
-    # Skip When CCache is Disabled
-    # Skip When CCache Saving is Not Requested
-    # Skip When a GitHub Actions Cache was Already Restored
-    # Skip When an Existing Local CCache was Found
+    # Measure the Compiler Cache Hit Rate of this Build
+    # Statistics were Reset Before the Build, so they Cover this Build Only
+    - name: 📊 Calculate Hit Rate
+      id: rate
+      if: ${{ env.BUILDCCACHE != 'Disabled' && inputs.CCACHESAVE == 'true' }}
+      shell: bash
+      env:
+        # True When Either Kind of Cache was Available to This Build
+        RESTORED: ${{ inputs.CCACHERESTORED == 'true' || inputs.LOCALCACHEHIT == 'true' }}
+      run: |
+        # Enable Strict Bash Error Handling
+        set -Eeuo pipefail
+ 
+        # Read Machine Readable Statistics
+        # Assumes Cache-ECS Prints the Same Counters as Standard CCache
+        STATS=$(ccache --print-stats)
+   
+        # Hit Rate = Hits / (Hits + Misses), Rounded Down
+        RATE=$(awk '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{h+=$2}
+          $1=="cache_miss"{m+=$2}
+          END{print (h+m) ? int(100*h/(h+m)) : 0}' <<<"$STATS")
+   
+        # Cold Build has Nothing to Hit, so Mark its New Cache Usable
+        # 100 is a Placeholder Rating, Not a Measured Result
+        [[ "$RESTORED" == "true" ]] || RATE=100
+        echo "└─ 📊 Recorded Hit Rate : ${RATE}%"
+        echo "value=$RATE" >> "$GITHUB_OUTPUT"
+
+    # Save Compiler Build Cache with its Hit Rate in the Key
+    # Saved After Every Requested Build, Even When a Cache was Restored
+    # Next Run Judges an up to Date Rating
+    # Each Save Uses Repository Cache Storage, Older Entries may be Evicted
     - name: 💾 Save Build Cache
-      if: ${{ env.BUILDCCACHE != 'Disabled' && inputs.CCACHESAVE == 'true' && inputs.CCACHERESTORED != 'true' && inputs.LOCALCACHEHIT != 'true' }}
+      if: ${{ env.BUILDCCACHE != 'Disabled' && inputs.CCACHESAVE == 'true' }}
       uses: actions/cache/save@v6
       with:
         # Define Compiler Build Cache Directory
         path: ${{ env.CCACHE_DIR }}
-        # Generate Unique Cache Key Using Runner OS, Kernel Configuration, CPU Architecture and Branch
-        key: CCache-${{ runner.os }}-${{ inputs.FILE }}-${{ inputs.CPU }}-${{ github.ref_name }}
-        
+   
+        # Format : CCache-OS-FILE-CPU-BRANCH-hr<RATE>-<RUNID>-<ATTEMPT>
+        # Run ID and Attempt Keep Every Key Unique
+        key: CCache-${{ runner.os }}-${{ inputs.FILE }}-${{ inputs.CPU }}-${{ github.ref_name }}-hr${{ steps.rate.outputs.value }}-${{ github.run_id }}-${{ github.run_attempt }}
