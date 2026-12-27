@@ -1,6 +1,6 @@
-# AutoFDO
+# AutoFDO Composite Action
 # Purpose:
-#   Prepare Google's Public AutoFDO Profile for the Kernel Build
+#   Use the AutoFDO Profile Shipped in the OnePlus Kernel Source and
 #   Check that the Compiler Used it
 # Usage:
 #   MODE Setup: Run After Workspace Paths and Source Sync, Before Kernel Configuration
@@ -12,86 +12,127 @@
 #   - COMMONKERNELFOLDER and OUTDIR Exported by the Workspace Paths Action
 # Notes:
 #   - Never Fails the Build, Problems are Reported as Warnings
+#   - AutoFDO (Automatic Feedback-Directed Optimization) Feeds Runtime Samples
+#     to the Compiler so it can Better Optimize Frequently Executed Code
+#   - The Clang Version is Checked Only when the CLANG Input is Given
 name: 📈 AutoFDO
 description: Prepare and Verify Kernel AutoFDO
 inputs:
+  # Selects which Step Runs, Any Other Value Runs Neither
   MODE:
     description: Setup or Verify
     required: true
+  # Used to Locate the Profile, an Empty or Unlisted Version is Skipped
   KERNELVERSION:
     description: Kernel Version (Setup Only)
     required: false
     default: ""
+  # The Compiler that Builds the Kernel, Not Necessarily the One on PATH
+  CLANG:
+    description: Path to the Build's Clang Binary (Setup Only, Optional)
+    required: false
+    default: ""
 outputs:
+  # Falls Back to Unsupported when the Setup Step did Not Run (Verify Mode)
   autofdo:
     description: AutoFDO State From Setup (Applied or Unsupported)
     value: ${{ steps.setup.outputs.autofdo || 'Unsupported' }}
 runs:
   using: composite
   steps:
+    # Setup: Check Source Support, Copy the Profile and Export its Path
     - name: 📈 Setup AutoFDO
+      # ID is Referenced by the Action Output Above
       id: setup
       if: ${{ inputs.MODE == 'Setup' }}
       shell: bash
       env:
+        # Passed Through the Environment to Avoid Expanding Inputs Inside the Script
         KERNELVERSION: ${{ inputs.KERNELVERSION }}
-        # Temporary Folder Provided
+        CLANGBINARY: ${{ inputs.CLANG }}
+        
+        # Temporary Folder Provided by GitHub
         TEMPDIR: ${{ runner.temp }}
       run: |
+        # Stop on Errors, Unset Variables and Failed Pipelines
         set -Eeuo pipefail
         # Skip Without Failing the Build
+        # Argument 1: The Reason Shown in the Warning
         skip() {
           echo "::warning::AutoFDO Skipped : $1"
           echo "autofdo=Unsupported" >> "$GITHUB_OUTPUT"
+          # Exit Code 0 Ends this Step Successfully
           exit 0
         }
 
-        # Select Google's Profile Location for this Kernel Version
+        # Guard Against a Missing Workspace Path, set -u would Fail the Step
+        [[ -n "${COMMONKERNELFOLDER:-}" ]] || skip "COMMONKERNELFOLDER is Not Set"
+
+        # Check the Clang Version when the Caller Provides the Compiler
+        if [[ -n "$CLANGBINARY" ]]; then
+          CLANGMAJOR=$("$CLANGBINARY" -dumpversion 2>/dev/null | cut -d. -f1) || CLANGMAJOR=""
+          [[ "$CLANGMAJOR" =~ ^[0-9]+$ ]] || skip "Could Not Read the Clang Version"
+          (( CLANGMAJOR >= 17 )) || skip "Clang 17 or Later is Required, Found $CLANGMAJOR"
+        fi
+
+        # Select the Profile Folder for this Kernel Version
+        # Path is Relative to COMMONKERNELFOLDER and Differs Between Versions
         case "$KERNELVERSION" in
-          6.6)  BRANCH="android15-6.6"; DIR="android/gki/aarch64/afdo" ;;
-          6.12) BRANCH="android16-6.12"; DIR="gki/aarch64/afdo" ;;
-          *) skip "No Profile for Kernel $KERNELVERSION" ;;
+          6.6)  DIR="android/gki/aarch64/afdo" ;;
+          6.12) DIR="gki/aarch64/afdo" ;;
+          *) skip "No Profile Location for Kernel $KERNELVERSION" ;;
         
         esac
 
-        # Kernel Source must Support AutoFDO on ARM64
-        [[ -f "$COMMONKERNELFOLDER/scripts/Makefile.autofdo" ]] &&
-          grep -q "ARCH_SUPPORTS_AUTOFDO_CLANG" "$COMMONKERNELFOLDER/arch/arm64/Kconfig" ||
-          skip "Kernel Source has No ARM64 AutoFDO Support"
+        # OnePlus Source must Support AutoFDO on ARM64
+        # Check 1: Build System has the AutoFDO Makefile
+        [[ -f "$COMMONKERNELFOLDER/scripts/Makefile.autofdo" ]] ||
+          skip "Scripts / Makefile AutoFDO Not Found in the Kernel Source"
+   
+        # Check 2: ARM64 Kernel Configuration Mentions AutoFDO Support
+        grep -q "ARCH_SUPPORTS_AUTOFDO_CLANG" "$COMMONKERNELFOLDER/arch/arm64/Kconfig" ||
+          skip "ARCH SUPPORTS AUTOFDO CLANG Not Found in Arch / ARM64 / Kernel Configuration"
 
-        # Prefer the Profile Shipped with the Source, Otherwise Download it
+        # Use Only the Profile Shipped with the Source, Nothing is Downloaded
+        # Requires the File to Exist and Not be Empty
+        [[ -s "$COMMONKERNELFOLDER/$DIR/kernel.afdo" ]] ||
+          skip "Profile Not Found in the Kernel Source : $DIR/kernel.afdo"
+ 
+        # Build from a Copy Placed Outside the Source Tree
         PROFILE="${TEMPDIR}/kernel.afdo"
-        if [[ -s "$COMMONKERNELFOLDER/$DIR/kernel.afdo" ]]; then
-          cp "$COMMONKERNELFOLDER/$DIR/kernel.afdo" "$PROFILE"
-          echo "└─ [Info] 📂 Using the Profile From the Kernel Source"
-        else
-          # Gitiles Serves Files as Base64
-          URL="https://android.googlesource.com/kernel/common/+/refs/heads/${BRANCH}/${DIR}/kernel.afdo?format=TEXT"
-          curl -fsSL --retry 3 "$URL" | base64 -d > "$PROFILE" || skip "Profile Download Failed"
-          echo "└─ [Info] 🌐 Downloaded the Profile From $BRANCH"
-        fi
-        
-        [[ -s "$PROFILE" ]] || skip "Profile is Empty"
+        cp "$COMMONKERNELFOLDER/$DIR/kernel.afdo" "$PROFILE" ||
+          skip "Could Not Copy the Profile"
+        echo "└─ [Info] 📂 Using the Profile From the Kernel Source"
 
         # Make Reads this Variable in the Compile Step
+        # Environment Makes it Available to Later Steps, Including Verify
         echo "CLANG_AUTOFDO_PROFILE=$PROFILE" >> "$GITHUB_ENV"
+      
+        # Report Success to the Caller, which can then Enable the Kernel Option
         echo "autofdo=Applied" >> "$GITHUB_OUTPUT"
         echo "└─ [Result] 🎉 AutoFDO Profile Ready"
 
+    # Verify: Confirm from the Build Output that the Profile Reached the Compiler
     - name: 🔎 Verify AutoFDO
       if: ${{ inputs.MODE == 'Verify' }}
       shell: bash
       run: |
         set -Eeuo pipefail
+        # Unset or Empty Profile Path Means Setup did Not Apply AutoFDO
         if [[ -z "${CLANG_AUTOFDO_PROFILE:-}" ]]; then
           echo "└─ [Info] ⏭️ AutoFDO was Not Applied, Skipping..."
           exit 0
         fi
 
         # Check the Final Configuration and a Real Compile Command
-        if grep -qx "CONFIG_AUTOFDO_CLANG=y" "$OUTDIR/.config" &&
-          grep -qs -- "-fprofile-sample-use" "$OUTDIR/kernel/sched/.core.o.cmd"; then
+        # Option Survived Kernel Configuration ('X' Matches the Whole Line)
+        # Saved Command for Core File Source has the Profile Flag
+        #   (Stops Grep from Reading the Flag as its Own Option, 'S' Hides File Errors)
+        # An Unset OUTDIR Ends in the Warning Below Instead of an Error
+        if grep -qsx "CONFIG_AUTOFDO_CLANG=y" "${OUTDIR:-}/.config" &&
+          grep -qs -- "-fprofile-sample-use" "${OUTDIR:-}/kernel/sched/.core.o.cmd"; then
           echo "└─ [Result] 🎉 AutoFDO Profile was Used"
         else
+          # Warn Only, the Build has Already Completed
           echo "::warning::Could Not Confirm that the Compiler Used the AutoFDO Profile"
         fi
