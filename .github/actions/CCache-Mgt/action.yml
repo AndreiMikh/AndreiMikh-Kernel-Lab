@@ -15,6 +15,7 @@
 #   - CCACHE DIR Set by an Earlier Step
 #   - KERNELCACHEHITS, KERNELCACHEMISSES, KERNELCACHEREQUESTS and
 #     KERNELCACHEHITRATE Exported by the Build Step
+#     (Read From CCache Statistics When the Hit Rate is Not Exported)
 # Notes:
 #   - Archives must be Smaller than 2 GiB
 #   - Existing Cached Objects are Never Deleted on a Delta Mismatch
@@ -51,6 +52,18 @@ inputs:
     description: Set to 'TRUE' to Also Save When the Delta Key is New or Changed
     required: false
     default: "false"
+  MANIFESTBASEFILE:
+    description: Manifest Name Used in the Delta Key (Falls Back to Environment)
+    required: false
+    default: ""
+  KERNELVERSION:
+    description: Kernel Version Used in the Delta Key (Falls Back to Environment)
+    required: false
+    default: ""
+  ANDROIDVERSION:
+    description: Android Version Used in the Delta Key (Falls Back to Environment)
+    required: false
+    default: ""
 outputs:
   # Fallbacks Keep Outputs Well Defined When the Step is Skipped
   ccachesave:
@@ -81,9 +94,9 @@ runs:
         RUNNEROS: ${{ inputs.RUNNEROS }}
         KERNELDIR: ${{ inputs.KERNELDIR }}
         SAVEONDELTACHANGE: ${{ inputs.SAVEONDELTACHANGE }}
-        MANIFESTBASEFILE: ${{ env.MANIFESTBASEFILE }}
-        INPUTKERNELVERSION: ${{ env.KERNELVERSION }}
-        INPUTANDROIDVERSION: ${{ env.ANDROIDVERSION }}
+        MANIFESTBASEFILE: ${{ inputs.MANIFESTBASEFILE || env.MANIFESTBASEFILE }}
+        INPUTKERNELVERSION: ${{ inputs.KERNELVERSION || env.KERNELVERSION }}
+        INPUTANDROIDVERSION: ${{ inputs.ANDROIDVERSION || env.ANDROIDVERSION }}
       run: |
         # Stop on Errors, Unset Variables and Failed Pipelines
         set -Eeuo pipefail
@@ -129,6 +142,19 @@ runs:
         # Delta Key
         # Changes When the Commit, Manifest, Versions, Clang or CCache Change
         echo "└─ 🔍 Generating Environment Delta Key..."
+        # The Default "." is the Workflow Repository, so Look For the Kernel Source First
+        if [[ "$KERNELDIR" == "." ]]; then
+          for CANDIDATE in kernel_workspace/kernel_platform/common kernel_workspace/common; do
+            if [[ -e "$CANDIDATE/.git" ]]; then
+              KERNELDIR="$CANDIDATE"
+              break
+            fi
+          done
+          if [[ "$KERNELDIR" == "." ]]; then
+            echo "::warning::Kernel Source Not Detected, Fingerprinting the Workflow Repository"
+          fi
+        fi
+
         # Kernel Commit, or "no-git" When KERNELDIR is Not a Git Checkout
         KERNELSHA="$(git -C "$KERNELDIR" rev-parse HEAD 2>/dev/null || echo no-git)"
         if [[ "$KERNELSHA" == "no-git" ]]; then
@@ -153,6 +179,14 @@ runs:
         fi
 
         # Statistics
+        # Read CCache Statistics When the Build Step Did Not Export the Hit Rate
+        if [[ -z "${KERNELCACHEHITRATE:-}" ]] && STATS="$(ccache --print-stats 2>/dev/null)"; then
+          read -r KERNELCACHEHITS KERNELCACHEMISSES KERNELCACHEREQUESTS KERNELCACHEHITRATE < <(
+            awk '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{h+=$2}
+              $1=="cache_miss"{m+=$2}
+              END{printf "%d %d %d %.2f\n", h, m, h+m, (h+m) ? 100*h/(h+m) : 0}' <<<"$STATS")
+        fi
+
         # A Missing Hit Rate Counts as 0, so the Cache Gets Saved
         if [[ -z "${KERNELCACHEHITRATE:-}" ]]; then
           echo "::warning::KERNELCACHEHITRATE is Not Set, Assuming 0.00"
@@ -174,18 +208,26 @@ runs:
         # Below 99% Means Enough New Objects to Justify an Upload
         if awk -v rate="$HITRATE" 'BEGIN { exit !(rate < 99) }'; then
           CCACHESAVE="true"
-        elif [[ "$SAVEONDELTACHANGE" == "true" && "$DELTACHANGED" == "true" ]]; then
+        elif [[ "${SAVEONDELTACHANGE,,}" == "true" && "$DELTACHANGED" == "true" ]]; then
           CCACHESAVE="true"
         fi
 
         # Never Replace a Stored Cache with an Empty One (Marker Files Don't Count)
         if [[ "$CCACHESAVE" == "true" ]] &&
-          [[ -z "$(find "$CCACHE_DIR" -type f ! -name .deltakey ! -name .fpccache -print -quit)" ]]; then
+          [[ -z "$(find "$CCACHE_DIR" -type f ! -name .deltakey ! -name .fpccache \
+            ! -name ccache.conf ! -name stats ! -name CACHEDIR.TAG ! -name '*.lock' \
+            ! -path "$CCACHE_DIR/tmp/*" -print -quit)" ]]; then
           echo "└─ ⚠️ Cache Directory Empty"
           CCACHESAVE="false"
         fi
         
         echo "└─ 📌 Final Decision : CCACHESAVE=${CCACHESAVE}"
+
+        # Publish the Decision Now, so an Archive Failure Cannot Cancel the Local Cache Save
+        {
+          echo "ccachesave=${CCACHESAVE}"
+          echo "deltakey=${DELTAKEY}"
+        } >> "$GITHUB_OUTPUT"
 
         # Archive
         if [[ "$CCACHESAVE" == "true" ]]; then
@@ -231,7 +273,7 @@ runs:
           # (CCACHE MAXSIZE must be Overridden here, the Workflow Sets it to 4G)
           if (( ORIGINALSIZE > MAXSIZE )); then
             echo "└─ 🧹 Trimming Cache to ${TRIMSIZEMIB} MiB..."
-            CCACHE_MAXSIZE="${TRIMSIZEMIB}Mi" ccache -c
+            CCACHE_MAXSIZE="${TRIMSIZEMIB}Mi" ccache -c || echo "::warning::CCache Cleanup Failed"
             ORIGINALSIZE="$(du -sb "$CCACHE_DIR" | awk '{print $1}')"
             echo "└─ 📦 Trimmed Cache Size : $(numfmt --to=iec "$ORIGINALSIZE")"
           fi
@@ -288,10 +330,7 @@ runs:
           echo "DELTAKEY=${DELTAKEY}"
         } >> "$GITHUB_ENV"
         
-        {
-          echo "ccachesave=${CCACHESAVE}"
-          echo "tar=${TAR}"
-          echo "deltakey=${DELTAKEY}"
-        } >> "$GITHUB_OUTPUT"
+        # Archive Name is Published Only After Verification
+        echo "tar=${TAR}" >> "$GITHUB_OUTPUT"
         
         echo "└─ 🎉 Compiler Cache Maintenance Complete"
