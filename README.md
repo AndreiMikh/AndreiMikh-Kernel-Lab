@@ -1,6 +1,6 @@
 # 📱 OnePlusOSS Kernel Tracker
 
-> **Last Update:** 2026-12-27 17:42:36 UTC
+> **Last Update:** 2026-12-28 04:18:43 UTC
 
 Automated monitoring report for OnePlusOSS Android kernel repositories.
 
@@ -197,6 +197,16 @@ Automated monitoring report for OnePlusOSS Android kernel repositories.
 | `oneplus_15t.xml` | ✅ |
 | `oneplus_pad_3_pro.xml` | ✅ |
 | `oneplus_pad_4.xml` | ✅ |
+
+---
+
+#### Branch: `oneplus/sm8975` 🆕
+* **Latest Commit:** `9a0a4af`
+
+| File Name | Status |
+| :--- | :--- |
+| `README.md` | 🆕 New |
+| `oneplus_16.xml` | 🆕 New |
 
 ---
 
