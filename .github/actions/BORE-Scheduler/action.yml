@@ -12,11 +12,20 @@
 #   5. Enable CONFIG SCHED BORE in Kernel Default Configuration
 #   6. Run Optional Kernel Reject Checker
 # Supported Kernels : 5.10, 5.15, 6.1, 6.6
+# Modes :
+#   Apply  : Patch and Configure the Kernel (Before the Build, Default)
+#   Verify : Check the Patched Source, Hooks and Built Kernel (After the Build, Read-Only)
 # Every Step is Idempotent, so Running Action Twice Does Not Double-Apply
 name: Apply BORE Scheduler
 description: Apply And Configure BORE Scheduler For Supported Kernel Versions
 # Define Inputs Passed From Calling Workflow
 inputs:
+  # Apply  : Run Before the Kernel Build
+  # Verify : Run After the Kernel Build
+  MODE:
+    description: Apply or Verify
+    required: false
+    default: "Apply"
   # Enable or Disable BORE Kernel Integration
   # Enabled: Apply BORE Patches and Configure Kernel Support
   # Disabled: Skip Entire BORE Integration
@@ -35,11 +44,21 @@ inputs:
 runs:
   using: composite
   steps:
+    # A Mistyped Mode Must Not Silently Skip Both Steps
+    - name: 🧪 Validate BORE Mode
+      if: ${{ inputs.MODE != 'Apply' && inputs.MODE != 'Verify' }}
+      shell: bash
+      env:
+        MODE: ${{ inputs.MODE }}
+      run: |
+        echo "::error::Invalid MODE : $MODE (Accepted : Apply / Verify)"
+        exit 1
+
     # Apply BORE Scheduler and Configure Kernel
     - name: 🧠 BORE Scheduler Integration
       # Run Only When BORE Integration is Enabled
       # Expression Syntax has No Lowercase Helper, so Common Spellings are Listed
-      if: ${{ contains(fromJSON('["true","True","TRUE","enabled","Enabled","ENABLED","1"]'), inputs.BORE) }}
+      if: ${{ inputs.MODE == 'Apply' && contains(fromJSON('["true","True","TRUE","enabled","Enabled","ENABLED","1"]'), inputs.BORE) }}
       shell: bash
       # Export Composite Inputs and Import Workflow Environment Variables
       # Composite Actions Need these Re-Declared to Read Caller 'Environment' in Scripts
@@ -503,4 +522,132 @@ runs:
 
         echo "└─ [Result] 📌 Configuration  : SCHED BORE Set to Y"
         echo "------------------------------"
+
+    # Verify BORE After the Kernel Build
+    - name: 🔎 Verify BORE Integration
+      # Run Only in Verify Mode and When BORE Integration is Enabled
+      # Read-Only : Nothing in the Kernel Source is Modified
+      if: ${{ inputs.MODE == 'Verify' && contains(fromJSON('["true","True","TRUE","enabled","Enabled","ENABLED","1"]'), inputs.BORE) }}
+      shell: python3 {0}
+      # Export Composite Inputs and Import Workflow Environment Variables
+      env:
+        KERNELVERSION: ${{ env.KERNELVERSION }}
+        DEFAULTBORE: ${{ inputs.DEFAULTBORE }}
+        COMMONKERNELFOLDER: ${{ env.COMMONKERNELFOLDER }}
+      # Execute BORE Verification Script
+      run: |
+        import os
+        import re
+        import sys
+        from pathlib import Path
+
+        # Section 1 : Input and Workspace Validation
+        # Unsupported Versions are a Clean Skip (Exit 0), Not a Failure
+        version = os.environ["KERNELVERSION"]
+        if version not in ("5.10", "5.15", "6.1", "6.6"):
+            print(f"└─ [Info] ⏭️ No BORE Support For Kernel {version}, Skipping")
+            sys.exit(0)
+
+        # Validate Required Workspace Paths
+        folder = os.environ.get("COMMONKERNELFOLDER", "")
+        if not folder or not Path(folder).is_dir():
+            sys.exit(f"::error::COMMONKERNELFOLDER Not Found : {folder}")
+        root = Path(folder).resolve()
+        failed = []
+
+        # Section 2 : Helper Functions
+        # Print One PASS / FAIL Line and Remember Failures
+        # Every Check Runs Before the Step Fails
+        def check(ok, label):
+            tag = "[Info] 📌 Verified" if ok else "[Warn] ⚠️ Failed"
+            print(f"└─ {tag} : {label}")
+            if not ok:
+                failed.append(label)
+
+        # Return File Text, Empty if the File is Missing
+        def read(path):
+            return path.read_text(errors="replace") if path.is_file() else ""
+
+        # Read a Scheduler Source File With Comments Removed
+        # Stops Commented-Out Code From Passing a Check
+        def code(name):
+            text = read(root / "kernel/sched" / name)
+            return re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+
+        # Extract a Function Body
+        # Args  : <Source Text> <Function Name>
+        # Notes : Prototypes are Ignored, Body Ends at the First Closing Brace in Column 0
+        def body(text, name):
+            pattern = rf"^(?:[\w \t\*]+[ \t\*])?{name}\([^;{{}}]*\)\s*\{{(.*?)^\}}"
+            found = re.search(pattern, text, flags=re.S | re.M)
+            return found.group(1) if found else ""
+
+        # Load Scheduler Sources
+        fair, core, header, bore = map(code, ("fair.c", "core.c", "sched.h", "bore.c"))
+
+        # Section 3 : BORE Patch Verification
+        # BORE Code Must be Present With No Rejected Hunks
+        print("------------------------------")
+        print("[Info] 🧠 Verifying BORE Scheduler...")
+        print("------------------------------")
+        print("└─ [Info] 🔎 Checking Patched Source...")
+        # Confirm the BORE Patch Reached the Scheduler Header
+        check("CONFIG_SCHED_BORE" in header, "BORE Code Present in Sched Header")
+        # Any Reject File Means a Patch Hunk Did Not Apply
+        rejects = [str(p.relative_to(root)) for p in root.rglob("*.rej")]
+        check(not rejects, f"No Rejected Patch Hunks {rejects[:5] if rejects else ''}")
+
+        # Verify BORE Runtime Default
+        # DEFAULTBORE = Enabled  : Sched BORE = 1
+        # DEFAULTBORE = Disabled : Sched BORE = 0
+        expected = os.environ.get("DEFAULTBORE", "").lower()
+        expected = "1" if expected in ("enabled", "true", "1") else "0"
+        definition = re.search(
+            r"^\s*(?:u8|bool)\s+__read_mostly\s+sched_bore\s*=\s*([01]);",
+            bore + "\n" + fair, flags=re.M)
+        check(bool(definition) and definition.group(1) == expected,
+              f"Sched BORE Runtime Default Set to {expected}")
+
+        # Section 4 : Scheduler Hook Verification
+        # Each Hook Must Sit Inside its Target Function
+        print("└─ [Info] 🔎 Checking Scheduler Hooks...")
+        # Dequeue Task Fair() : BORE Burst Restart Block
+        check("restart_burst(se);" in body(fair, "dequeue_task_fair"),
+              "Restart Burst() Inside Dequeue Task Fair()")
+        # Set Protect Slice() : Must Track the BORE Base Slice
+        check("u64 slice = normalized_sysctl_sched_base_slice;" not in fair,
+              "Set Protect Slice() Free of Normalized Base Slice")
+        # Kernel 6.6
+        # Verify Sched BORE Init() Boot Initialization Call
+        if version == "6.6":
+            check("sched_bore_init();" in body(core, "sched_init"),
+                  "Sched BORE Init() Inside Sched Init()")
+
+        # Section 5 : Built Kernel Verification
+        # Use the Newest System.map in the Kernel Workspace
+        print("└─ [Info] 🔎 Checking Built Kernel...")
+        # Locate the Symbol Map Produced by the Kernel Build
+        maps = [p for p in root.parent.rglob("System.map") if p.is_file()]
+        check(bool(maps), "System Map Found")
+        if maps:
+            symbols = max(maps, key=lambda p: p.stat().st_mtime)
+            print(f"└─ 📂 {symbols}")
+            # A Linked Sched BORE Symbol Proves BORE was Compiled
+            check(bool(re.search(r" [bBdD] sched_bore(\.\S+)?$", read(symbols), flags=re.M)),
+                  "Sched BORE Symbol Linked into the Kernel")
+            # Check the Final Configuration Beside the System Map
+            config = symbols.with_name(".config")
+            if config.is_file():
+                check("CONFIG_SCHED_BORE=y" in read(config).splitlines(),
+                      "CONFIG SCHED BORE Enabled in Final Configuration")
+            else:
+                print("└─ [Info] ℹ️ No Configuration Beside System Map, Symbol Check Only")
+
+        # Section 6 : Result and Summary
+        # Any Failed Check Fails the Build
+        if failed:
+            sys.exit(f"::error::BORE Verification Failed : {len(failed)} Check(s)")
+        
+        # Display BORE Verification Summary
+        print("└─ [Result] 🎉 BORE Verification Passed")
         
