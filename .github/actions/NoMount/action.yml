@@ -12,6 +12,10 @@ outputs:
   nomountsha:
     description: Verified NoMount Source Commit (Short SHA)
     value: ${{ steps.nomount.outputs.nomountsha }}
+  # Module Version with Commit Count: 'VX.Y.Z(XXX)'
+  nomountversion:
+    description: NoMount Module Version (Commit Count)
+    value: ${{ steps.nomount.outputs.nomountversion }}
   # Absolute Path of the Generated Module Zip
   nomountzip:
     description: Generated NoMount Userspace Module Zip
@@ -160,7 +164,7 @@ runs:
         clonenomount() {
           rm -rf "$NOMOUNTSOURCE"
           timeout 300 git clone \
-            --depth=1 \
+            --filter=blob:none \
             --branch "$NOMOUNTGITBRANCH" \
             --single-branch \
             "$NOMOUNTREPO" \
@@ -366,26 +370,34 @@ runs:
 
         echo "└─ [Info] 📝 Updating NoMount Module Metadata and Configuration..."
 
-        # Keep Only the VX.Y Version, Set Author and Description, Drop the Update URL
+        # Read the Upstream VX.Y.Z Version and Count the Commits (Needs the Full History)
+        BASEVERSION="$(sed -n 's/^version=[vV]\{0,1\}\([0-9][0-9.]*\).*/\1/p' "$NOMOUNTMODULEDIR/module.prop" | head -n 1)"
+        [[ -n "$BASEVERSION" ]] || fail "Upstream Module Version Not Found in Module Prop"
+        COMMITCOUNT="$(git -C "$NOMOUNTSOURCE" rev-list --count HEAD)"
+        NOMOUNTVERSION="v${BASEVERSION}(${COMMITCOUNT})"
+        info "Module Version   : $NOMOUNTVERSION"
+        echo "nomountversion=$NOMOUNTVERSION" >> "$GITHUB_OUTPUT"
+
+        # Set Version with Commit Count, Author and Description, Drop the Update URL
         sed -i \
-          -e 's/^version=\(v[0-9.]*\).*/version=\1/' \
+          -e "s|^version=.*|version=${NOMOUNTVERSION}|" \
           -e 's/^author=.*/author=Andrei/' \
           -e "s|^description=.*|description=${BASEDESCRIPTION}|" \
           -e '/^updateJson=/d' \
           "$NOMOUNTMODULEDIR/module.prop"
 
-        # Force Version Code to 1 (Add it if Upstream does Not have One)
+        # Force Version Code to 1 (Add it if Upstream Does Not have One)
         if grep -q '^versionCode=' "$NOMOUNTMODULEDIR/module.prop"; then
           sed -i 's/^versionCode=.*/versionCode=1/' "$NOMOUNTMODULEDIR/module.prop"
         else
           printf '%s\n' 'versionCode=1' >> "$NOMOUNTMODULEDIR/module.prop"
         fi
 
-        # Upstream must Still Define BASE_DESC, Otherwise its Layout Changed
+        # Upstream must Still Define Base Decription, Otherwise its Layout Changed
         grep -q '^BASE_DESC=' "$NOMOUNTMODULEDIR/common.sh" ||
           fail "Upstream BASE_DESC Assignment Not Found in common.sh"
 
-        # Replace Whatever BASE_DESC Line Upstream Currently Has (Survives Upstream Rewording)
+        # Replace Whatever Base Decription Line Upstream Currently has (Survives Upstream Rewording)
         sed -i \
           "s|^BASE_DESC=.*|BASE_DESC=\"${BASEDESCRIPTION}\"|" \
           "$NOMOUNTMODULEDIR/common.sh"
@@ -423,6 +435,7 @@ runs:
         printf '%s\n' "$NOMOUNTSHA"   > "$NOMOUNTMODULEDIR/nm-commit"
         [[ "$(cat "$NOMOUNTMODULEDIR/nm-commit-src")" == "$ACTUALCOMMIT" ]] ||
           fail "Full Commit Metadata Verification Failed"
+        
         [[ "$(cat "$NOMOUNTMODULEDIR/nm-commit")" == "$NOMOUNTSHA" ]] ||
           fail "Short Commit Metadata Verification Failed"
         info "Full Commit Metadata Verified"
@@ -431,8 +444,8 @@ runs:
         # Make File Timestamps Match the Upstream Commit so Identical Input Gives an Identical Zip
         find "$NOMOUNTMODULEDIR" -exec touch -h -d "@${COMMITEPOCH}" {} +
 
-        # Build the File Names (Names are Unchanged so Callers Keep Working)
-        NOMOUNTMODULEZIP="${NOMOUNTOUTDIR}/NoMount-MetaModule-${KERNELVERSION}(${NOMOUNTSHA}).zip"
+        # Build the File Names (Module Version Replaces the Commit SHA)
+        NOMOUNTMODULEZIP="${NOMOUNTOUTDIR}/NoMount-MetaModule-${KERNELVERSION}-${NOMOUNTVERSION}.zip"
         NOMOUNTMODULECHECKSUM="${NOMOUNTMODULEZIP}.sha256"
 
         # Remove Only Older Assets that Use Exactly the Same Names
@@ -496,8 +509,7 @@ runs:
         echo "└─ [Result] 📂 Work Directory  : $WORKDIR"
         echo "└─ [Result] 📦 Selected Branch : $NOMOUNTBRANCH"
         echo "└─ [Result] 🌿 Git Branch      : $ACTUALBRANCH"
-        echo "└─ [Result] 📌 Full Commit     : $ACTUALCOMMIT"
-        echo "└─ [Result] 📌 Short Commit    : $NOMOUNTSHA"
+        echo "└─ [Result] 📌 Module Version  : $NOMOUNTVERSION"
         echo "└─ [Result] 📦 ARM64 Binary    : ${NOMOUNTBIN}/nm-arm64"
         echo "└─ [Result] 📦 ARM32 Binary    : ${NOMOUNTBIN}/nm-arm"
         echo "└─ [Result] 📦 Userspace ZIP   : $NOMOUNTMODULEZIP"
@@ -509,3 +521,4 @@ runs:
         ls -lh "$NOMOUNTMODULEZIP" "$NOMOUNTMODULECHECKSUM"
 
         echo "└─ [Result] 🎉 NoMount Kernel Integration and Packaging Completed Successfully"
+        
