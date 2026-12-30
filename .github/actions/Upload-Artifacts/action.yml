@@ -4,9 +4,12 @@
 #   2. NoMount Userspace Module      -> Workflow Artifact (Optional)
 # Caller Requirements:
 #   - AnyKernel3 Exists in the Workspace Root
+# Flow : Validate Inputs -> Upload Kernel -> Verify NoMount -> Upload NoMount -> Display Details
 name: 📤 Upload Kernel Artifacts
 description: Upload Flashable Kernel and NoMount Userspace Artifacts
+# Values Passed From the Calling Workflow
 inputs:
+  # Parts of the Artifact Names (Kernel Version, Root Version, Device and Suffix)
   FULLVERSION:
     description: Complete Kernel Version
     required: true
@@ -19,6 +22,7 @@ inputs:
   SUFFIX:
     description: Kernel Build Suffix
     required: true
+  # NoMount Settings (Only Used When NoMount or NoMount-Dev is Selected)
   NOMOUNT:
     description: NoMount Configuration (Disabled, NoMount or NoMount-Dev)
     required: false
@@ -28,13 +32,15 @@ inputs:
     required: false
     default: ''
   NOMOUNTVERSION:
-    description: NoMount Module Version (Shown in the Job Summary)
+    description: NoMount Module Version (Shown in the Build Log)
     required: false
     default: ''
+  # How Long GitHub Keeps the Uploaded Artifacts
   RETENTION:
     description: Artifact Retention in Days
     required: false
     default: '7'
+# All Steps Run on the Caller Runner, so its Workspace Files are Available
 runs:
   using: composite
   steps:
@@ -42,13 +48,16 @@ runs:
     # Fail Early Instead of Creating Badly Named Artifacts
     - name: 🔎 Validate Inputs
       shell: bash
+      # Values Go Through Environment, Never Directly into the Script
       env:
         FULLVERSION: ${{ inputs.FULLVERSION }}
         KSUVERSION: ${{ inputs.KSUVERSION }}
         FILE: ${{ inputs.FILE }}
         SUFFIX: ${{ inputs.SUFFIX }}
       run: |
+        # Enable Strict Bash Error Handling
         set -Eeuo pipefail
+        # Stop at the First Empty Required Value
         for var in FULLVERSION KSUVERSION FILE SUFFIX; do
           if [[ -z "${!var}" ]]; then
             echo "::error::Required Input $var is Empty"
@@ -58,6 +67,7 @@ runs:
         done
 
     # Hidden Files are Excluded by Default
+    # The Contents of AnyKernel3 are Uploaded, GitHub Zips them on Download
     - name: 📤 Upload Flashable Kernel Artifact
       uses: actions/upload-artifact@v7
       with:
@@ -67,20 +77,25 @@ runs:
         retention-days: ${{ inputs.RETENTION }}
 
     # If No Files Found Only Fails When Nothing Matches, so Check
-    # Zip and its Checksum Explicitly
+    # ZIP and its Checksum Explicitly
     - name: 🔐 Verify NoMount Checksum
       if: ${{ inputs.NOMOUNT == 'NoMount' || inputs.NOMOUNT == 'NoMount-Dev' }}
       shell: bash
+      # A Custom Path Wins, Otherwise the Default Workspace Output Pattern is Used
       env:
         ZIPPATTERN: ${{ inputs.NOMOUNTZIP || format('{0}/kernel_workspace/output/NoMount-MetaModule-*.zip', github.workspace) }}
       run: |
+        # Enable Strict Bash Error Handling
         set -Eeuo pipefail
+        
+        # Collect Every Zip Matching the Path or Pattern
         mapfile -t zips < <(compgen -G "$ZIPPATTERN" || true)
         if (( ${#zips[@]} == 0 )); then
-          echo "::error::NoMount ZIP Not Found: $ZIPPATTERN"
+          echo "::error::NoMount Zip Not Found: $ZIPPATTERN"
           exit 1
         fi
 
+        # Each Zip Needs a Matching SHA-256 File
         for zip in "${zips[@]}"; do
           if [[ ! -f "$zip.sha256" ]]; then
             echo "::error::Checksum File Missing : $zip.sha256"
@@ -100,6 +115,7 @@ runs:
         done
 
     # Full Build Identity in the Name Prevents Matrix Collisions
+    # Zip and its Checksum Travel Together so Users can Verify the Download
     - name: 📤 Upload NoMount Userspace
       if: ${{ inputs.NOMOUNT == 'NoMount' || inputs.NOMOUNT == 'NoMount-Dev' }}
       uses: actions/upload-artifact@v7
@@ -108,25 +124,31 @@ runs:
         path: |
           ${{ inputs.NOMOUNTZIP || format('{0}/kernel_workspace/output/NoMount-MetaModule-*.zip', github.workspace) }}
           ${{ format('{0}.sha256', inputs.NOMOUNTZIP || format('{0}/kernel_workspace/output/NoMount-MetaModule-*.zip', github.workspace)) }}
-        # The Files are Already Zips, so Skip Re-Compression
+        # The Files are Already ZIPs, so Skip Re-Compression
         compression-level: 0
         if-no-files-found: error
         retention-days: ${{ inputs.RETENTION }}
 
-    - name: 📝 Write Job Summary
+    # Print the Uploaded Artifact Names in the Build Log
+    - name: 📋 Display Upload Details
       shell: bash
+      # Values Go Through Environment, Never Directly into the Script
       env:
         BUILD: ${{ inputs.FULLVERSION }}-${{ inputs.KSUVERSION }}-${{ inputs.FILE }}-${{ inputs.SUFFIX }}
         NOMOUNT: ${{ inputs.NOMOUNT }}
         NOMOUNTVERSION: ${{ inputs.NOMOUNTVERSION }}
+        RETENTION: ${{ inputs.RETENTION }}
       run: |
-        {
-          echo "### 📤 Kernel Upload"
-          echo "└─ Build          : \`$BUILD\`"
-          echo "└─ NoMount        : $NOMOUNT"
-          if [[ -n "$NOMOUNTVERSION" ]]; then
-            echo "└─ NoMount Version : \`$NOMOUNTVERSION\`"
-          fi
-
-        } >> "$GITHUB_STEP_SUMMARY"
+        # Enable Strict Bash Error Handling
+        set -Eeuo pipefail
         
+        echo "└─ [Result] 📦 Kernel Artifact  : $BUILD"
+
+        # NoMount Lines are Shown Only When its Module was Uploaded
+        if [[ "$NOMOUNT" == "NoMount" || "$NOMOUNT" == "NoMount-Dev" ]]; then
+          echo "└─ [Result] 🧩 NoMount Artifact : Package-NoMount-$BUILD"
+          echo "└─ [Result] 📌 NoMount Version  : ${NOMOUNTVERSION:-Unknown}"
+        fi
+
+        echo "└─ [Result] ⏱️ Retention        : ${RETENTION} Days"
+        echo "└─ [Result] 🎉 Artifact Upload Completed"
