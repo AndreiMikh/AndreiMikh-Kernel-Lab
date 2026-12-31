@@ -21,7 +21,7 @@
 #   - Add an Optional BRANDING Input to Configure-Root-Engine, it Hard-Codes 'Crimson-' and
 #       Old AOSP Workflow Used 'Crimson-AOSP-' (Manager Version Strings Changed)
 #   - Pin Third-Party Setup Scripts (NoMount, Baseband Guard) to a Commit SHA Instead of a Branch
-name: ☘️ AOSP Test
+name: ☘️ AOSP
 run-name: "🟢 ${{ inputs.DEVICE }} | ${{ inputs.AOSPSOURCE }} | ${{ inputs.ROOTBRANCHSOURCE }}"
 on:
   workflow_dispatch:
@@ -2312,6 +2312,8 @@ jobs:
       - name: 🛡️ Baseband Guard (BBG) Integration
         if: ${{ inputs.BBG }}
         shell: bash
+        env:
+          LSMBBG: ${{ inputs.BBG }}
         run: |
           # Configure Baseband Guard Integration
           # Recommendation : Pin This Setup Script URL to a Commit SHA
@@ -2373,9 +2375,45 @@ jobs:
           mv "${BBGCONFIGFILE}.tmp" "$BBGCONFIGFILE"
           echo "└─ 📌 Linux Security Configuration Updated"
   
-          # Enable Baseband Guard Kernel Configuration Option
-          echo "CONFIG_BBG=y" >> "$DEFCONFIG"
-          echo "└─ 📌 Baseband Guard Kernel Option Enabled"
+          # SETCONFIG 'CONFIG KSU=<Value>'
+          # Sets an Option in Default Configuration :
+          #   - if Key Exists as 'CONFIG KSU...' or 'CONFIG KSU is Not Set', that Line is Replaced
+          #   - Otherwise Entry is Appended to End of File
+          # Matching on Key (with Equals Sign) Prevents CONFIG KSU From
+          # Accidentally Matching a Longer Option such as CONFIG KSU
+          SETCONFIG() {
+            local value="$1"
+            local key="${value%%=*}"
+            if grep -qF "${key}=" "$DEFCONFIG" ||
+               grep -qF "# ${key} is not set" "$DEFCONFIG"; then
+              # Value is Passed via Environment so AWK Doesn't Mis-Interpret Special Characters
+              VALUE="$value" awk -v key="$key" '
+                $0 == "# " key " is not set" || index($0, key "=") == 1 {
+                  print ENVIRON["VALUE"]
+                  next
+                }
+
+                { print }
+              ' "$DEFCONFIG" > "${DEFCONFIG}.tmp" &&
+                mv "${DEFCONFIG}.tmp" "$DEFCONFIG" ||
+                rm -f "${DEFCONFIG}.tmp"   # Clean up the temp file if awk or mv failed
+            else
+              printf '%s\n' "$value" >> "$DEFCONFIG"
+            fi
+          }
+
+          # Linux Security Module (LSM) Baseband Guard Configuration
+          # Enable Baseband Guard When Requested Through Build Input
+          # Preserve Existing Configuration When Baseband Guard is Not Selected
+          if [[ "$LSMBBG" == "true" ]]; then
+            SETCONFIG "CONFIG_BBG=y"
+            # Keep Boot and Recovery Writable so Kernels and Custom Recovery (AERA or OrangeFox) can be Flashed From Android
+            SETCONFIG "CONFIG_BBG_BLOCK_BOOT=n"
+            SETCONFIG "CONFIG_BBG_BLOCK_RECOVERY=n"
+            echo "└─ [Info] 🎉 Linux Security Module Baseband Guard Configuration Applied"
+          else
+            echo "└─ [Info] ☘️ Linux Security Module Baseband Guard Disabled, Skipping..."
+          fi
     
           # Detect Baseband Guard Source Directory
           BBGPATHDIR=""
@@ -2728,6 +2766,80 @@ jobs:
 
           echo "└─ 🎉 ReKernel Integration Completed"
 
+      - name: 💽 ADIOS I/O Scheduler
+        # Uses the Same Composite Action as the Main Workflow
+        id: adios
+        uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/ADIOS
+        with:
+          ADIOS: ${{ vars.AOSPADIOS || 'true' }}
+
+      - name: ⚙️ Enable ADIOS Configuration
+        shell: bash
+        env:
+          ADIOS: ${{ steps.adios.outputs.adios }}
+        run: |
+          # Kconfig Checks Below Use Paths Relative to the Kernel Source
+          cd "$SOURCEDIR"
+
+          # SETCONFIG 'CONFIG KSU=<Value>'
+          # Sets an Option in Default Configuration :
+          #   - if Key Exists as 'CONFIG KSU...' or 'CONFIG KSU is Not Set', that Line is Replaced
+          #   - Otherwise Entry is Appended to End of File
+          # Matching on Key (with Equals Sign) Prevents CONFIG KSU From
+          # Accidentally Matching a Longer Option such as CONFIG KSU
+          SETCONFIG() {
+            local value="$1"
+            local key="${value%%=*}"
+            if grep -qF "${key}=" "$DEFCONFIG" ||
+               grep -qF "# ${key} is not set" "$DEFCONFIG"; then
+              # Value is Passed via Environment so AWK Doesn't Mis-Interpret Special Characters
+              VALUE="$value" awk -v key="$key" '
+                $0 == "# " key " is not set" || index($0, key "=") == 1 {
+                  print ENVIRON["VALUE"]
+                  next
+                }
+
+                { print }
+              ' "$DEFCONFIG" > "${DEFCONFIG}.tmp" &&
+                mv "${DEFCONFIG}.tmp" "$DEFCONFIG" ||
+                rm -f "${DEFCONFIG}.tmp"   # Clean up the temp file if awk or mv failed
+            else
+              printf '%s\n' "$value" >> "$DEFCONFIG"
+            fi
+          }
+
+          # ADIOS I/O Scheduler Configuration
+          # Enable ADIOS Only When the ADIOS Action Reported its Patch as Present
+          # (Applied or AlreadyApplied, Disabled and Unsupported Kernels Never Reach the Configuration)
+          # Make ADIOS the Default I/O Scheduler Only When the Patch Provides that Option
+          # Preserve Existing Configuration When ADIOS is Not Applied
+          if [[ "$ADIOS" == "Applied" || "$ADIOS" == "AlreadyApplied" ]]; then
+            echo "└─ [Info] 🚀 Enabling ADIOS I/O Scheduler..."
+            if [[ -f block/Kconfig.iosched ]] && grep -q 'MQ_IOSCHED_ADIOS' block/Kconfig.iosched; then
+              SETCONFIG "CONFIG_MQ_IOSCHED_ADIOS=y"
+              if grep -q 'MQ_IOSCHED_DEFAULT_ADIOS' block/Kconfig.iosched; then
+                SETCONFIG "CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y"
+                echo "└─ [Info] 🎉 ADIOS I/O Scheduler Enabled as Default"
+              else
+                echo "::warning::Patch Has No MQ IOSCHED DEFAULT ADIOS Option, ADIOS is Available but Not Default"
+                echo "└─ [Info] 🎉 ADIOS I/O Scheduler Enabled"
+              fi
+
+            else
+              echo "::error::ADIOS Reported as Applied but MQ_IOSCHED_ADIOS Not Found in block/Kconfig.iosched"
+              exit 1
+            fi
+
+          else
+            echo "└─ [Info] ☘️ ADIOS I/O Scheduler Not Applied, Skipping..."
+          fi
+
+      - name: 🧠 BORE Scheduler Integration
+        uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/BORE-Scheduler
+        with:
+          BORE: ${{ vars.AOSPBORE || 'true' }}
+          DEFAULTBORE: ${{ vars.AOSPDEFAULTBORE || 'Disabled' }}
+
       - name: 🔨 Compile Kernel
         if: ${{ !inputs.DEBUGKERNELBUILD }}
         shell: bash
@@ -3068,6 +3180,14 @@ jobs:
             echo "### ⚡ Build Result"
             echo "**🎉 Build Completed Successfully**"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 🔎 Verify BORE Scheduler
+        if: ${{ !inputs.DEBUGKERNELBUILD }}
+        uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/BORE-Scheduler
+        with:
+          MODE: Verify
+          BORE: ${{ vars.AOSPBORE || 'true' }}
+          DEFAULTBORE: ${{ vars.AOSPDEFAULTBORE || 'Disabled' }}
 
       - name: 🧪 Generate Dummy Kernel Image
         if: ${{ inputs.DEBUGKERNELBUILD }}
