@@ -1,26 +1,23 @@
 # AOSP Workflow
 # Purpose :
 #   Builds an OnePlus AOSP Kernel (Lineage / CrDroid Sources) With Optional Root Engine
-#   SuSFS, NoMount, BBG, LZ4 Neon, Netfilter, BBR, DroidSpaces and NTSync Integrations
-# Composite Actions Used (Both Live in AndreiMikh-Kernel-Lab, Checked Out to ./work) :
+#   SuSFS, NoMount, BBG, LZ4 Neon, Netfilter, BBR, DroidSpaces, NTSync, ReKernel and BORE Integrations
+# Composite Actions Used (Both Live in Kernel-Lab, Checked Out to Work) :
 #   - Resolve-Root-Source  : Resolves Setup Repository, Exact Commit, Version, Manager Tag
-#   - Configure-Root-Engine: Downloads Setup Script, Pins Commit, Applies Engine Tweaks
-# Composite Contract (Why Some Steps Look the Way They Do) :
-#   - Configure-Root-Engine Does Change Directory to 'KERNELPLATFORM' so it is Pointed at the Kernel Source Directory
-#   - Configure-Root-Engine Reads PATCHDIR and DEFCONFIG From the Environment
-#   - SUSFS Input Disables Integration When it Starts With '-' (or is '0'), so the Validate
+#   - Root-Configuration   : Downloads Setup Script, Pins Commit, Applies Engine Tweaks
+#   - ADIOS                : Applies the ADIOS Patch and Reports its State
+#   - BORE-Scheduler       : Applies and Verifies the BORE Scheduler
+# Configuration Contract :
+#   - Every Defconfig Write Lives in the Single '⚙️ Kernel Configuration' Step
+#   - SETCONFIG Updates Existing Options or Appends Missing Ones
+#   - HIDECONFIG Records Options that must Appear 'Not Set' in Embedded Configuration
+#   - FAKECONFIG Injects the Makefile Rule that Rewrites those Options on Config Generation
+#   - BORE Runtime Default is Enabled Unless AOSPDEFAULTBORE Says Otherwise
+# Composite Contract :
+#   - Root-Configuration Does Change Directory to 'KERNELPLATFORM' so it is Pointed at the Kernel Source Directory
+#   - Root-Configuration Reads PATCHDIR and DEFCONFIG From the Environment
+#   - SUSFS Input Disables Integration When it Starts with '-' (or is '0'), so the Validate
 #     Step Normalizes the Workflow Input Once and Both Composite and Inline Steps Share it
-# Recommendations Applied in this Rewrite :
-#   - Engine / Branch Pairing is Validated Before Any Download (Fail Fast)
-#   - Root Source is Resolved Right After Validation, so a Bad Commit Fails Before the Toolchain Download
-#   - Free-Text Inputs are Passed Through env: and Never Interpolated Into Shell Code
-#   - SukiSU-Nova-Main Added to Branch Options (Required For Fallback Source and Additional SuSFS Integration)
-#   - Concurrency Group Prevents Two Builds Racing on the Same Compiler Cache Release
-#   - Root Source Summary Surfaces Fallback State in the Job Summary
-# Recommendations Not Applied (Need Changes Outside this File) :
-#   - Add an Optional BRANDING Input to Configure-Root-Engine, it Hard-Codes 'Crimson-' and
-#       Old AOSP Workflow Used 'Crimson-AOSP-' (Manager Version Strings Changed)
-#   - Pin Third-Party Setup Scripts (NoMount, Baseband Guard) to a Commit SHA Instead of a Branch
 name: ☘️ AOSP
 run-name: "🟢 ${{ inputs.DEVICE }} | ${{ inputs.AOSPSOURCE }} | ${{ inputs.ROOTBRANCHSOURCE }}"
 on:
@@ -200,7 +197,7 @@ jobs:
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 2G
- 
+
       # Configure Compiler Cache Behavior
       CCACHE_COMPILERCHECK: content
       CCACHE_NOHASHDIR: true
@@ -215,43 +212,46 @@ jobs:
         if: ${{ inputs.CLEANSPACE }}
         shell: bash
         run: |
-          echo "└─ 🧹 Cleaning Unused Runner Components..."
+          echo "└─ [Info] 🧹 Cleaning Unused Runner Components..."
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
           sudo rm -rf /opt/hostedtoolcache/CodeQL
-          echo "└─ 📊 Runner Storage After Cleanup :"
+          echo "└─ [Info] 📊 Runner Storage After Cleanup :"
           df -h "$GITHUB_WORKSPACE"
-          echo "└─ 📊 Workspace Storage :"
+          echo "└─ [Info] 📊 Workspace Storage :"
           du -sh "$GITHUB_WORKSPACE" 2>/dev/null || true
-          echo "└─ 🎉 Runner Cleanup Complete"
+          echo "└─ [Result] 🎉 Runner Cleanup Complete"
 
       - name: 📦 Install Build Dependencies
         shell: bash
         run: |
           # Hold Critical Packages
           sudo apt-mark hold firefox libc-bin
-  
+
           # Remove Man-DB to Skip Slow Index Rebuilds
           sudo apt-get purge -y man-db
           sudo rm -rf /var/lib/man-db/auto-update
-   
+
           # Update APT Package Indexes
+          echo "└─ [Info] 📥 Updating APT Package Indexes..."
           sudo apt-get update
-   
+
           # Install Kernel Build Dependencies (jq / curl Are Also Needed by Both Composite Actions)
+          echo "└─ [Info] 📦 Installing Kernel Build Dependencies..."
           sudo apt-get install -y --no-install-recommends \
             binutils zip zstd patch bc flex bison \
             libssl-dev libncurses-dev libelf-dev libdw-dev \
             lz4 dwarves python3 python-is-python3 ccache mkbootimg \
             jq curl
-    
+
           # Clean APT Package Cache
+          echo "└─ [Info] 🧹 Cleaning APT Package Cache..."
           sudo apt-get clean
           sudo rm -rf /var/lib/apt/lists/*
-   
+
           # Confirm Installation
-          echo "└─ 🎉 Build Dependencies Ready"
+          echo "└─ [Result] 🎉 Build Dependencies Ready"
 
       - name: 📥 Checkout
         uses: actions/checkout@v7
@@ -282,9 +282,9 @@ jobs:
           PATCHDIR="$LABDIR/patches"
           LIBDIR="$LABDIR/lib"
           OUTDIR="$GITHUB_WORKSPACE/out"
-    
+
           # Export Workspace Paths to Following Workflow Steps
-          # (DEFCONFIG and PATCHDIR Are Also Read by Configure-Root-Engine)
+          # (DEFCONFIG and PATCHDIR Are Also Read by Root-Configuration)
           {
             echo "WORKDIR=$WORKDIR"
             echo "SOURCEDIR=$SOURCEDIR"
@@ -294,27 +294,27 @@ jobs:
             echo "LIBDIR=$LIBDIR"
             echo "OUTDIR=$OUTDIR"
           } >> "$GITHUB_ENV"
-    
+
           # Create Required Build Directories (Compiler Cache Directory Included, Compile Step Needs it)
-          echo "📁 Preparing Build Workspace..."
+          echo "└─ [Info] 📁 Preparing Build Workspace..."
           mkdir -p \
             "$WORKDIR" \
             "$OUTDIR" \
             "$GITHUB_WORKSPACE/pack" \
             "$GITHUB_WORKSPACE/.ccache"
-    
+
           # Prepare Compiler / GKI Directories
           mkdir -p \
             "$GITHUB_WORKSPACE/clang" \
             "/tmp/gki"
-    
+
           # Display Kernel Lab Repository
-          echo "└─ 📂 Repository : $LABDIR"
+          echo "└─ [Info] 📂 Repository : $LABDIR"
           ls -la "$LABDIR"
-   
+
           # Display Prepared Build Directories
-          echo "└─ 📂 Prepared Directories :"
-          printf '  ✔ %s\n' \
+          echo "└─ [Info] 📂 Prepared Directories :"
+          printf '└─ [Info] ✔ %s\n' \
             "$WORKDIR" \
             "$SOURCEDIR" \
             "$DEFCONFIG" \
@@ -324,12 +324,12 @@ jobs:
             "$OUTDIR" \
             "$GITHUB_WORKSPACE/pack" \
             "/tmp/gki"
-     
+
           # Display Git Identity Configuration
-          echo "└─ 🔧 Git Identity :"
-          echo "└─ 📌 Name         : $(git config --global user.name)"
-          echo "└─ 📌 Email        : $(git config --global user.email)"
-          echo "└─ 🎉 Git Identity and Build Workspace Prepared Successfully"
+          echo "└─ [Info] 🔧 Git Identity :"
+          echo "└─ [Info] 📌 Name  : $(git config --global user.name)"
+          echo "└─ [Info] 📌 Email : $(git config --global user.email)"
+          echo "└─ [Result] 🎉 Git Identity and Build Workspace Prepared Successfully"
 
       - name: 🛂 Validate Workflow Inputs
         id: validate
@@ -342,51 +342,51 @@ jobs:
           SUSFSREPOSITORY: ${{ inputs.SUSFSREPOSITORY }}
         run: |
           set -Eeuo pipefail
-          # Root Engine and Root Manager Branch Must Belong Together
-          # (Resolve-Root-Source Does Not Cross-Check Them, a Mismatch Would Build the Wrong Source)
+          # Root Engine and Root Manager Branch must Belong Together
+          # (Resolve-Root-Source Does Not Cross-Check them, a Mismatch Would Build the Wrong Source)
           case "${ROOTENGINE}:${ROOTBRANCHSOURCE}" in
             BakaSU:BakaSU-Main | \
             KernelSU-Next:KernelSU-Next-Dev-SUSFS | \
             SukiSU-Nova:SukiSU-Nova-Main | \
             SukiSU-Nova:SukiSU-Nova-Builtin | \
             KernelSU:KernelSU-Main)
-              echo "└─ 📌 Root Engine / Branch Pair : ${ROOTENGINE} / ${ROOTBRANCHSOURCE}"
+              echo "└─ [Info] 📌 Root Engine / Branch Pair : ${ROOTENGINE} / ${ROOTBRANCHSOURCE}"
               ;;
-              
+
             *)
-              echo "└─ ⚠️ Root Engine Does Not Match Root Manager Branch"
-              echo "└─ 📌 Root Engine : ${ROOTENGINE}"
-              echo "└─ 📌 Root Branch : ${ROOTBRANCHSOURCE}"
+              echo "└─ [Warn] ⚠️ Root Engine Does Not Match Root Manager Branch"
+              echo "└─ [Warn] ⚠️ Root Engine : ${ROOTENGINE}"
+              echo "└─ [Warn] ⚠️ Root Branch : ${ROOTBRANCHSOURCE}"
               exit 1
               ;;
-              
+
           esac
-    
+
           # Custom Commit Accepts SHA or Branch Name Characters Only (Used Later in API Calls)
           if [[ -n "$ROOTCOMMIT" && ! "$ROOTCOMMIT" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "└─ ⚠️ Invalid Root Commit / Branch : $ROOTCOMMIT"
+            echo "└─ [Warn] ⚠️ Invalid Root Commit / Branch : $ROOTCOMMIT"
             exit 1
           fi
 
           # Normalize SuSFS Revision Once, Every Later Step Reads This Single Value
           #   Empty or '0' : Enabled, Latest Revision
           #   '-...'       : Disabled (Composite and Inline Steps Both Read '-1' as Off)
-          #   Anything Else: Enabled, Rolled Back to That Revision
+          #   Anything Else: Enabled, Rolled Back to that Revision
           SUSFS="$(printf '%s' "$SUSFSREPOSITORY" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
           if [[ "$SUSFS" == -* ]]; then
             SUSFSFLAG="-1"
           elif [[ "$SUSFS" == "0" ]]; then
             SUSFSFLAG=""
           elif [[ ! "$SUSFS" =~ ^[A-Za-z0-9._/-]*$ ]]; then
-            echo "└─ ⚠️ Invalid SuSFS Revision : $SUSFS"
+            echo "└─ [Warn] ⚠️ Invalid SuSFS Revision : $SUSFS"
             exit 1
           else
             SUSFSFLAG="$SUSFS"
           fi
 
           echo "susfs=$SUSFSFLAG" >> "$GITHUB_OUTPUT"
-          echo "└─ 📌 SuSFS Flag : ${SUSFSFLAG:-Latest}"
-          echo "└─ 🎉 Workflow Inputs Validated"
+          echo "└─ [Info] 📌 SuSFS Flag : ${SUSFSFLAG:-Latest}"
+          echo "└─ [Result] 🎉 Workflow Inputs Validated"
 
       - name: 🆘 Resolve Root Engine Source
         id: manager
@@ -410,43 +410,42 @@ jobs:
             "1+13")
               CPU="sm8750"
               ;;
-              
+
             "1+12")
               CPU="sm8650"
               ;;
-              
+
             "1+11")
               CPU="sm8550"
               ;;
-              
+
             *)
               # Stop Workflow if Selected Device is Not Supported
-              echo "└─ ⚠️ Unsupported Device"
-              echo "└─ 📱 Device : $DEVICE"
+              echo "└─ [Warn] ⚠️ Unsupported Device : $DEVICE"
               exit 1
               ;;
-              
+
           esac
-       
+
           # Export Detected SoC as an Environment Variable For Subsequent Steps
           {
             echo "CPU=$CPU"
           } >> "$GITHUB_ENV"
-    
+
           # Export Detected SoC as a Step Output For Use in Later Workflow Steps
           echo "cpu=$CPU" >> "$GITHUB_OUTPUT"
-     
+
           # Display Device and Detected SoC Information in Workflow Logs
-          echo "└─ 🤖 Target SoC Detected"
-          echo "└─ 📱 Device : $DEVICE"
-          echo "└─ 🧠 CPU    : $CPU"
-          echo "└─ 🎉 SoC Detection Complete"
+          echo "└─ [Info] 🤖 Target SoC Detected"
+          echo "└─ [Info] 📱 Device : $DEVICE"
+          echo "└─ [Info] 🧠 CPU    : $CPU"
+          echo "└─ [Result] 🎉 SoC Detection Complete"
 
       - name: 🔍 Debug Selected Workflow Inputs
         id: build-identity
         shell: bash
         env:
-          # Every Input Enters Through env:, Nothing is Pasted Into Shell Source
+          # Every Input Enters Through Environment:, Nothing is Pasted into Shell Source
           DEVICE: ${{ inputs.DEVICE }}
           CPU: ${{ steps.cpu-info.outputs.cpu }}
           AOSPSOURCE: ${{ inputs.AOSPSOURCE }}
@@ -474,35 +473,35 @@ jobs:
           DEBUGKERNELBUILD: ${{ inputs.DEBUGKERNELBUILD }}
         run: |
           # Display Selected Inputs
-          echo "└─ 🔍 Selected Workflow Inputs"
-          printf '%-24s : %s\n' "Device"                      "$DEVICE"
-          printf '%-24s : %s\n' "SoC"                         "$CPU"
-          printf '%-24s : %s\n' "AOSP Source"                 "$AOSPSOURCE"
-          printf '%-24s : %s\n' "Root Engine"                 "$ROOTENGINE"
-          printf '%-24s : %s\n' "Root Branch"                 "$ROOTBRANCHSOURCE"
-          printf '%-24s : %s\n' "Root Commit"                 "${ROOTCOMMIT:-Latest}"
-          printf '%-24s : %s\n' "SUSFS Flag"                  "${SUSFSFLAG:-Latest}"
-          printf '%-24s : %s\n' "SUSFS Variant"               "$SUSFSVARIANT"
-          printf '%-24s : %s\n' "SUSFS Development Branch"    "$SUSFSBRANCHDEV"
-          printf '%-24s : %s\n' "NoMount"                     "$NOMOUNT"
-          printf '%-24s : %s\n' "LZ4 Neon Update"             "$NEONLZ4UPDATE"
-          printf '%-24s : %s\n' "Baseband Guard"              "$BBG"
-          printf '%-24s : %s\n' "Netfilter"                   "$BETTERNET"
-          printf '%-24s : %s\n' "BBR"                         "$BBR"
-          printf '%-24s : %s\n' "Kernel Patch"                "$KERNELPATCH"
-          printf '%-24s : %s\n' "DroidSpaces"                 "$DROIDSPACES"
-          printf '%-24s : %s\n' "Synchronization Primitives"  "$NTSYNC"
-          printf '%-24s : %s\n' "Re-Kernel"                   "$REKERNEL"
-          printf '%-24s : %s\n' "Kernel Suffix"               "$KERNELSUFFIX"
-          printf '%-24s : %s\n' "Kernel Build Time"           "$KERNELBUILDTIME"
-          printf '%-24s : %s\n' "Attribution"                 "$ATTR"
-          printf '%-24s : %s\n' "Build User"                  "$GITOWNER"
-          printf '%-24s : %s\n' "Build Host"                  "$GITHOST"
-          printf '%-24s : %s\n' "Build Artifact"              "$BUILDARTIFACT"
-          printf '%-24s : %s\n' "Build Compiler Cache"        "$BUILDCCACHE"
-          printf '%-24s : %s\n' "Compiler Cache Debug"        "$DEBUGBUILDCCACHE"
-          printf '%-24s : %s\n' "Debug Kernel Build"          "$DEBUGKERNELBUILD"
-    
+          echo "└─ [Info] 🔍 Selected Workflow Inputs"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Device"                      "$DEVICE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "SoC"                         "$CPU"
+          printf '└─ [Info] 📌 %-24s : %s\n' "AOSP Source"                 "$AOSPSOURCE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Root Engine"                 "$ROOTENGINE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Root Branch"                 "$ROOTBRANCHSOURCE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Root Commit"                 "${ROOTCOMMIT:-Latest}"
+          printf '└─ [Info] 📌 %-24s : %s\n' "SUSFS Flag"                  "${SUSFSFLAG:-Latest}"
+          printf '└─ [Info] 📌 %-24s : %s\n' "SUSFS Variant"               "$SUSFSVARIANT"
+          printf '└─ [Info] 📌 %-24s : %s\n' "SUSFS Development Branch"    "$SUSFSBRANCHDEV"
+          printf '└─ [Info] 📌 %-24s : %s\n' "NoMount"                     "$NOMOUNT"
+          printf '└─ [Info] 📌 %-24s : %s\n' "LZ4 Neon Update"             "$NEONLZ4UPDATE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Baseband Guard"              "$BBG"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Netfilter"                   "$BETTERNET"
+          printf '└─ [Info] 📌 %-24s : %s\n' "BBR"                         "$BBR"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Kernel Patch"                "$KERNELPATCH"
+          printf '└─ [Info] 📌 %-24s : %s\n' "DroidSpaces"                 "$DROIDSPACES"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Synchronization Primitives"  "$NTSYNC"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Re-Kernel"                   "$REKERNEL"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Kernel Suffix"               "$KERNELSUFFIX"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Kernel Build Time"           "$KERNELBUILDTIME"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Attribution"                 "$ATTR"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Build User"                  "$GITOWNER"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Build Host"                  "$GITHOST"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Build Artifact"              "$BUILDARTIFACT"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Build Compiler Cache"        "$BUILDCCACHE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Compiler Cache Debug"        "$DEBUGBUILDCCACHE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Debug Kernel Build"          "$DEBUGKERNELBUILD"
+
           # Print Unicode Codepoints For Strings Where Hidden Characters Matter
           # Whitespace and Unicode Formatting Characters (Category Cf) are Highlighted
           printunicode() {
@@ -513,7 +512,7 @@ jobs:
           import unicodedata
           label = os.environ["LABEL"]
           value = os.environ.get("VALUE", "")
-          print(f"{label}: ", end="")
+          print(f"└─ [Info] 🔤 {label}: ", end="")
           for char in value:
             code = f"U+{ord(char):04X}"
             if char.isspace() or unicodedata.category(char) == "Cf":
@@ -523,66 +522,66 @@ jobs:
           print()
           PY
           }
-  
+
           # Unicode Diagnostics
-          echo "└─ 🔤 Unicode Diagnostics"
+          echo "└─ [Info] 🔤 Unicode Diagnostics"
           printunicode "KERNELBUILDTIME" "$KERNELBUILDTIME"
           printunicode "KERNELSUFFIX" "$KERNELSUFFIX"
-    
+
           # Display Raw Hexadecimal Bytes to Expose Invisible Characters
-          echo "└─ 🧬 Raw Byte Diagnostics"
-          printf 'Kbuild Time  : '
+          echo "└─ [Info] 🧬 Raw Byte Diagnostics"
+          printf '└─ [Info] 🧬 Kbuild Time  : '
           printf '%s' "$KERNELBUILDTIME" | od -An -tx1 | tr -d '\n'
           echo ""
-          printf 'KERNELSUFFIX : '
+          printf '└─ [Info] 🧬 KERNELSUFFIX : '
           printf '%s' "$KERNELSUFFIX" | od -An -tx1 | tr -d '\n'
           echo ""
-  
+
           # Display Bash String Lengths
-          echo "└─ 📏 Length Diagnostics"
-          printf '%-18s : %d\n' \
+          echo "└─ [Info] 📏 Length Diagnostics"
+          printf '└─ [Info] 📏 %-18s : %d\n' \
             "KERNELBUILDTIME" \
             "${#KERNELBUILDTIME}"
-          printf '%-18s : %d\n' \
+          printf '└─ [Info] 📏 %-18s : %d\n' \
             "KERNELSUFFIX" \
             "${#KERNELSUFFIX}"
-   
+
           # Check Whether Important Inputs are Populated
-          echo "└─ 🔎 Value State"
+          echo "└─ [Info] 🔎 Value State"
           if [[ -n "$KERNELBUILDTIME" ]]; then
-            echo "└─ Kbuild Time : Set"
+            echo "└─ [Info] 🔎 Kbuild Time : Set"
           else
-            echo "└─ Kbuild Time : Empty"
+            echo "└─ [Info] 🔎 Kbuild Time : Empty"
           fi
 
           if [[ -n "$KERNELSUFFIX" ]]; then
-            echo "└─ Kbuild Suffix : Set"
+            echo "└─ [Info] 🔎 Kbuild Suffix : Set"
           else
-            echo "└─ Kbuild Suffix : Empty"
+            echo "└─ [Info] 🔎 Kbuild Suffix : Empty"
           fi
 
           # Build Identity Suffix (Used in ZIP Name, Starts Empty so Appends Are Safe)
           SUFFIX=""
-   
+
           # Device
           declare -A DEVICEMAP=(
             ["1+13"]="1+13"
             ["1+12"]="1+12"
             ["1+11"]="1+11"
           )
-    
+
           SUFFIX+="${DEVICEMAP[$DEVICE]:-}"
-   
+
           # AOSP / Custom ROM Source
           declare -A AOSPSOURCEMAP=(
             ["Lineage-24.0"]="Lineage(24.0)"
             ["Lineage-23.2"]="Lineage(23.2)"
             ["CrDroid-17.0"]="CrDroid(17.0)"
-            ["CrDroid-16.0]"]="CrDroid(16.0)"
+            ["CrDroid-16.0"]="CrDroid(16.0)"
           )
-    
+
           SUFFIX+="${AOSPSOURCEMAP[$AOSPSOURCE]:-}"
-  
+
           # Root Engine Source (KernelSU was Missing From the Old Map)
           declare -A ROOTENGINEMAP=(
             ["BakaSU"]="-BakaSU"
@@ -590,15 +589,15 @@ jobs:
             ["SukiSU-Nova"]="-SukiSU-Nova"
             ["KernelSU"]="-KernelSU"
           )
-   
+
           SUFFIX+="${ROOTENGINEMAP[$ROOTENGINE]:-}"
-   
+
           # SuSFS Tags Only Appear When SuSFS is Enabled
           declare -A SUSFSVARIANTVARMAP=(
             ["GKI"]="-GKI"
             ["OGKI"]="-OKI"
           )
-    
+
           if [[ "$SUSFSFLAG" != "-1" ]]; then
             SUFFIX+="-SuSFS"
             [[ "$SUSFSBRANCHDEV" == "true" ]] && SUFFIX+="(Dev)"
@@ -610,7 +609,7 @@ jobs:
             ["Master"]="-NoMountMaster"
             ["Dev"]="-NoMountDev"
           )
-      
+
           SUFFIX+="${NOMOUNTVARMAP[$NOMOUNT]:-}"
           [[ "$NEONLZ4UPDATE" == "true" ]] && SUFFIX+="-LZ4(Neon)"
           [[ "$BBG" == "true" ]] && SUFFIX+="-BBG"
@@ -620,20 +619,19 @@ jobs:
           [[ "$DROIDSPACES" == "true" ]] && SUFFIX+="-DroidSpaces"
           [[ "$NTSYNC" == "true" ]] && SUFFIX+="-NTSync"
           [[ "$REKERNEL" == "true" ]] && SUFFIX+="-ReKernel"
-  
+
           # Final Branding
           SUFFIX+="-Andrei"
-   
+
           # Normalize Suffix (Collapse Repeated Dashes)
           SUFFIX="$(printf '%s' "$SUFFIX" | sed 's/--*/-/g')"
-    
+
           # Export Generated Build Identity
           echo "suffix=$SUFFIX" >> "$GITHUB_OUTPUT"
-     
+
           # Display Final Build Identity
-          echo "└─ 🎉 Final Build Identity :"
-          echo "└─ $SUFFIX"
-          echo "└─ 🎉 Input Diagnostics Complete"
+          echo "└─ [Result] 🎉 Final Build Identity : $SUFFIX"
+          echo "└─ [Result] 🎉 Input Diagnostics Complete"
 
       - name: 📦 Restore and Publish Toolchain
         id: clang-release
@@ -650,44 +648,45 @@ jobs:
               TOOLCHAINVERSION="563880c"
               TOOLCHAINREFERENCE="531a564ba5426707dee226eccb19f104a7af5a5f"
               ;;
-              
+
             "1+12")
               TOOLCHAINVERSION="563880c"
               TOOLCHAINREFERENCE="refs/heads/android16-qpr2-release"
               ;;
-              
+
             "1+11")
               TOOLCHAINVERSION="547379"
               TOOLCHAINREFERENCE="refs/heads/android16-qpr2-release"
               ;;
-              
+
             *)
-              echo "└─ ⚠️ No Clang Revision Configured For : $DEVICE"
+              echo "└─ [Warn] ⚠️ No Clang Revision Configured For : $DEVICE"
               exit 1
               ;;
-              
+
           esac
-   
+
           # Define AOSP Clang Release Metadata
           TOOLCHAINARCHIVE="Clang-R${TOOLCHAINVERSION}-${DEVICE}-${AOSPSOURCE}.tar.gz"
           TOOLCHAINRELEASE="AOSP-Clang-Revision-${TOOLCHAINVERSION}"
           TOOLCHAINDIRECTORY="$GITHUB_WORKSPACE/clang"
           TOOLCHAINFILE="$GITHUB_WORKSPACE/$TOOLCHAINARCHIVE"
-   
+
           # Define AOSP Clang Archive Download URL
           TOOLCHAINDOWNLOADURL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${TOOLCHAINREFERENCE}/clang-r${TOOLCHAINVERSION}.tar.gz"
-   
+
           # Display Selected Device and Clang Release Information
-          echo "└─ 📱 Selected Device : $DEVICE"
-          echo "└─ 📌 Clang Revision  : $TOOLCHAINVERSION"
-          echo "└─ 📌 Clang Reference : $TOOLCHAINREFERENCE"
-          echo "└─ 📌 Clang Archive   : $TOOLCHAINARCHIVE"
-          echo "└─ 📌 Release Tag     : $TOOLCHAINRELEASE"
+          echo "└─ [Info] 📱 Selected Device : $DEVICE"
+          echo "└─ [Info] 📌 Clang Revision  : $TOOLCHAINVERSION"
+          echo "└─ [Info] 📌 Clang Reference : $TOOLCHAINREFERENCE"
+          echo "└─ [Info] 📌 Clang Archive   : $TOOLCHAINARCHIVE"
+          echo "└─ [Info] 📌 Release Tag     : $TOOLCHAINRELEASE"
+
           # Remove Previous Clang Installation and Temporary Archive
           rm -rf "$TOOLCHAINDIRECTORY"
           rm -f "$TOOLCHAINFILE"
           mkdir -p "$TOOLCHAINDIRECTORY"
-   
+
           # Restore Existing Clang Archive From GitHub Release
           if gh release view "$TOOLCHAINRELEASE" --repo "$OWNERREPO" >/dev/null 2>&1 &&
              gh release download "$TOOLCHAINRELEASE" \
@@ -696,11 +695,11 @@ jobs:
                --dir "$GITHUB_WORKSPACE" >/dev/null 2>&1 &&
              [[ -s "$TOOLCHAINFILE" ]] &&
              tar -tzf "$TOOLCHAINFILE" >/dev/null 2>&1; then
-            echo "└─ 📥 Clang Archive Restored From GitHub Release"
+            echo "└─ [Info] 📥 Clang Archive Restored From GitHub Release"
             echo "source=release" >> "$GITHUB_OUTPUT"
           else
             # Download Clang Archive From Official AOSP Repository
-            echo "└─ 📥 Downloading Clang From AOSP..."
+            echo "└─ [Info] 📥 Downloading Clang From AOSP..."
             rm -f "$TOOLCHAINFILE"
             curl \
               -fL \
@@ -711,15 +710,16 @@ jobs:
               --max-time 1800 \
               "$TOOLCHAINDOWNLOADURL" \
               -o "$TOOLCHAINFILE"
-   
+
             # Validate Downloaded Clang Archive
             if [[ ! -s "$TOOLCHAINFILE" ]] || ! tar -tzf "$TOOLCHAINFILE" >/dev/null 2>&1; then
-              echo "└─ ⚠️ Clang Archive Download or Validation Failed"
+              echo "└─ [Warn] ⚠️ Clang Archive Download or Validation Failed"
               exit 1
             fi
 
             # Create GitHub Release When it Does Not Exist
             if ! gh release view "$TOOLCHAINRELEASE" --repo "$OWNERREPO" >/dev/null 2>&1; then
+              echo "└─ [Info] 📌 Creating Toolchain Release : $TOOLCHAINRELEASE"
               gh release create "$TOOLCHAINRELEASE" \
                 --repo "$OWNERREPO" \
                 --title "AOSP Clang ${TOOLCHAINVERSION} Cache" \
@@ -729,58 +729,58 @@ jobs:
             # Prepare Temporary Directory For Existing Archive Comparison
             EXISTINGDIR="$(mktemp -d)"
             EXISTINGFILE="$EXISTINGDIR/$TOOLCHAINARCHIVE"
-   
+
             # Check Whether Clang Archive Already Exists
             if gh release download "$TOOLCHAINRELEASE" \
                  --repo "$OWNERREPO" \
                  --pattern "$TOOLCHAINARCHIVE" \
                  --dir "$EXISTINGDIR" >/dev/null 2>&1 &&
                [[ -s "$EXISTINGFILE" ]]; then
-   
+
               # Compare Existing Archive with Newly Downloaded Archive
               if cmp -s "$TOOLCHAINFILE" "$EXISTINGFILE"; then
-                echo "└─ 📤 Clang Archive Is Unchanged; Skipping Upload"
+                echo "└─ [Info] 📤 Clang Archive Is Unchanged; Skipping Upload"
               else
                 # Publish Updated Clang Archive
                 gh release upload "$TOOLCHAINRELEASE" "$TOOLCHAINFILE" \
                   --repo "$OWNERREPO" \
                   --clobber
-                echo "└─ 📤 Clang Archive Updated"
+                echo "└─ [Info] 📤 Clang Archive Updated"
               fi
 
             else
               # Publish Clang Archive When Asset is Missing
               gh release upload "$TOOLCHAINRELEASE" "$TOOLCHAINFILE" \
                 --repo "$OWNERREPO"
-              echo "└─ 📤 Clang Archive Published"
+              echo "└─ [Info] 📤 Clang Archive Published"
             fi
 
             # Remove Temporary Archive Comparison Directory
             rm -rf "$EXISTINGDIR"
-   
+
             # Record AOSP as Clang Archive Source
             echo "source=aosp" >> "$GITHUB_OUTPUT"
           fi
 
           # Extract Clang Toolchain into Workspace
-          echo "└─ 📦 Extracting Clang..."
+          echo "└─ [Info] 📦 Extracting Clang..."
           tar -xzf "$TOOLCHAINFILE" -C "$TOOLCHAINDIRECTORY"
-   
+
           # Verify Clang Executable After Extraction
           if [[ ! -x "$TOOLCHAINDIRECTORY/bin/clang" ]]; then
-            echo "└─ ⚠️ Clang Executable Not Found After Extraction"
-            echo "└─ 📂 Clang Directory :"
+            echo "└─ [Warn] ⚠️ Clang Executable Not Found After Extraction"
+            echo "└─ [Info] 📂 Clang Directory :"
             ls -la "$TOOLCHAINDIRECTORY" || true
-            echo "└─ 📂 Clang / Bin     :"
+            echo "└─ [Info] 📂 Clang / Bin     :"
             ls -la "$TOOLCHAINDIRECTORY/bin" || true
             exit 1
           fi
 
           # Remove Temporary Clang Archive After Extraction
           rm -f "$TOOLCHAINFILE"
-  
+
           # Display Successful Clang Installation
-          echo "└─ 🎉 AOSP Clang Ready"
+          echo "└─ [Result] 🎉 AOSP Clang Ready"
           "$TOOLCHAINDIRECTORY/bin/clang" --version
 
       - name: 🪛 Configure Toolchain
@@ -788,51 +788,49 @@ jobs:
         run: |
           # Define Clang Toolchain Binary Directory
           CLANGBIN="$GITHUB_WORKSPACE/clang/bin"
-    
+
           # Add Clang Toolchain to GitHub Actions PATH
           echo "$CLANGBIN" >> "$GITHUB_PATH"
           export PATH="$CLANGBIN:$PATH"
-   
+
           # Display Clang Configuration Information
-          echo "└─ 🔧 Configuring LLVM Clang..."
-          echo "└─ 📂 Clang Path : $CLANGBIN"
-  
+          echo "└─ [Info] 🔧 Configuring LLVM Clang..."
+          echo "└─ [Info] 📂 Clang Path : $CLANGBIN"
+
           # Validate Clang Binary Availability
           if [[ ! -x "$CLANGBIN/clang" ]]; then
-            echo "└─ ⚠️ Clang Binary Not Found"
-            echo "└─ 📂 Expected : $CLANGBIN/clang"
+            echo "└─ [Warn] ⚠️ Clang Binary Not Found"
+            echo "└─ [Warn] ⚠️ Expected : $CLANGBIN/clang"
             exit 1
           fi
 
           # Verify LLVM Clang Version
-          echo "└─ 🔎 Verifying LLVM Toolchain..."
-          echo "└─ 📌 Clang :"
+          echo "└─ [Info] 🔎 Verifying LLVM Toolchain..."
+          echo "└─ [Info] 📌 Clang :"
           clang --version
-  
+
           # Verify LLVM LLD Version
-          echo "└─ 📌 LLD :"
+          echo "└─ [Info] 📌 LLD :"
           ld.lld --version
-   
+
           # Verify Clang LLD Linker Resolution
-          echo "└─ 📌 Clang LLD Path :"
+          echo "└─ [Info] 📌 Clang LLD Path :"
           clang -print-prog-name=ld.lld
-   
+
           # Create GKI Certificate Generation Stub
           mkdir -p /tmp/gki
           printf '%s\n' \
             'def generate_gki_certificate(*args, **kwargs):' \
             '    raise SystemExit("GKI SIGNING NOT SUPPORTED (STUB)")' \
             > /tmp/gki/generate_gki_certificate.py
-   
+
           # Export Python Module Search Path
           echo "PYTHONPATH=/tmp" >> "$GITHUB_ENV"
-    
+
           # Display GKI Certificate Stub Configuration
-          echo "└─ 📌 GKI Certificate Stub :"
-          echo "└─ /tmp/gki/generate_gki_certificate.py"
-          echo "└─ 📌 Python Path :"
-          echo "└─ /tmp"
-          echo "└─ 🎉 Clang Configuration and Toolchain Verification Complete"
+          echo "└─ [Info] 📌 GKI Certificate Stub : /tmp/gki/generate_gki_certificate.py"
+          echo "└─ [Info] 📌 Python Path          : /tmp"
+          echo "└─ [Result] 🎉 Clang Configuration and Toolchain Verification Complete"
 
       - name: 📥 Restore Public Compiler Cache
         id: ccache-public
@@ -849,100 +847,100 @@ jobs:
             Lineage-24.0|Lineage-23.2)
               AOSPSOURCEREPO="Lineage"
               ;;
-              
+
             CrDroid-17.0|CrDroid-16.0)
               AOSPSOURCEREPO="CrDroid"
               ;;
-              
+
             *)
-              echo "└─ ⚠️ Unsupported AOSP Source : $AOSPSOURCE"
+              echo "└─ [Warn] ⚠️ Unsupported AOSP Source : $AOSPSOURCE"
               exit 1
               ;;
-              
+
           esac
-   
+
           # Define Public Compiler Cache Release
           ARCHIVE="CCache-${CPU}-${AOSPSOURCE}-${ROOTENGINE}.tar.zst"
           RELEASE="CCache-${CPU}-${AOSPSOURCEREPO}"
           CACHEFILE="${RUNNER_TEMP}/${ARCHIVE}"
-          echo "└─ 📥 Public Compiler Cache Restore"
-          echo "└─ Repository : $GITHUB_REPOSITORY"
-          echo "└─ Release    : $RELEASE"
-          echo "└─ Asset      : $ARCHIVE"
-          echo "└─ Cache Dir  : $CCACHE_DIR"
-          echo "└─ Temp File  : $CACHEFILE"
-   
+          echo "└─ [Info] 📥 Public Compiler Cache Restore"
+          echo "└─ [Info] 📦 Repository : $GITHUB_REPOSITORY"
+          echo "└─ [Info] 📦 Release    : $RELEASE"
+          echo "└─ [Info] 📦 Asset      : $ARCHIVE"
+          echo "└─ [Info] 📂 Cache Dir  : $CCACHE_DIR"
+          echo "└─ [Info] 📂 Temp File  : $CACHEFILE"
+
           # Verify Release And Asset
-          echo "└─ 🔎 Checking GitHub Release..."
+          echo "└─ [Info] 🔎 Checking GitHub Release..."
           if ! gh release view "$RELEASE" \
             --repo "$GITHUB_REPOSITORY" \
             --json assets \
             --jq ".assets[].name" | grep -Fxq "$ARCHIVE"; then
-            echo "└─ ⚠️ Release Or Asset Not Found"
-            echo "└─ ℹ️ Continuing With Existing Compiler Cache"
+            echo "└─ [Warn] ⚠️ Release Or Asset Not Found"
+            echo "└─ [Info] ℹ️ Continuing With Existing Compiler Cache"
             exit 0
           fi
 
-          echo "└─ 📌 Release Asset Found"
-   
+          echo "└─ [Info] 📌 Release Asset Found"
+
           # Download Public Compiler Cache
-          echo "└─ ⬇️ Downloading Compiler Cache Asset..."
+          echo "└─ [Info] ⬇️ Downloading Compiler Cache Asset..."
           rm -f "$CACHEFILE"
           if ! gh release download "$RELEASE" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "$ARCHIVE" \
             --dir "$RUNNER_TEMP" \
             --clobber; then
-            echo "└─ ⚠️ Download Failed"
+            echo "└─ [Warn] ⚠️ Download Failed"
             rm -f "$CACHEFILE"
-            echo "└─ ℹ️ Continuing With Existing Compiler Cache"
+            echo "└─ [Info] ℹ️ Continuing With Existing Compiler Cache"
             exit 0
           fi
 
           # Validate Downloaded Archive
           if [[ ! -s "$CACHEFILE" ]]; then
-            echo "└─ ⚠️ Downloaded Archive Missing Or Empty"
+            echo "└─ [Warn] ⚠️ Downloaded Archive Missing or Empty"
             rm -f "$CACHEFILE"
             exit 0
           fi
 
-          echo "└─ 📌 Download Completed"
+          echo "└─ [Info] 📌 Download Completed"
           ls -lh "$CACHEFILE"
-          echo "└─ 📊 Archive Size: $(stat -c%s "$CACHEFILE") Bytes"
-    
+          echo "└─ [Info] 📊 Archive Size : $(stat -c%s "$CACHEFILE") Bytes"
+
           # Validate ZSTandard Archive
-          echo "└─ 🔎 Validating Zstandard Archive..."
+          echo "└─ [Info] 🔎 Validating Zstandard Archive..."
           if ! zstd -t -q "$CACHEFILE"; then
-            echo "└─ ⚠️ Archive Validation Failed"
+            echo "└─ [Warn] ⚠️ Archive Validation Failed"
             rm -f "$CACHEFILE"
             exit 0
           fi
 
-          echo "└─ 📌 Archive Validation Passed"
-   
+          echo "└─ [Info] 📌 Archive Validation Passed"
+
           # Extract Compiler Cache
-          echo "└─ 📂 Extracting Compiler Cache..."
+          echo "└─ [Info] 📂 Extracting Compiler Cache..."
           mkdir -p "$CCACHE_DIR"
           if tar -I zstd -xf "$CACHEFILE" -C "$CCACHE_DIR"; then
             rm -f "$CACHEFILE"
-            echo "└─ 📌 Extraction Completed"
+            echo "└─ [Info] 📌 Extraction Completed"
           else
             rm -f "$CACHEFILE"
-            echo "└─ ⚠️ Failed To Extract Compiler Cache"
+            echo "└─ [Warn] ⚠️ Failed To Extract Compiler Cache"
             exit 1
           fi
 
           # Apply Compiler Cache Size Limit
-          echo "└─ ⚙️ Applying Cache Size Limit..."
+          echo "└─ [Info] ⚙️ Applying Cache Size Limit..."
           ccache -M "${CCACHE_MAXSIZE:-2G}"
-    
+
           # Display Restored Compiler Cache
-          echo "└─ 📊 Restored Compiler Cache Status"
+          echo "└─ [Info] 📊 Restored Compiler Cache Status"
           ccache -s
-    
+
           # Mark Restore as Successful
           echo "restored=true" >> "$GITHUB_OUTPUT"
-          echo "└─ 🎉 Public Compiler Cache Restored Successfully"
+          echo "└─ [Result] 🎉 Public Compiler Cache Restored Successfully"
 
       - name: 💾 Restore Compiler Cache
         id: ccache-restore
@@ -953,7 +951,7 @@ jobs:
           path: .ccache
           # Rolling Exact Key
           key: CCache-${{ steps.cpu-info.outputs.cpu }}-${{ inputs.AOSPSOURCE }}-${{ runner.os }}-${{ runner.arch }}-${{ github.ref_name }}
-  
+
           # Restore Newest Compatible Cache
           restore-keys: |
             CCache-${{ steps.cpu-info.outputs.cpu }}-${{ inputs.AOSPSOURCE }}-${{ runner.os }}-${{ runner.arch }}-${{ github.ref_name }}
@@ -973,71 +971,70 @@ jobs:
           export CCACHE_NOHASHDIR="${CCACHE_NOHASHDIR:-true}"
           export CCACHE_NOHARDLINK="${CCACHE_NOHARDLINK:-true}"
           export CCACHE_IS_KERNEL_COMPILING="${CCACHE_IS_KERNEL_COMPILING:-1}"
-  
+
           # Install Custom Compiler Cache Binary When Available
           if [[ -f "$LIBDIR/ccache-x86-64" ]]; then
-            echo "└─ 📦 Installing Custom Compiler Cache Binary..."
+            echo "└─ [Info] 📦 Installing Custom Compiler Cache Binary..."
             sudo install \
               -m 0755 \
               "$LIBDIR/ccache-x86-64" \
               /usr/local/bin/ccache
-            echo "└─ 📌 Custom Compiler Cache Installed"
+            echo "└─ [Info] 📌 Custom Compiler Cache Installed"
           else
-            echo "└─ ℹ️ Custom Compiler Cache Binary Not Found"
-            echo "└─ 📌 Using System Compiler Cache"
+            echo "└─ [Info] ℹ️ Custom Compiler Cache Binary Not Found"
+            echo "└─ [Info] 📌 Using System Compiler Cache"
           fi
 
           # Configure Compiler Cache
           ccache --set-config=compression=true
           ccache --set-config=sloppiness=file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros
-  
+
           # Display Compiler Cache Configuration
-          echo "└─ 🔧 Compiler Cache Configuration"
-          echo "└─ 📂 Cache Directory  : $CCACHE_DIR"
-          echo "└─ 📦 Maximum Size     : $CCACHE_MAXSIZE"
-          echo "└─ 🗜️ Compression      : Enabled"
-          echo "└─ 🔍 Compiler Check   : $CCACHE_COMPILERCHECK"
-          echo "└─ 📍 Base Directory   : $CCACHE_BASEDIR"
-          echo "└─ 📁 Hash Directory   : Disabled"
-          echo "└─ 🔗 Hard Links       : Disabled"
-          echo "└─ ⚙️ Kernel Compiling : $CCACHE_IS_KERNEL_COMPILING"
-          echo "└─ 🔎 Compiler Cache Version"
+          echo "└─ [Info] 🔧 Compiler Cache Configuration"
+          echo "└─ [Info] 📂 Cache Directory  : $CCACHE_DIR"
+          echo "└─ [Info] 📦 Maximum Size     : $CCACHE_MAXSIZE"
+          echo "└─ [Info] 🗜️ Compression      : Enabled"
+          echo "└─ [Info] 🔍 Compiler Check   : $CCACHE_COMPILERCHECK"
+          echo "└─ [Info] 📍 Base Directory   : $CCACHE_BASEDIR"
+          echo "└─ [Info] 📁 Hash Directory   : Disabled"
+          echo "└─ [Info] 🔗 Hard Links       : Disabled"
+          echo "└─ [Info] ⚙️ Kernel Compiling : $CCACHE_IS_KERNEL_COMPILING"
+          echo "└─ [Info] 🔎 Compiler Cache Version"
           ccache --version
-          echo "└─ 🔎 Compiler Cache Configuration"
+          echo "└─ [Info] 🔎 Compiler Cache Show Config"
           ccache --show-config
-    
+
           # Display Restored Cache Before Statistics Reset
-          echo "└─ 📊 Compiler Cache Before Build"
+          echo "└─ [Info] 📊 Compiler Cache Before Build"
           ccache -s
-     
+
           # Reset Statistics Only, Cached Compiler Objects Stay Untouched
           ccache -z
-          echo "└─ 📊 Compiler Cache Statistics Reset"
+          echo "└─ [Info] 📊 Compiler Cache Statistics Reset"
           ccache -s
-          echo "└─ 🎉 Compiler Cache Ready For Kernel Build"
+          echo "└─ [Result] 🎉 Compiler Cache Ready For Kernel Build"
 
       - name: 🗂️ Setup Reject Checker
         shell: bash
         run: |
           # Define Reject Checker
           REJECTCHECKER="${WORKDIR}/AndreiMikh-Kernel-Lab/scripts/RejectChecker.sh"
-   
+
           # Validate Reject Checker
           if [[ ! -f "$REJECTCHECKER" ]]; then
-            echo "└─ ⚠️ Reject Checker Not Found :"
-            echo "$REJECTCHECKER"
+            echo "└─ [Warn] ⚠️ Reject Checker Not Found : $REJECTCHECKER"
             exit 1
           fi
 
           # Make Reject Checker Executable
           chmod +x "$REJECTCHECKER"
-  
+
           # Export Reject Checker Path
           echo "REJECTCHECKER=$REJECTCHECKER" >> "$GITHUB_ENV"
-   
+
           # Display Reject Checker Information
-          echo "└─ 🔎 Reject Checker : $REJECTCHECKER"
-          echo "└─ 🎉 Reject Checker Ready"
+          echo "└─ [Info] 🔎 Reject Checker : $REJECTCHECKER"
+          echo "└─ [Result] 🎉 Reject Checker Ready"
 
       - name: 📂 Download AOSP Kernel Sources
         if: ${{ inputs.AOSPSOURCE != '' }}
@@ -1055,83 +1052,83 @@ jobs:
               KERNELORG="LineageOS"
               KERNELBRANCH="lineage-24.0"
               ;;
-              
+
             Lineage-23.2)
               KERNELORG="LineageOS"
               KERNELBRANCH="lineage-23.2"
               ;;
-              
+
             CrDroid-17.0)
               KERNELORG="crdroidandroid"
               KERNELBRANCH="17.0"
               ;;
-              
+
             CrDroid-16.0)
               KERNELORG="crdroidandroid"
               KERNELBRANCH="16.0"
               ;;
-              
+
             *)
-              echo "└─ ⚠️ Unsupported AOSP Source : $AOSPSOURCE"
+              echo "└─ [Warn] ⚠️ Unsupported AOSP Source : $AOSPSOURCE"
               exit 1
               ;;
-              
+
           esac
-  
+
           # Kernel Repositories
           KERNELMAINSRCREPO="android_kernel_oneplus_${SOC}"
           KERNELMODULESREPO="android_kernel_oneplus_${SOC}-modules"
           KERNELDEVICETREESREPO="android_kernel_oneplus_${SOC}-devicetrees"
-  
+
           # Display Kernel Source Information
-          echo "└─ 📥 Preparing Kernel Sources..."
-          echo "└─ 📂 Working Directory : $(pwd)"
-          echo "└─ 📦 Repository        : ${KERNELORG}/${KERNELMAINSRCREPO}"
-          echo "└─ 🌿 Branch            : ${KERNELBRANCH}"
-    
+          echo "└─ [Info] 📥 Preparing Kernel Sources..."
+          echo "└─ [Info] 📂 Working Directory : $(pwd)"
+          echo "└─ [Info] 📦 Repository        : ${KERNELORG}/${KERNELMAINSRCREPO}"
+          echo "└─ [Info] 🌿 Branch            : ${KERNELBRANCH}"
+
           # Source Commit
-          echo "🔎 Detecting Source Commit..."
+          echo "└─ [Info] 🔎 Detecting Source Commit..."
           FULLSRCCOMMIT="$(
             git ls-remote \
               "${KERNELBASE}/${KERNELORG}/${KERNELMAINSRCREPO}.git" \
               "refs/heads/${KERNELBRANCH}" |
             awk 'NR==1 {print $1}'
           )"
-   
+
           # Validate Source Commit
           if [ -z "$FULLSRCCOMMIT" ]; then
-            echo "└─ ⚠️ Failed to Detect Source Commit"
-            echo "└─ 📦 Repository      : ${KERNELORG}/${KERNELMAINSRCREPO}"
-            echo "└─ 🌿 Branch          : ${KERNELBRANCH}"
+            echo "└─ [Warn] ⚠️ Failed to Detect Source Commit"
+            echo "└─ [Warn] ⚠️ Repository : ${KERNELORG}/${KERNELMAINSRCREPO}"
+            echo "└─ [Warn] ⚠️ Branch     : ${KERNELBRANCH}"
             exit 1
           fi
 
           # Define Short Source Commit
           SRCCOMMIT="${FULLSRCCOMMIT:0:7}"
-          echo "└─ 📌 Source Commit Detected"
-          echo "└─ 📌 Full Commit       : $FULLSRCCOMMIT"
-          echo "└─ 📌 Short Commit      : $SRCCOMMIT"
-   
+          echo "└─ [Info] 📌 Source Commit Detected"
+          echo "└─ [Info] 📌 Full Commit  : $FULLSRCCOMMIT"
+          echo "└─ [Info] 📌 Short Commit : $SRCCOMMIT"
+
           # Define Source Extraction Paths
           KERNELMODULES="$WORKDIR/${SOC}-modules"
           KERNELDEVICETREES="$WORKDIR/${SOC}-devicetrees"
-  
+
           # Clean Previous Source Directories
-          echo "└─ 🧹 Cleaning Previous Kernel Sources..."
+          echo "└─ [Info] 🧹 Cleaning Previous Kernel Sources..."
           rm -rf \
             "$SOURCEDIR" \
             "$KERNELMODULES" \
             "$KERNELDEVICETREES"
-  
+
           # Remove Previous Download Archives
           rm -f \
             "$WORKDIR/kernelsrc.zip" \
             "$WORKDIR/kernelmodules.zip" \
             "$WORKDIR/kerneldevicetrees.zip"
-   
+
           # Download Kernel Source
-          echo "└─ 📥 Downloading Kernel Source..."
-          echo "└─ 📦 ${KERNELMAINSRCREPO}-${KERNELBRANCH}.zip"
+          echo "└─ [Info] 📥 Downloading Kernel Source..."
+          echo "└─ [Info] 📦 ${KERNELMAINSRCREPO}-${KERNELBRANCH}.zip"
           curl \
             -fL \
             --retry 5 \
@@ -1141,10 +1138,10 @@ jobs:
             --max-time 1800 \
             "${KERNELBASE}/${KERNELORG}/${KERNELMAINSRCREPO}/archive/refs/heads/${KERNELBRANCH}.zip" \
             -o "$WORKDIR/kernelsrc.zip"
-    
+
           # Download Kernel Modules
-          echo "└─ 📥 Downloading Kernel Modules..."
-          echo "└─ 📦 ${KERNELMODULESREPO}-${KERNELBRANCH}.zip"
+          echo "└─ [Info] 📥 Downloading Kernel Modules..."
+          echo "└─ [Info] 📦 ${KERNELMODULESREPO}-${KERNELBRANCH}.zip"
           curl \
             -fL \
             --retry 5 \
@@ -1154,10 +1151,10 @@ jobs:
             --max-time 1800 \
             "${KERNELBASE}/${KERNELORG}/${KERNELMODULESREPO}/archive/refs/heads/${KERNELBRANCH}.zip" \
             -o "$WORKDIR/kernelmodules.zip"
-   
+
           # Download Device Trees
-          echo "└─ 📥 Downloading Device Trees..."
-          echo "└─ 📦 ${KERNELDEVICETREESREPO}-${KERNELBRANCH}.zip"
+          echo "└─ [Info] 📥 Downloading Device Trees..."
+          echo "└─ [Info] 📦 ${KERNELDEVICETREESREPO}-${KERNELBRANCH}.zip"
           curl \
             -fL \
             --retry 5 \
@@ -1167,16 +1164,15 @@ jobs:
             --max-time 1800 \
             "${KERNELBASE}/${KERNELORG}/${KERNELDEVICETREESREPO}/archive/refs/heads/${KERNELBRANCH}.zip" \
             -o "$WORKDIR/kerneldevicetrees.zip"
-  
+
           # Validate Downloaded Archives
-          echo "└─ 📦 Downloaded Archives :"
+          echo "└─ [Info] 📦 Downloaded Archives :"
           for archive in \
             "$WORKDIR/kernelsrc.zip" \
             "$WORKDIR/kernelmodules.zip" \
             "$WORKDIR/kerneldevicetrees.zip"; do
             if [[ ! -s "$archive" ]]; then
-              echo "└─ ⚠️ Invalid or Empty Archive :"
-              echo "└─ $archive"
+              echo "└─ [Warn] ⚠️ Invalid or Empty Archive : $archive"
               exit 1
             fi
 
@@ -1185,37 +1181,37 @@ jobs:
           done
 
           # Extract Kernel Source
-          echo "└─ 📦 Extracting Kernel Source..."
+          echo "└─ [Info] 📦 Extracting Kernel Source..."
           unzip -q "$WORKDIR/kernelsrc.zip"
           mv \
             "${KERNELMAINSRCREPO}-${KERNELBRANCH}" \
             "$SOURCEDIR"
-   
+
           # Extract Kernel Modules
-          echo "└─ 📦 Extracting Kernel Modules..."
+          echo "└─ [Info] 📦 Extracting Kernel Modules..."
           unzip -q "$WORKDIR/kernelmodules.zip"
           mv \
             "${KERNELMODULESREPO}-${KERNELBRANCH}" \
             "$KERNELMODULES"
-     
+
           # Extract Device Trees
-          echo "└─ 📦 Extracting Device Trees..."
+          echo "└─ [Info] 📦 Extracting Device Trees..."
           unzip -q "$WORKDIR/kerneldevicetrees.zip"
           mv \
             "${KERNELDEVICETREESREPO}-${KERNELBRANCH}" \
             "$KERNELDEVICETREES"
-  
+
           # Remove Download Archives
           rm -f \
             "$WORKDIR/kernelsrc.zip" \
             "$WORKDIR/kernelmodules.zip" \
             "$WORKDIR/kerneldevicetrees.zip"
-   
+
           # Display External Kernel Sources Paths
-          echo "└─ 📂 Kernel Source  : $SOURCEDIR"
-          echo "└─ 📂 Kernel Modules : $KERNELMODULES"
-          echo "└─ 📂 Device Trees   : $KERNELDEVICETREES"
-    
+          echo "└─ [Info] 📂 Kernel Source  : $SOURCEDIR"
+          echo "└─ [Info] 📂 Kernel Modules : $KERNELMODULES"
+          echo "└─ [Info] 📂 Device Trees   : $KERNELDEVICETREES"
+
           # Export Kernel Source Variables
           {
             echo "SRCCOMMIT=$SRCCOMMIT"
@@ -1224,84 +1220,79 @@ jobs:
             echo "KERNELDEVICETREES=$KERNELDEVICETREES"
             echo "KERNELMAINSRCREPO=$KERNELMAINSRCREPO"
           } >> "$GITHUB_ENV"
-   
+
           # Validate Kernel Source
-          echo "└─ 🔍 Validating Kernel Source..."
+          echo "└─ [Info] 🔍 Validating Kernel Source..."
           if [[ ! -d "$SOURCEDIR" ]]; then
-            echo "└─ ⚠️ Kernel Source Directory Not Found"
-            echo "└─ 📂 $SOURCEDIR"
+            echo "└─ [Warn] ⚠️ Kernel Source Directory Not Found : $SOURCEDIR"
             exit 1
           fi
 
           if [[ ! -f "$SOURCEDIR/Makefile" ]]; then
-            echo "└─ ⚠️ Kernel Makefile Not Found"
-            echo "└─ 📌 $SOURCEDIR/Makefile"
+            echo "└─ [Warn] ⚠️ Kernel Makefile Not Found : $SOURCEDIR/Makefile"
             exit 1
           fi
 
           if [[ ! -d "$SOURCEDIR/arch/arm64" ]]; then
-            echo "└─ ⚠️ ARM64 Architecture Directory Not Found"
-            echo "└─ 📌 $SOURCEDIR/arch/arm64"
+            echo "└─ [Warn] ⚠️ ARM64 Architecture Directory Not Found : $SOURCEDIR/arch/arm64"
             exit 1
           fi
 
           if [[ ! -d "$SOURCEDIR/arch/arm64/boot/dts/vendor" ]]; then
-            echo "└─ ⚠️ Vendor Device Tree Directory Not Found"
-            echo "└─ 📌 $SOURCEDIR/arch/arm64/boot/dts/vendor"
+            echo "└─ [Warn] ⚠️ Vendor Device Tree Directory Not Found : $SOURCEDIR/arch/arm64/boot/dts/vendor"
             exit 1
           fi
 
           # Define KernelFwUpdate Kconfig Path
           KERNELFWUPDATE="$SOURCEDIR/drivers/base/kernelFwUpdate/Kconfig"
           if [[ ! -e "$KERNELFWUPDATE" ]]; then
-            echo "└─ ⚠️ KernelFwUpdate Kconfig Not Found"
-            echo "└─ 📌 $KERNELFWUPDATE"
+            echo "└─ [Warn] ⚠️ KernelFwUpdate Kconfig Not Found : $KERNELFWUPDATE"
             exit 1
           fi
 
           # Display Kernel Source Validation Results
-          echo "└─ 📌 Kernel Source Directory : Found"
-          echo "└─ 📌 Kernel Makefile         : Found"
-          echo "└─ 📌 ARM64 Architecture      : Found"
-          echo "└─ 📌 Vendor Device Trees     : Found"
-          echo "└─ 📌 KernelFwUpdate Kconfig  : Found"
-          echo "└─ 🚀 Kernel Source Validation Complete"
-   
+          echo "└─ [Info] 📌 Kernel Source Directory : Found"
+          echo "└─ [Info] 📌 Kernel Makefile         : Found"
+          echo "└─ [Info] 📌 ARM64 Architecture      : Found"
+          echo "└─ [Info] 📌 Vendor Device Trees     : Found"
+          echo "└─ [Info] 📌 KernelFwUpdate Kconfig  : Found"
+          echo "└─ [Result] 🎉 Kernel Source Validation Complete"
+
           # Inspect Kernel Source Layout
-          echo "└─ 🔍 Inspecting Kernel Source..."
-          echo "└─ 📂 Kernel Source :"
+          echo "└─ [Info] 🔍 Inspecting Kernel Source..."
+          echo "└─ [Info] 📂 Kernel Source :"
           find "$SOURCEDIR" \
             -maxdepth 2 \
             -type d |
             sort
-          echo "└─ 📄 KernelFwUpdate Files :"
+          echo "└─ [Info] 📄 KernelFwUpdate Files :"
           find "$SOURCEDIR" \
             \( \
               -iname 'Kconfig' \
               -o -iname '*kernelFwUpdate*' \
             \) \
             -print
-            
-          echo "└─ 🎉 Kernel Sources Prepared Successfully"
+
+          echo "└─ [Result] 🎉 Kernel Sources Prepared Successfully"
 
       - name: 🧹 Check ABI Protected Exports
         shell: bash
         run: |
           # Check Kernel Source Directory
-          echo "└─ 🧹 Checking ABI Protected Exports..."
-          echo "└─ 📂 Kernel Source : $SOURCEDIR"
-   
+          echo "└─ [Info] 🧹 Checking ABI Protected Exports..."
+          echo "└─ [Info] 📂 Kernel Source : $SOURCEDIR"
+
           # Skip Bazel-Specific Checks When Build Script Exists
           if [[ -f "$SOURCEDIR/build/build.sh" ]]; then
-            echo "└─ ℹ️ Build Script Detected; Skipping Bazel-Specific Checks"
+            echo "└─ [Info] ℹ️ Build Script Detected; Skipping Bazel-Specific Checks"
             exit 0
           fi
 
           # Check For Bazel Build Metadata
           if [[ -f "$SOURCEDIR/BUILD.bazel" ]]; then
-            echo "└─ 🔎 Bazel Build Metadata Detected"
+            echo "└─ [Info] 🔎 Bazel Build Metadata Detected"
           else
-            echo "└─ ℹ️ Bazel Build Not Found"
+            echo "└─ [Info] ℹ️ Bazel Build Not Found"
           fi
 
           # Locate ABI Protected Export Metadata
@@ -1320,12 +1311,12 @@ jobs:
 
           # Inspect Protected Module Configuration
           if [[ -f "$SOURCEDIR/common/modules.bzl" ]]; then
-            echo "└─ ℹ️ Checking Protected Module Configuration..."
+            echo "└─ [Info] 🔎 Checking Protected Module Configuration..."
             grep -n '^protected_modules = ' \
               "$SOURCEDIR/common/modules.bzl" || true
           fi
 
-          echo "└─ 🎉 Kernel Repository Check Completed"
+          echo "└─ [Result] 🎉 Kernel Repository Check Completed"
 
       - name: 🤖 Detect Kernel Version
         id: kernelversion
@@ -1333,24 +1324,23 @@ jobs:
         run: |
           # Define Kernel Makefile
           KERNELMAKEFILE="$SOURCEDIR/Makefile"
-          echo "└─ 🔎 Detecting Kernel Version..."
-          echo "└─ 📂 Kernel Source : $SOURCEDIR"
-   
+          echo "└─ [Info] 🔎 Detecting Kernel Version..."
+          echo "└─ [Info] 📂 Kernel Source : $SOURCEDIR"
+
           # Validate Kernel Makefile
           if [[ ! -f "$KERNELMAKEFILE" ]]; then
-            echo "└─ ⚠️ Kernel Makefile Not Found"
-            echo "└─ 📂 Expected : $KERNELMAKEFILE"
+            echo "└─ [Warn] ⚠️ Kernel Makefile Not Found : $KERNELMAKEFILE"
             exit 1
           fi
 
           # Detect Kernel Module Branch
-          echo "└─ 🔍 Detecting Kernel Module Branch..."
+          echo "└─ [Info] 🔍 Detecting Kernel Module Branch..."
           KERNELMODULE=""
           for cfg in \
             "$SOURCEDIR/build.config.constants" \
             "$SOURCEDIR/build.config.common"; do
             if [[ -f "$cfg" ]]; then
-              echo "└─ 📄 Checking : $cfg"
+              echo "└─ [Info] 📄 Checking : $cfg"
               TMPBRANCH=$(grep -m1 '^BRANCH=' "$cfg" | cut -d= -f2 || true)
               if [[ -n "${TMPBRANCH:-}" ]]; then
                 KERNELMODULE="$TMPBRANCH"
@@ -1362,74 +1352,73 @@ jobs:
 
           # Validate Kernel Module Branch
           if [[ -z "$KERNELMODULE" ]]; then
-            echo "└─ ⚠️ Kernel Module Branch Not Found"
-            echo "└─ 📂 Kernel Source : $SOURCEDIR"
-            echo "└─ 📌 Checked       :"
-            echo "└─    $SOURCEDIR/build.config.constants"
-            echo "└─    $SOURCEDIR/build.config.common"
+            echo "└─ [Warn] ⚠️ Kernel Module Branch Not Found"
+            echo "└─ [Warn] ⚠️ Kernel Source : $SOURCEDIR"
+            echo "└─ [Warn] ⚠️ Checked       : $SOURCEDIR/build.config.constants"
+            echo "└─ [Warn] ⚠️ Checked       : $SOURCEDIR/build.config.common"
             exit 1
           fi
 
           # Parse Kernel Module Information
           ANDROIDVERSION="${KERNELMODULE%-*}"
           KERNELVERSION="${KERNELMODULE#*-}"
-          echo "└─ 🚀 Kernel Module Detected"
-          echo "└─ 📌 Kernel Module   : $KERNELMODULE"
-          echo "└─ 📌 Android Version : $ANDROIDVERSION"
-          echo "└─ 📌 Kernel Branch   : $KERNELVERSION"
-  
+          echo "└─ [Info] 🚀 Kernel Module Detected"
+          echo "└─ [Info] 📌 Kernel Module   : $KERNELMODULE"
+          echo "└─ [Info] 📌 Android Version : $ANDROIDVERSION"
+          echo "└─ [Info] 📌 Kernel Branch   : $KERNELVERSION"
+
           # Extract Kernel Version Components
           VERSION=$(awk '
             /^VERSION[[:space:]]*=/ {
               print $3
               exit
             }
-            
+
           ' "$KERNELMAKEFILE")
-          
+
           PATCHLEVEL=$(awk '
             /^PATCHLEVEL[[:space:]]*=/ {
               print $3
               exit
             }
-            
+
           ' "$KERNELMAKEFILE")
-          
+
           SUBLEVEL=$(awk '
             /^SUBLEVEL[[:space:]]*=/ {
               print $3
               exit
             }
-            
+
           ' "$KERNELMAKEFILE")
-          
+
           EXTRAVERSION=$(awk '
             /^EXTRAVERSION[[:space:]]*=/ {
               print $3
               exit
             }
-            
+
           ' "$KERNELMAKEFILE")
-   
+
           # Apply Version Defaults
           VERSION="${VERSION:-0}"
           PATCHLEVEL="${PATCHLEVEL:-0}"
           SUBLEVEL="${SUBLEVEL:-0}"
           EXTRAVERSION="${EXTRAVERSION:-}"
-     
+
           # Validate Version Components
           if ! [[ "$VERSION" =~ ^[0-9]+$ ]]; then
-            echo "└─ ⚠️ Invalid Version : $VERSION"
+            echo "└─ [Warn] ⚠️ Invalid Version : $VERSION"
             exit 1
           fi
 
           if ! [[ "$PATCHLEVEL" =~ ^[0-9]+$ ]]; then
-            echo "└─ ⚠️ Invalid Patchlevel : $PATCHLEVEL"
+            echo "└─ [Warn] ⚠️ Invalid Patchlevel : $PATCHLEVEL"
             exit 1
           fi
 
           if ! [[ "$SUBLEVEL" =~ ^[0-9]+$ ]]; then
-            echo "└─ ⚠️ Invalid Sublevel : $SUBLEVEL"
+            echo "└─ [Warn] ⚠️ Invalid Sublevel : $SUBLEVEL"
             exit 1
           fi
 
@@ -1440,23 +1429,23 @@ jobs:
           KV1="$VERSION"
           KV2="${VERSION}${PATCHLEVEL}"
           KV3="${VERSION}${PATCHLEVEL}${SUBLEVEL}"
-   
+
           # Display Detected Kernel Version
-          echo "└─ 🚀 Kernel Version Detected"
-          echo "└─ 📌 Version       : $VERSION"
-          echo "└─ 📌 Patchlevel    : $PATCHLEVEL"
-          echo "└─ 📌 Sublevel      : $SUBLEVEL"
-          echo "└─ 📌 Extra Version : ${EXTRAVERSION:-None}"
-          echo "└─ 📌 Full Version  : $FULLVERSION"
-          echo "└─ 📌 KV1           : $KV1"
-          echo "└─ 📌 KV2           : $KV2"
-          echo "└─ 📌 KV3           : $KV3"
-          echo "└─ 📌 Short Version : $KSHORTVERSION"
-          echo "└─ 📌 Patch Version : $KSHORTPATCHVERSION"
-          echo "└─ 📌 Android Base  : $ANDROIDVERSION"
-          echo "└─ 📌 Kernel Base   : $KERNELVERSION"
-          echo "└─ 📌 Kernel Module : $KERNELMODULE"
-   
+          echo "└─ [Result] 🚀 Kernel Version Detected"
+          echo "└─ [Info] 📌 Version       : $VERSION"
+          echo "└─ [Info] 📌 Patchlevel    : $PATCHLEVEL"
+          echo "└─ [Info] 📌 Sublevel      : $SUBLEVEL"
+          echo "└─ [Info] 📌 Extra Version : ${EXTRAVERSION:-None}"
+          echo "└─ [Info] 📌 Full Version  : $FULLVERSION"
+          echo "└─ [Info] 📌 KV1           : $KV1"
+          echo "└─ [Info] 📌 KV2           : $KV2"
+          echo "└─ [Info] 📌 KV3           : $KV3"
+          echo "└─ [Info] 📌 Short Version : $KSHORTVERSION"
+          echo "└─ [Info] 📌 Patch Version : $KSHORTPATCHVERSION"
+          echo "└─ [Info] 📌 Android Base  : $ANDROIDVERSION"
+          echo "└─ [Info] 📌 Kernel Base   : $KERNELVERSION"
+          echo "└─ [Info] 📌 Kernel Module : $KERNELMODULE"
+
           # Export Kernel Version Variables
           {
             echo "VERSION=$VERSION"
@@ -1473,7 +1462,7 @@ jobs:
             echo "ANDROIDVERSION=$ANDROIDVERSION"
             echo "KERNELVERSION=$KERNELVERSION"
           } >> "$GITHUB_ENV"
-    
+
           # Export Kernel Version Outputs
           {
             echo "version=$VERSION"
@@ -1490,8 +1479,8 @@ jobs:
             echo "androidversion=$ANDROIDVERSION"
             echo "kernelversion=$KERNELVERSION"
           } >> "$GITHUB_OUTPUT"
-   
-          echo "└─ 🎉 Kernel Version Detection Complete"
+
+          echo "└─ [Result] 🎉 Kernel Version Detection Complete"
 
       - name: ⚙️ Kernel Build Metadata
         shell: bash
@@ -1501,77 +1490,31 @@ jobs:
           KERNELBUILDTIME: ${{ inputs.KERNELBUILDTIME }}
         run: |
           # Configure Kernel Local Version
-          echo "└─ 🔧 Configuring Kernel Local Version..."
+          # (The Value is Written to the Defconfig by the Kernel Configuration Step)
+          echo "└─ [Info] 🔧 Configuring Kernel Local Version..."
           if [[ -n "$KERNELSUFFIX" ]]; then
             LOCALVERSION="-${KERNELSUFFIX}-4k"
           else
             LOCALVERSION="-${SRCCOMMIT}-4k"
           fi
 
-          # Apply Kernel Local Version
-          if [[ -n "${DEFCONFIG:-}" && -f "$DEFCONFIG" ]]; then
-            # Remove Existing Local Version Settings
-            sed -i \
-              -e '/^CONFIG_LOCALVERSION=/d' \
-              -e '/^CONFIG_LOCALVERSION_AUTO=/d' \
-              "$DEFCONFIG"
-      
-            # Set Custom Kernel Local Version
-            printf 'CONFIG_LOCALVERSION="%s"\n' "$LOCALVERSION" \
-              >> "$DEFCONFIG"
-    
-            # Disable Automatic Kernel Local Version Suffix
-            echo "# CONFIG_LOCALVERSION_AUTO is not set" \
-              >> "$DEFCONFIG"
-          else
-            echo "└─ ⚠️ Kernel Defconfig Not Found : ${DEFCONFIG:-unset}"
+          # Verify Default Configuration Exists
+          if [[ -z "${DEFCONFIG:-}" || ! -f "$DEFCONFIG" ]]; then
+            echo "└─ [Warn] ⚠️ Kernel Defconfig Not Found : ${DEFCONFIG:-unset}"
             exit 1
           fi
 
-          # Disable Unsupported OPlus Sensor Configuration For OnePlus 11
-          # (Device Value is '1+11', the Old Check Compared Against 'OnePlus11' and Never Matched)
-          if [[ "$DEVICE" == "1+11" ]]; then
-            echo "└─ 🔧 Applying OnePlus 11 Sensor Configuration Fix..."
-            if grep -Fxq 'CONFIG_OPLUS_FEATURE_SENSOR_CFG=y' "$DEFCONFIG"; then
-              sed -i \
-                's/^CONFIG_OPLUS_FEATURE_SENSOR_CFG=y$/# CONFIG_OPLUS_FEATURE_SENSOR_CFG is not set/' \
-                "$DEFCONFIG"
-              echo "└─ 🚫 OPlus Sensor Configuration Disabled"
-            else
-              echo "└─ ℹ️ OPlus Sensor Configuration Already Disabled or Not Defined"
-            fi
-
-          else
-            echo "└─ ℹ️ Keeping OPlus Sensor Configuration For $DEVICE"
-          fi
-
-          # Verify Kernel Local Version Configuration
-          if ! grep -Fxq "CONFIG_LOCALVERSION=\"$LOCALVERSION\"" "$DEFCONFIG"; then
-            echo "└─ ⚠️ Failed to Apply Kernel Local Version"
-            exit 1
-          fi
-
-          # Verify Automatic Local Version is Disabled
-          if ! grep -Fxq '# CONFIG_LOCALVERSION_AUTO is not set' "$DEFCONFIG"; then
-            echo "└─ ⚠️ Failed to Disable Automatic Kernel Local Version"
-            exit 1
-          fi
-
-          # Display Configured Kernel Local Version
-          echo "└─ 📌 Kernel Local Version        :"
-          grep '^CONFIG_LOCALVERSION=' "$DEFCONFIG"
-   
           # Define Set Local Version Script
           SETLOCALVERSION="$SOURCEDIR/scripts/setlocalversion"
-     
+
           # Verify Set Local Version Script Exists
           if [[ ! -f "$SETLOCALVERSION" ]]; then
-            echo "└─ ⚠️ Set Local Version Not Found : $SETLOCALVERSION"
+            echo "└─ [Warn] ⚠️ Set Local Version Not Found : $SETLOCALVERSION"
             exit 1
           fi
 
           # Remove Dirty Kernel Suffix
-          echo "└─ 🧹 Removing Dirty Kernel Suffix From Kernel Release..."
+          echo "└─ [Info] 🧹 Removing Dirty Kernel Suffix From Kernel Release..."
           if grep -Fq "printf '%s' -dirty" "$SETLOCALVERSION"; then
             sed -i \
               "s/printf '%s' -dirty/printf '%s' ''/g" \
@@ -1580,75 +1523,71 @@ jobs:
 
           # Verify Dirty Kernel Suffix Removal
           if grep -Fq "printf '%s' -dirty" "$SETLOCALVERSION"; then
-            echo "└─ ⚠️ Failed to Remove Dirty Kernel Suffix"
-            echo "└─ 📂 $SETLOCALVERSION"
+            echo "└─ [Warn] ⚠️ Failed to Remove Dirty Kernel Suffix : $SETLOCALVERSION"
             exit 1
           fi
 
           if ! grep -Fq "printf '%s' ''" "$SETLOCALVERSION"; then
-            echo "└─ ⚠️ Dirty Suffix Replacement Not Found"
-            echo "└─ 📂 $SETLOCALVERSION"
+            echo "└─ [Warn] ⚠️ Dirty Suffix Replacement Not Found : $SETLOCALVERSION"
             exit 1
           fi
 
-          echo "└─ 📌 Dirty Kernel Suffix Removal Verified"
-          echo "└─ 📂 $SETLOCALVERSION"
+          echo "└─ [Info] 📌 Dirty Kernel Suffix Removal Verified"
+          echo "└─ [Info] 📂 $SETLOCALVERSION"
 
           # Resolve Build Timestamp Input
           TIMEINPUT="$KERNELBUILDTIME"
           if [[ -n "$TIMEINPUT" ]]; then
             DATESTR="$TIMEINPUT"
-            echo "└─ 🔎 Using Custom Build Time : $DATESTR"
+            echo "└─ [Info] 🔎 Using Custom Build Time : $DATESTR"
           else
             DATESTR="$(TZ='UTC' date '+%a %b %-d %H:%M:%S UTC %Y')"
-            echo "└─ 🛠️ Using Current UTC Time  : $DATESTR"
+            echo "└─ [Info] 🛠️ Using Current UTC Time : $DATESTR"
           fi
 
           # Validate Build Timestamp Format
           if ! date -d "$DATESTR" >/dev/null 2>&1; then
-            echo "└─ ⚠️ Invalid Build Time"
-            echo "└─ 📌 Value                   : $DATESTR"
-            echo "└─ 📌 Expected                : <Day> <Month> <DD> <HH:MM:SS> UTC <YYYY>"
+            echo "└─ [Warn] ⚠️ Invalid Build Time : $DATESTR"
+            echo "└─ [Warn] ⚠️ Expected : <Day> <Month> <DD> <HH:MM:SS> UTC <YYYY>"
             exit 1
           fi
 
           # Configure Kbuild Build Metadata
           export KBUILD_BUILD_TIMESTAMP="$DATESTR"
           export KBUILD_BUILD_VERSION="1"
-      
+
           # Export Build Metadata To Following Workflow Steps
           {
             echo "LOCALVERSION=$LOCALVERSION"
             echo "KBUILD_BUILD_TIMESTAMP=$KBUILD_BUILD_TIMESTAMP"
             echo "KBUILD_BUILD_VERSION=$KBUILD_BUILD_VERSION"
           } >> "$GITHUB_ENV"
-     
+
           # Display Final Build Metadata
-          echo "└─ 🔎 Final Kernel Local Version : $LOCALVERSION"
-          echo "└─ 🔍 Kbuild Build Metadata"
-          echo "└─ 📌 Build Timestamp             : $KBUILD_BUILD_TIMESTAMP"
-          echo "└─ 📌 Build Version               : $KBUILD_BUILD_VERSION"
-          echo "└─ 📌 Android Base                : $ANDROIDVERSION"
-          echo "└─ 📌 Kernel Base                 : $KERNELVERSION"
-          echo "└─ 📌 Kernel Version              : $FULLVERSION"
-      
+          echo "└─ [Info] 🔎 Final Kernel Local Version : $LOCALVERSION"
+          echo "└─ [Info] 🔍 Kbuild Build Metadata"
+          echo "└─ [Info] 📌 Build Timestamp : $KBUILD_BUILD_TIMESTAMP"
+          echo "└─ [Info] 📌 Build Version   : $KBUILD_BUILD_VERSION"
+          echo "└─ [Info] 📌 Android Base    : $ANDROIDVERSION"
+          echo "└─ [Info] 📌 Kernel Base     : $KERNELVERSION"
+          echo "└─ [Info] 📌 Kernel Version  : $FULLVERSION"
+
           # Validate Build Timestamp
           if [[ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]]; then
-            echo "└─ ⚠️ Kbuild Build Timestamp Not Set"
+            echo "└─ [Warn] ⚠️ Kbuild Build Timestamp Not Set"
             exit 1
           fi
 
           # Validate Build Version
           if [[ -z "${KBUILD_BUILD_VERSION:-}" ]]; then
-            echo "└─ ⚠️ Kbuild Build Version Not Set"
+            echo "└─ [Warn] ⚠️ Kbuild Build Version Not Set"
             exit 1
           fi
 
-          echo "└─ 🎉 Kernel Build Metadata Configured"
+          echo "└─ [Result] 🎉 Kernel Build Metadata Configured"
 
       - name: ⚙️ Configure Root Engine
         id: rootengine
-        # Replaces the Old Inline setupengine / checkoutrootcommit / recordrootversion Code
         # Composite Contract :
         #   KERNELPLATFORM : Directory the Setup Script Runs in (Kernel Source Root)
         #   PATCHDIR       : SuSFS Enable / Hook Rewrite Patches (SukiSU-Nova-Main Only)
@@ -1668,10 +1607,10 @@ jobs:
           BRANCHPATH: ${{ steps.manager.outputs.branchpath }}
           KSUVERSION: ${{ steps.manager.outputs.ksuversion }}
           MANAGERTAG: ${{ steps.manager.outputs.managertag }}
-  
+
           # Normalized SuSFS Flag ('-1' = Off, Empty = Latest, Anything Else = Revision)
           SUSFS: ${{ steps.validate.outputs.susfs }}
-    
+
           # Fallback State From Resolver (Clone Re-Map Needs these When Primary Server is Down)
           ROOTSOURCEFALLBACK: ${{ steps.manager.outputs.rootsourcefallback }}
           ROOTSOURCEBRANCH: ${{ steps.manager.outputs.rootsourcebranch }}
@@ -1707,14 +1646,14 @@ jobs:
             echo "| Manager Channel | ${MANAGERCHANNELTAG:-None} |"
             echo "| Fallback Source | ${ROOTSOURCEFALLBACK} |"
           } >> "$GITHUB_STEP_SUMMARY"
-    
+
           # Warn Loudly When the Primary Server was Replaced by the Fallback Repository
           if [[ "$ROOTSOURCEFALLBACK" == "true" ]]; then
-            echo "::warning::Root Source Fallback Active, Commit Count and Version may Differ From the Primary Server"
+            echo "::warning::└─ [Warn] ⚠️ Root Source Fallback Active, Commit Count and Version may Differ From the Primary Server"
             echo "> ⚠️ Fallback Source Active, Version Was Counted on \`${ROOTSOURCEBRANCH}\`" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-          echo "└─ 🎉 Root Source Summary Written"
+          echo "└─ [Result] 🎉 Root Source Summary Written"
 
       - name: 🩹 SuSFS Integration
         # '-1' is the Normalized Off Value From the Validate Step
@@ -1730,18 +1669,18 @@ jobs:
           GKIVERSION="${ANDROIDVERSION}-${KERNELVERSION}"
           SUSFSKERNEL="${WORKDIR}/susfs4ksu"
           SUSFSMIRROR="https://github.com/AndreiMikh/susfs4ksu.git"
-          echo "└─ 🩹 SuSFS and Kernel Compatibility Patches"
-          echo "└─ 📌 Android Version  : ${ANDROIDVERSION}"
-          echo "└─ 📌 Kernel Version   : ${KERNELVERSION}"
-          echo "└─ 📌 Kernel Base      : ${GKIVERSION}"
-          echo "└─ 📌 Kernel Source    : ${SOURCEDIR}"
-          echo "└─ 📌 Root Engine      : ${ROOTENGINE}"
-          echo "└─ 📌 SuSFS Variant    : ${SUSFSVARIANT}"
-          echo "└─ 📌 SuSFS Revision   : ${SUSFSREPOSITORY:-Latest}"
-  
+          echo "└─ [Info] 🩹 SuSFS and Kernel Compatibility Patches"
+          echo "└─ [Info] 📌 Android Version : ${ANDROIDVERSION}"
+          echo "└─ [Info] 📌 Kernel Version  : ${KERNELVERSION}"
+          echo "└─ [Info] 📌 Kernel Base     : ${GKIVERSION}"
+          echo "└─ [Info] 📌 Kernel Source   : ${SOURCEDIR}"
+          echo "└─ [Info] 📌 Root Engine     : ${ROOTENGINE}"
+          echo "└─ [Info] 📌 SuSFS Variant   : ${SUSFSVARIANT}"
+          echo "└─ [Info] 📌 SuSFS Revision  : ${SUSFSREPOSITORY:-Latest}"
+
           # Validate Kernel Source Directory
           if [[ ! -f "${SOURCEDIR}/Makefile" ]]; then
-            echo "└─ ⚠️ Kernel Source Makefile Not Found"
+            echo "└─ [Warn] ⚠️ Kernel Source Makefile Not Found"
             exit 1
           fi
 
@@ -1752,29 +1691,29 @@ jobs:
               SUSFSREPOURL="https://gitlab.com/simonpunk/susfs4ksu.git"
               SUSFSFALLBACKURL="${SUSFSMIRROR}"
               ;;
-              
+
             OGKI)
               SUSFSBRANCH="oki-${GKIVERSION}"
               SUSFSREPOURL="https://github.com/cctv18/susfs4oki.git"
               SUSFSFALLBACKURL=""
               ;;
-              
+
             *)
-              echo "└─ ⚠️ Invalid SuSFS Variant: ${SUSFSVARIANT}"
+              echo "└─ [Warn] ⚠️ Invalid SuSFS Variant : ${SUSFSVARIANT}"
               exit 1
               ;;
-              
+
           esac
-          
+
           if [[ "${SUSFSBRANCHDEV}" == "true" ]]; then
             SUSFSBRANCH="${SUSFSBRANCH}-dev"
           fi
 
-          echo "└─ 📌 SuSFS Repository : ${SUSFSREPOURL}"
-          echo "└─ 📌 SuSFS Branch     : ${SUSFSBRANCH}"
-   
+          echo "└─ [Info] 📌 SuSFS Repository : ${SUSFSREPOURL}"
+          echo "└─ [Info] 📌 SuSFS Branch     : ${SUSFSBRANCH}"
+
           # Clone Official SuSFS Repository with Retries
-          echo "└─ 📥 Cloning SuSFS Repository..."
+          echo "└─ [Info] 📥 Cloning SuSFS Repository..."
           rm -rf "${SUSFSKERNEL}"
           CLONED=false
           for attempt in {1..3}; do
@@ -1782,13 +1721,13 @@ jobs:
               --branch "${SUSFSBRANCH}" \
               "${SUSFSREPOURL}" "${SUSFSKERNEL}"; then
               CLONED=true
-              echo "└─ 📌 Official SuSFS Clone Successfully"
+              echo "└─ [Info] 📌 Official SuSFS Clone Successful"
               break
             fi
 
             rm -rf "${SUSFSKERNEL}"
             if [[ "${attempt}" -lt 3 ]]; then
-              echo "└─ ⚠️ Official Clone Failed (${attempt}/3)"
+              echo "└─ [Warn] ⚠️ Official Clone Failed (${attempt}/3)"
               sleep $((attempt * 3))
             fi
 
@@ -1796,23 +1735,23 @@ jobs:
 
           # Try GitHub Mirror When Official GKI Repository Fails
           if [[ "${CLONED}" != "true" && -n "${SUSFSFALLBACKURL}" ]]; then
-            echo "└─ ⚠️ Trying GitHub SUSFS Mirror..."
+            echo "└─ [Warn] ⚠️ Trying GitHub SUSFS Mirror..."
             if git clone --depth=1 --single-branch \
               --branch "${SUSFSBRANCH}" \
               "${SUSFSFALLBACKURL}" "${SUSFSKERNEL}"; then
               CLONED=true
-              echo "└─ 📌 GitHub SUSFS Mirror Clone Successfully"
+              echo "└─ [Info] 📌 GitHub SUSFS Mirror Clone Successful"
             else
               rm -rf "${SUSFSKERNEL}"
             fi
           fi
 
           if [[ "${CLONED}" != "true" ]]; then
-            echo "└─ ⚠️ Unable to Clone SUSFS"
-            echo "└─ 📌 Branch     : ${SUSFSBRANCH}"
-            echo "└─ 📌 Repository : ${SUSFSREPOURL}"
+            echo "└─ [Warn] ⚠️ Unable to Clone SUSFS"
+            echo "└─ [Warn] ⚠️ Branch     : ${SUSFSBRANCH}"
+            echo "└─ [Warn] ⚠️ Repository : ${SUSFSREPOURL}"
             if [[ -n "${SUSFSFALLBACKURL}" ]]; then
-              echo "└─ 📌 Fallback   : ${SUSFSFALLBACKURL}"
+              echo "└─ [Warn] ⚠️ Fallback   : ${SUSFSFALLBACKURL}"
             fi
 
             exit 1
@@ -1822,41 +1761,41 @@ jobs:
           SUSFSREPOSITORY="$(printf '%s' "${SUSFSREPOSITORY:-0}" | xargs)"
           SUSFSREPOSITORY="${SUSFSREPOSITORY:-0}"
           cd "${SUSFSKERNEL}"
-   
+
           # Resolve Numeric Rollback Values
           if [[ "${SUSFSREPOSITORY}" =~ ^[0-9]+$ ]]; then
             if [[ "${SUSFSREPOSITORY}" -gt 0 ]]; then
-              echo "└─ 📦 Resolving Rollback: HEAD~${SUSFSREPOSITORY}"
+              echo "└─ [Info] 📦 Resolving Rollback : HEAD~${SUSFSREPOSITORY}"
               if [[ "${SUSFSREPOSITORY}" -gt 1000 ]]; then
-                echo "└─ ⚠️ Rollback Value Exceeds Safety Limit"
+                echo "└─ [Warn] ⚠️ Rollback Value Exceeds Safety Limit"
                 exit 1
               fi
 
               if ! git fetch --unshallow origin 2>/dev/null; then
                 git fetch --deepen="$((SUSFSREPOSITORY + 1))" \
                   origin "${SUSFSBRANCH}" || {
-                  echo "└─ ⚠️ Unable to Fetch Rollback History"
+                  echo "└─ [Warn] ⚠️ Unable to Fetch Rollback History"
                   exit 1
                 }
               fi
 
               if ! git rev-parse --verify \
                 "HEAD~${SUSFSREPOSITORY}^{commit}" >/dev/null 2>&1; then
-                echo "└─ ⚠️ Requested Rollback is Outside Available History"
+                echo "└─ [Warn] ⚠️ Requested Rollback is Outside Available History"
                 exit 1
               fi
 
               git checkout --detach "HEAD~${SUSFSREPOSITORY}" || {
-                echo "└─ ⚠️ Failed to Checkout Rollback Revision"
+                echo "└─ [Warn] ⚠️ Failed to Checkout Rollback Revision"
                 exit 1
               }
             fi
 
           else
             # Resolve Explicit Commit Hashes, Tags, and Branch Names
-            echo "└─ 🔎 Resolving SuSFS Revision : ${SUSFSREPOSITORY}"
+            echo "└─ [Info] 🔎 Resolving SuSFS Revision : ${SUSFSREPOSITORY}"
             SUSFSRESOLVED=""
-     
+
             # Check Existing Local Git Objects
             if git rev-parse --verify \
               "${SUSFSREPOSITORY}^{commit}" >/dev/null 2>&1; then
@@ -1868,7 +1807,7 @@ jobs:
             if [[ -z "${SUSFSRESOLVED}" ]]; then
               if ! git fetch --unshallow origin 2>/dev/null; then
                 git fetch --deepen=200 origin "${SUSFSBRANCH}" || {
-                  echo "└─ ⚠️ Failed to Fetch SuSFS Branch History"
+                  echo "└─ [Warn] ⚠️ Failed to Fetch SuSFS Branch History"
                   exit 1
                 }
               fi
@@ -1895,7 +1834,7 @@ jobs:
             # Fetch Tags and Resolve Named Revisions
             if [[ -z "${SUSFSRESOLVED}" ]]; then
               git fetch --tags origin || {
-                echo "└─ ⚠️ Unable to Fetch SuSFS Tags"
+                echo "└─ [Warn] ⚠️ Unable to Fetch SuSFS Tags"
               }
 
               if git rev-parse --verify \
@@ -1915,18 +1854,18 @@ jobs:
 
             # Validate Requested Revision
             if [[ -z "${SUSFSRESOLVED}" ]]; then
-              echo "└─ ⚠️ Unable to Resolve SuSFS Revision"
-              echo "└─ 📌 Requested  : ${SUSFSREPOSITORY}"
-              echo "└─ 📌 Branch     : ${SUSFSBRANCH}"
-              echo "└─ 📌 Repository : ${SUSFSREPOURL}"
-              echo "└─ 💡 Use a Valid Full Commit Hash, Branch, or Tag"
-              echo "└─ 💡 Ensure Commit is Reachable or Fetchable"
+              echo "└─ [Warn] ⚠️ Unable to Resolve SuSFS Revision"
+              echo "└─ [Warn] ⚠️ Requested  : ${SUSFSREPOSITORY}"
+              echo "└─ [Warn] ⚠️ Branch     : ${SUSFSBRANCH}"
+              echo "└─ [Warn] ⚠️ Repository : ${SUSFSREPOURL}"
+              echo "└─ [Info] 💡 Use a Valid Full Commit Hash, Branch, or Tag"
+              echo "└─ [Info] 💡 Ensure Commit is Reachable or Fetchable"
               exit 1
             fi
 
             # Checkout Exact Resolved Commit
             git checkout --detach "${SUSFSRESOLVED}" || {
-              echo "└─ ⚠️ Failed to Checkout SuSFS Revision"
+              echo "└─ [Warn] ⚠️ Failed to Checkout SuSFS Revision"
               exit 1
             }
           fi
@@ -1934,8 +1873,8 @@ jobs:
           # Record Active SuSFS Revision
           SUSFSCOMMIT="$(git rev-parse HEAD)"
           SUSFSCOMMITSHORT="$(git rev-parse --short HEAD)"
-          echo "└─ 📌 Active SuSFS Commit : ${SUSFSCOMMITSHORT}"
-    
+          echo "└─ [Info] 📌 Active SuSFS Commit : ${SUSFSCOMMITSHORT}"
+
           # Detect SUSFS Version
           SUSFSHEADER="${SUSFSKERNEL}/kernel_patches/include/linux/susfs.h"
           SUSFSVERSION="Unknown"
@@ -1946,102 +1885,101 @@ jobs:
           fi
 
           echo "SUSFSVERSION=${SUSFSVERSION}" >> "${GITHUB_ENV}"
-          echo "└─ 📦 SuSFS Version : ${SUSFSVERSION}"
-    
+          echo "└─ [Info] 📦 SuSFS Version : ${SUSFSVERSION}"
+
           # Define SuSFS Patch Paths
           SUSFSDIR="${SUSFSKERNEL}/kernel_patches"
           SUSFSFS="${SUSFSDIR}/fs"
           SUSFSINCLUDE="${SUSFSDIR}/include/linux"
           if [[ ! -d "${SUSFSFS}" || ! -d "${SUSFSINCLUDE}" ]]; then
-            echo "└─ ⚠️ Required SuSFS Source Directories Missing"
-            echo "└─ 📌 Filesystem  : ${SUSFSFS}"
-            echo "└─ 📌 Headers     : ${SUSFSINCLUDE}"
+            echo "└─ [Warn] ⚠️ Required SuSFS Source Directories Missing"
+            echo "└─ [Warn] ⚠️ Filesystem : ${SUSFSFS}"
+            echo "└─ [Warn] ⚠️ Headers    : ${SUSFSINCLUDE}"
             exit 1
           fi
 
           # Find Compatible SuSFS Core Patch
           SUSFSPATCH="${SUSFSDIR}/50_add_susfs_in_gki-${GKIVERSION}.patch"
           if [[ ! -f "${SUSFSPATCH}" ]]; then
-            echo "└─ ⚠️ No SuSFS Core Patch Found"
-            echo "└─ 📌 Expected    : ${SUSFSPATCH}"
+            echo "└─ [Warn] ⚠️ No SuSFS Core Patch Found"
+            echo "└─ [Warn] ⚠️ Expected : ${SUSFSPATCH}"
             ls -la "${SUSFSDIR}" || true
             exit 1
           fi
 
-          echo "└─ 📌 SuSFS Patch: $(basename "${SUSFSPATCH}")"
+          echo "└─ [Info] 📌 SuSFS Patch : $(basename "${SUSFSPATCH}")"
           cd "${SOURCEDIR}"
-     
+
           # Check Whether SuSFS Core Patch is Already Applied
-          echo "└─ 🔎 Checking SuSFS Core Patch Status..."
+          echo "└─ [Info] 🔎 Checking SuSFS Core Patch Status..."
           if patch -R -p1 --dry-run < "${SUSFSPATCH}" >/dev/null 2>&1; then
             PATCHAPPLIED=true
-            echo "└─ ♻️ SuSFS Core Patch Already Applied"
+            echo "└─ [Info] ♻️ SuSFS Core Patch Already Applied"
           elif patch -p1 --dry-run < "${SUSFSPATCH}" >/dev/null 2>&1; then
             PATCHAPPLIED=false
-            echo "└─ 📌 SuSFS Core Patch can be Applied"
+            echo "└─ [Info] 📌 SuSFS Core Patch Can be Applied"
           else
-            echo "└─ ⚠️ SuSFS Core Patch is Incompatible"
+            echo "└─ [Warn] ⚠️ SuSFS Core Patch is Incompatible"
             exit 1
           fi
 
           # Copy SuSFS Files into Kernel Source
-          echo "└─ 📥 Copying SuSFS Files..."
+          echo "└─ [Info] 📥 Copying SuSFS Files..."
           if ! cp -an "${SUSFSFS}/." "${SOURCEDIR}/fs/"; then
-            echo "└─ ⚠️ Failed to Copy SuSFS File System Sources"
+            echo "└─ [Warn] ⚠️ Failed to Copy SuSFS File System Sources"
             exit 1
           fi
 
           if ! cp -an "${SUSFSINCLUDE}/." "${SOURCEDIR}/include/linux/"; then
-            echo "└─ ⚠️ Failed to Copy SuSFS Headers"
+            echo "└─ [Warn] ⚠️ Failed to Copy SuSFS Headers"
             exit 1
           fi
 
           # Apply SuSFS Core Patch When Required
           if [[ "${PATCHAPPLIED}" == "false" ]]; then
-            echo "└─ ⚙️ Applying SuSFS Core Patch..."
+            echo "└─ [Info] ⚙️ Applying SuSFS Core Patch..."
             if patch --forward -p1 < "${SUSFSPATCH}"; then
-              echo "└─ 📌 SuSFS Core Patch Applied"
+              echo "└─ [Info] 📌 SuSFS Core Patch Applied"
             else
-              echo "└─ ⚠️ SuSFS Core Patch Failed"
+              echo "└─ [Warn] ⚠️ SuSFS Core Patch Failed"
               exit 1
             fi
           fi
 
           # Apply KernelSU-Specific Enable Patch
           if [[ "${ROOTENGINE}" == "KernelSU" ]]; then
-            echo "└─ ⚙️ Preparing KernelSU SuSFS Enable Patch"
+            echo "└─ [Info] ⚙️ Preparing KernelSU SuSFS Enable Patch"
             case "${SUSFSVARIANT}" in
               GKI)
                 SUSFS10URL="https://gitlab.com/simonpunk/susfs4ksu/-/raw/${SUSFSBRANCH}/kernel_patches/${ROOTENGINE}/10_enable_susfs_for_ksu.patch"
                 ;;
-                
+
               OGKI)
                 SUSFS10URL="https://raw.githubusercontent.com/cctv18/susfs4oki/${SUSFSBRANCH}/kernel_patches/${ROOTENGINE}/10_enable_susfs_for_ksu.patch"
                 ;;
-                
+
             esac
-            
+
             # Locate KernelSU Source
-            # Configure-Root-Engine Clones it Inside the Kernel Source Root, Old Locations Stay as Fallbacks
+            # Root-Configuration Clones it Inside the Kernel Source Root, Old Locations Stay as Fallbacks
             KSUDIR="${SOURCEDIR}/KernelSU"
             if [[ ! -d "${KSUDIR}" ]]; then
               KSUDIR="${WORKDIR}/KernelSU"
             fi
 
             if [[ ! -d "${KSUDIR}" ]]; then
-              echo "└─ ⚠️ KernelSU Source Directory Not Found"
-              echo "└─ 📌 Path : ${SOURCEDIR}/KernelSU"
+              echo "└─ [Warn] ⚠️ KernelSU Source Directory Not Found : ${SOURCEDIR}/KernelSU"
               exit 1
             fi
 
-            echo "└─ 📂 KernelSU Source : ${KSUDIR}"
-   
+            echo "└─ [Info] 📂 KernelSU Source : ${KSUDIR}"
+
             # Download Enable Patch
             ENABLEPATCH="${WORKDIR}/enable-susfs-ksu.patch"
             rm -f "${ENABLEPATCH}"
             if ! wget -q -O "${ENABLEPATCH}" "${SUSFS10URL}"; then
-              echo "└─ ⚠️ Failed to Download KernelSU SuSFS Enable Patch"
-              echo "└─ 📌 URL: ${SUSFS10URL}"
+              echo "└─ [Warn] ⚠️ Failed to Download KernelSU SuSFS Enable Patch"
+              echo "└─ [Warn] ⚠️ URL : ${SUSFS10URL}"
               rm -f "${ENABLEPATCH}"
               exit 1
             fi
@@ -2050,73 +1988,33 @@ jobs:
             if patch -d "${KSUDIR}" -p1 --dry-run \
               < "${ENABLEPATCH}" >/dev/null 2>&1; then
               if patch -d "${KSUDIR}" -p1 < "${ENABLEPATCH}"; then
-                echo "└─ 📌 KernelSU SuSFS Enable Patch Applied"
+                echo "└─ [Info] 📌 KernelSU SuSFS Enable Patch Applied"
               else
-                echo "└─ ⚠️ KernelSU SuSFS Enable Patch Failed"
+                echo "└─ [Warn] ⚠️ KernelSU SuSFS Enable Patch Failed"
                 rm -f "${ENABLEPATCH}"
                 exit 1
               fi
-              
+
             elif patch -d "${KSUDIR}" -R -p1 --dry-run \
               < "${ENABLEPATCH}" >/dev/null 2>&1; then
-              echo "└─ ♻️ KernelSU SuSFS Enable Patch Already Applied"
+              echo "└─ [Info] ♻️ KernelSU SuSFS Enable Patch Already Applied"
             else
-              echo "└─ ⚠️ KernelSU SuSFS Enable Patch is Incompatible"
+              echo "└─ [Warn] ⚠️ KernelSU SuSFS Enable Patch is Incompatible"
               rm -f "${ENABLEPATCH}"
               exit 1
             fi
 
             rm -f "${ENABLEPATCH}"
           else
-            echo "└─ ♻️ Skipping KernelSU Enable Patch : ${ROOTENGINE}"
-          fi
-
-          # Update SuSFS Options in Default Configuration
-          if [[ -n "${DEFCONFIG:-}" ]]; then
-            if [[ ! -f "${DEFCONFIG}" ]]; then
-              echo "└─ ⚠️ Default Configuration Not Found"
-              echo "└─ 📌 Path : ${DEFCONFIG}"
-              exit 1
-            fi
-
-            echo "└─ ⚙️ Enabling SuSFS Kernel Configuration"
-            for config in \
-              CONFIG_KSU_SUSFS \
-              CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT \
-              CONFIG_KSU_SUSFS_SUS_PATH \
-              CONFIG_KSU_SUSFS_SUS_MOUNT \
-              CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT \
-              CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT \
-              CONFIG_KSU_SUSFS_SUS_KSTAT \
-              CONFIG_KSU_SUSFS_TRY_UMOUNT \
-              CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT \
-              CONFIG_KSU_SUSFS_SPOOF_UNAME \
-              CONFIG_KSU_SUSFS_ENABLE_LOG \
-              CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
-              CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-              CONFIG_KSU_SUSFS_OPEN_REDIRECT \
-              CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER \
-              CONFIG_KSU_SUSFS_SUS_MAP; do
-              if grep -q "^${config}=" "${DEFCONFIG}"; then
-                sed -i "s|^${config}=.*|${config}=y|" "${DEFCONFIG}"
-              elif ! grep -q "^# ${config} is not set$" "${DEFCONFIG}"; then
-                echo "${config}=y" >> "${DEFCONFIG}"
-              else
-                sed -i "s|^# ${config} is not set$|${config}=y|" "${DEFCONFIG}"
-              fi
-
-            done
-
-          else
-            echo "└─ ⚠️ Default Configuration is Not Set; Skipping Configuration Updates"
+            echo "└─ [Info] ♻️ Skipping KernelSU Enable Patch : ${ROOTENGINE}"
           fi
 
           # Run Patch Reject Checker
           if [[ -n "${REJECTCHECKER:-}" && -f "${REJECTCHECKER}" ]]; then
-            echo "└─ 🔎 Checking Patch Rejects..."
+            echo "└─ [Info] 🔎 Checking Patch Rejects..."
             source "${REJECTCHECKER}"
             if ! declare -F checkrejects >/dev/null; then
-              echo "└─ ⚠️ CheckRejects Function Not Found"
+              echo "└─ [Warn] ⚠️ CheckRejects Function Not Found"
               exit 1
             fi
 
@@ -2124,44 +2022,44 @@ jobs:
           fi
 
           # Display SuSFS Integration Results
-          echo "└─ 🎉 SuSFS Core Integration Complete"
-          echo "└─ 📌 SuSFS Version : ${SUSFSVERSION}"
-          echo "└─ 📌 SuSFS Commit  : ${SUSFSCOMMITSHORT}"
-          echo "└─ 📌 SuSFS Branch  : ${SUSFSBRANCH}"
-          echo "└─ 📌 Patch Target  : ${SOURCEDIR}"
-          echo "└─ 🎉 SuSFS and Kernel Compatibility Patches Complete"
+          echo "└─ [Result] 🎉 SuSFS Core Integration Complete"
+          echo "└─ [Info] 📌 SuSFS Version : ${SUSFSVERSION}"
+          echo "└─ [Info] 📌 SuSFS Commit  : ${SUSFSCOMMITSHORT}"
+          echo "└─ [Info] 📌 SuSFS Branch  : ${SUSFSBRANCH}"
+          echo "└─ [Info] 📌 Patch Target  : ${SOURCEDIR}"
+          echo "└─ [Result] 🎉 SuSFS and Kernel Compatibility Patches Complete"
 
       - name: 🚧 Unicode Bypass
         # Apply Unicode Bypass Patch Based on Kernel Version
         shell: bash
         run: |
           # Initialize Unicode Bypass Patch Stage
-          echo "└─ 🚀 Unicode Bypass Patch Stage"
-          echo "└─ 📂 Kernel Source : $SOURCEDIR"
-          echo "└─ 📂 Patch Directory : $PATCHDIR"
-          echo "└─ 📌 Kernel Version : $KV1"
-    
+          echo "└─ [Info] 🚀 Unicode Bypass Patch Stage"
+          echo "└─ [Info] 📂 Kernel Source    : $SOURCEDIR"
+          echo "└─ [Info] 📂 Patch Directory  : $PATCHDIR"
+          echo "└─ [Info] 📌 Kernel Version   : $KV1"
+
           # Select Unicode Bypass Patch (Major Version Below 6 Means a 5.x Kernel)
           if (( KV1 < 6 )); then
             UNICODEPATCH="$PATCHDIR/Unicode-Bypass-Fix-6.1-.patch"
-            echo "└─ 📊 Selected Patch : Kernel 5.x"
+            echo "└─ [Info] 📊 Selected Patch : Kernel 5.x"
           else
             UNICODEPATCH="$PATCHDIR/Unicode-Bypass-Fix-6.1+.patch"
-            echo "└─ 📊 Selected Patch : Kernel 6.x and Newer"
+            echo "└─ [Info] 📊 Selected Patch : Kernel 6.x and Newer"
           fi
 
           # Apply Unicode Bypass Patch
           cd "$SOURCEDIR"
-          echo "└─ 🔍 Checking Patch Applicability..."
+          echo "└─ [Info] 🔍 Checking Patch Applicability..."
           if patch -p1 --dry-run < "$UNICODEPATCH" >/dev/null 2>&1; then
-            echo "└─ 🛠️ Applying Unicode Bypass Patch..."
+            echo "└─ [Info] 🛠️ Applying Unicode Bypass Patch..."
             patch -p1 --forward < "$UNICODEPATCH"
-            echo "└─ 📌 Unicode Bypass Applied Successfully"
+            echo "└─ [Result] 🎉 Unicode Bypass Applied Successfully"
           else
-            echo "└─ 📌 Patch Already Applied or Not Applicable"
+            echo "└─ [Info] 📌 Patch Already Applied or Not Applicable"
           fi
 
-          echo "└─ 🎉 Unicode Bypass Stage Completed"
+          echo "└─ [Result] 🎉 Unicode Bypass Stage Completed"
 
       - name: 🛡️ NoMount Integration
         if: ${{ inputs.NOMOUNT != 'None' }}
@@ -2170,111 +2068,102 @@ jobs:
           NOMOUNTBRANCH: ${{ inputs.NOMOUNT }}
         run: |
           # Define NoMount Integration Settings
-          echo "└─ 🔧 NoMount Built-in Integration"
+          echo "└─ [Info] 🔧 NoMount Built-in Integration"
           NOMOUNTSOURCE="${SOURCEDIR}"
- 
+
           # Display Kernel Source And Selected Branch
-          echo "└─ 📂 Kernel Source  : ${NOMOUNTSOURCE}"
-          echo "└─ 📌 NoMount Branch : ${NOMOUNTBRANCH}"
-   
+          echo "└─ [Info] 📂 Kernel Source  : ${NOMOUNTSOURCE}"
+          echo "└─ [Info] 📌 NoMount Branch : ${NOMOUNTBRANCH}"
+
           # Verify Kernel Source Directory
           if [ ! -d "$NOMOUNTSOURCE" ]; then
-            echo "└─ ⚠️ Kernel Source Directory Not Found"
-            echo "└─ 📂 Expected     : $NOMOUNTSOURCE"
+            echo "└─ [Warn] ⚠️ Kernel Source Directory Not Found : $NOMOUNTSOURCE"
             exit 1
           fi
 
           # Verify Kernel File System Directory
           if [ ! -d "$NOMOUNTSOURCE/fs" ]; then
-            echo "└─ ⚠️ Kernel Filesystem Directory Not Found"
-            echo "└─ 📂 Expected     : $NOMOUNTSOURCE/fs"
+            echo "└─ [Warn] ⚠️ Kernel Filesystem Directory Not Found : $NOMOUNTSOURCE/fs"
             exit 1
           fi
 
           # Enter Kernel Source Directory
           cd "$NOMOUNTSOURCE"
-   
+
           # Select And Execute NoMount Setup Script
           # Recommendation : Pin These Raw URLs to a Commit SHA, a Moving Branch Can Break Builds Silently
-          echo "└─ 📥 Integrating NoMount Into Kernel Source..."
+          echo "└─ [Info] 📥 Integrating NoMount Into Kernel Source..."
           case "$NOMOUNTBRANCH" in
             Master)
               # Configure NoMount From Master Branch
               NOMOUNTURL="https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh"
-              echo "└─ 📌 Repository : maxsteeel/nomount"
-              echo "└─ 🌿 Branch     : master"
+              echo "└─ [Info] 📌 Repository : maxsteeel/nomount"
+              echo "└─ [Info] 🌿 Branch     : master"
               curl -fsSL \
                 "$NOMOUNTURL" |
                 bash -
               ;;
-              
+
             Dev)
               # Configure NoMount From Development Branch
               NOMOUNTURL="https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh"
-              echo "└─ 📌 Repository : maxsteeel/nomount"
-              echo "└─ 🌿 Branch     : dev"
+              echo "└─ [Info] 📌 Repository : maxsteeel/nomount"
+              echo "└─ [Info] 🌿 Branch     : dev"
               curl -fsSL \
                 "$NOMOUNTURL" |
                 bash -s -- dev
               ;;
-              
+
             *)
               # Reject Unsupported NoMount Branch Selections
-              echo "└─ ⚠️ Unsupported NoMount Selection : $NOMOUNTBRANCH"
+              echo "└─ [Warn] ⚠️ Unsupported NoMount Selection : $NOMOUNTBRANCH"
               exit 1
               ;;
-              
+
           esac
-          
+
           # Confirm NoMount Setup Script Completion
-          echo "└─ 📌 NoMount Setup Script Completed"
- 
+          echo "└─ [Info] 📌 NoMount Setup Script Completed"
+
           # Validate NoMount Source Directory
           if [ ! -d "$NOMOUNTSOURCE/fs/nomount" ]; then
-            echo "└─ ⚠️ NoMount Source Directory Not Found"
-            echo "└─ 📂 Expected     : $NOMOUNTSOURCE/fs/nomount"
+            echo "└─ [Warn] ⚠️ NoMount Source Directory Not Found : $NOMOUNTSOURCE/fs/nomount"
             exit 1
           fi
 
           # Display Integrated NoMount Source Files
-          echo "└─ 📂 NoMount Source :"
+          echo "└─ [Info] 📂 NoMount Source :"
           ls -la "$NOMOUNTSOURCE/fs/nomount"
-   
+
           # Verify NoMount Kernel Configuration File
-          echo "└─ 🔎 Verifying NoMount Kernel Integration..."
+          echo "└─ [Info] 🔎 Verifying NoMount Kernel Integration..."
           if [ ! -f "$NOMOUNTSOURCE/fs/nomount/Kconfig" ]; then
-            echo "└─ ⚠️ NoMount Kernel Configuration Not Found"
+            echo "└─ [Warn] ⚠️ NoMount Kernel Configuration Not Found"
             exit 1
           fi
 
           # Verify NoMount Makefile
           if [ ! -f "$NOMOUNTSOURCE/fs/nomount/Makefile" ]; then
-            echo "└─ ⚠️ NoMount Makefile Not Found"
+            echo "└─ [Warn] ⚠️ NoMount Makefile Not Found"
             exit 1
           fi
 
           # Verify NoMount Kernel Configuration Registration
           if ! grep -qF 'nomount' "$NOMOUNTSOURCE/fs/Kconfig"; then
-            echo "└─ ⚠️ NoMount Kernel Configuration is Not Included From File System / Kernel Configuration"
+            echo "└─ [Warn] ⚠️ NoMount Kernel Configuration is Not Included From File System / Kernel Configuration"
             exit 1
           fi
 
           # Verify NoMount Makefile Registration
           if ! grep -qF 'nomount/' "$NOMOUNTSOURCE/fs/Makefile"; then
-            echo "└─ ⚠️ NoMount Makefile is Not Included From fs/Makefile"
+            echo "└─ [Warn] ⚠️ NoMount Makefile is Not Included From fs/Makefile"
             exit 1
           fi
 
-          # Configure NoMount Kernel Configuration Options
-          {
-            echo "CONFIG_NOMOUNT=y"
-          } >> "$DEFCONFIG"
-          
-          echo "└─ 📌 NoMount Kernel Options Enabled"
-          echo "└─ 📌 NoMount Kconfig Integration Verified"
-          echo "└─ 📌 NoMount Makefile Integration Verified"
-          echo "└─ 📌 NoMount Source Integration Verified"
-          echo "└─ 🎉 NoMount Built-in Integration Complete"
+          echo "└─ [Info] 📌 NoMount Kconfig Integration Verified"
+          echo "└─ [Info] 📌 NoMount Makefile Integration Verified"
+          echo "└─ [Info] 📌 NoMount Source Integration Verified"
+          echo "└─ [Result] 🎉 NoMount Built-in Integration Complete"
 
       - name: ⚡ LZ4 ARM64 Neon Optimization
         if: ${{ inputs.NEONLZ4UPDATE }}
@@ -2283,37 +2172,34 @@ jobs:
           # Define LZ4 Patch Type and Paths
           PDIR="${WORKDIR}/AndreiMikh-Kernel-Lab/scripts"
           SCRIPT="${PDIR}/LZ4-Upgrade.sh"
-          echo "└─ 🚀 LZ4 1.10.0 + Neon Patch Update"
-          echo "└─ 📂 Kernel Source : ${SOURCEDIR}"
- 
+          echo "└─ [Info] 🚀 LZ4 1.10.0 + Neon Patch Update"
+          echo "└─ [Info] 📂 Kernel Source : ${SOURCEDIR}"
+
           # Validate LZ4 Update Script
           if [[ ! -f "$SCRIPT" ]]; then
-            echo "└─ ⚠️ LZ4 Update Script Not Found :"
-            echo "└─ $SCRIPT"
+            echo "└─ [Warn] ⚠️ LZ4 Update Script Not Found : $SCRIPT"
             exit 1
           fi
 
           # Move Into Kernel Source Directory
           cd "$SOURCEDIR"
- 
+
           # Execute LZ4 Update Script
-          echo "└─ 🚀 Running LZ4 Patch Update Script..."
+          echo "└─ [Info] 🚀 Running LZ4 Patch Update Script..."
           bash "$SCRIPT"
-          echo "└─ 📌 LZ4 Update Script Completed"
- 
+          echo "└─ [Info] 📌 LZ4 Update Script Completed"
+
           # Load Reject Checker
           source "$REJECTCHECKER"
           checkrejects .
- 
+
           # Display LZ4 Result
-          echo "└─ 🎉 LZ4 1.10.0 + Neon Patch Update Completed"
-          echo "└─ 📂 Kernel Source : ${SOURCEDIR}"
+          echo "└─ [Result] 🎉 LZ4 1.10.0 + Neon Patch Update Completed"
+          echo "└─ [Info] 📂 Kernel Source : ${SOURCEDIR}"
 
       - name: 🛡️ Baseband Guard (BBG) Integration
         if: ${{ inputs.BBG }}
         shell: bash
-        env:
-          LSMBBG: ${{ inputs.BBG }}
         run: |
           # Configure Baseband Guard Integration
           # Recommendation : Pin This Setup Script URL to a Commit SHA
@@ -2322,31 +2208,31 @@ jobs:
           BBGCONFIGFILE="$SOURCEDIR/security/Kconfig"
 
           # Validate Kernel Source
-          echo "└─ 🔧 Baseband Guard Integration"
-          echo "└─ 📌 Source : VC-Teahouse/Baseband-guard"
-          echo "└─ 📌 Kernel : $SOURCEDIR"
+          echo "└─ [Info] 🔧 Baseband Guard Integration"
+          echo "└─ [Info] 📌 Source : VC-Teahouse/Baseband-guard"
+          echo "└─ [Info] 📌 Kernel : $SOURCEDIR"
           if [[ ! -d "$SOURCEDIR/security" ||
                 ! -d "$SOURCEDIR/include" ]]; then
-            echo "└─ ⚠️ Invalid Kernel Source Directory"
+            echo "└─ [Warn] ⚠️ Invalid Kernel Source Directory"
             exit 1
           fi
 
           # Navigate to Kernel Source Directory
           cd "$SOURCEDIR"
-          echo "└─ ➡️ Working Directory : $(pwd)"
-    
+          echo "└─ [Info] ➡️ Working Directory : $(pwd)"
+
           # Download And Execute Setup Script With Retries
-          echo "└─ 🌐 Fetching Baseband Guard Setup Script..."
+          echo "└─ [Info] 🌐 Fetching Baseband Guard Setup Script..."
           for i in $(seq 1 "$MAXRETRIES"); do
             if curl -fsSL --retry 2 --retry-delay 2 "$URLBBG" |
               bash -s -- main; then
-              echo "└─ 📌 Baseband Guard Setup Script Applied"
+              echo "└─ [Info] 📌 Baseband Guard Setup Script Applied"
               break
             fi
 
-            echo "└─ ⚠️ Download / Setup Failed, Retry $i/$MAXRETRIES..."
+            echo "└─ [Warn] ⚠️ Download / Setup Failed, Retry $i/$MAXRETRIES..."
             if [[ "$i" -eq "$MAXRETRIES" ]]; then
-              echo "└─ ⚠️ Baseband Guard Setup Failed After $MAXRETRIES Attempts"
+              echo "└─ [Warn] ⚠️ Baseband Guard Setup Failed After $MAXRETRIES Attempts"
               exit 1
             fi
             sleep 2
@@ -2355,12 +2241,12 @@ jobs:
 
           # Validate Linux Security Configuration
           if [[ ! -f "$BBGCONFIGFILE" ]]; then
-            echo "└─ ⚠️ Linux Security Kconfig Not Found : $BBGCONFIGFILE"
+            echo "└─ [Warn] ⚠️ Linux Security Kconfig Not Found : $BBGCONFIGFILE"
             exit 1
           fi
 
           # Add Baseband Guard to Linux Security Defaults
-          echo "└─ ⚙️ Updating Linux Security Configuration..."
+          echo "└─ [Info] ⚙️ Updating Linux Security Configuration..."
           awk '
             BEGIN { in_block=0 }
             /^config LSM$/ { in_block=1 }
@@ -2373,48 +2259,8 @@ jobs:
             { print }
           ' "$BBGCONFIGFILE" > "${BBGCONFIGFILE}.tmp"
           mv "${BBGCONFIGFILE}.tmp" "$BBGCONFIGFILE"
-          echo "└─ 📌 Linux Security Configuration Updated"
-  
-          # SETCONFIG 'CONFIG KSU=<Value>'
-          # Sets an Option in Default Configuration :
-          #   - if Key Exists as 'CONFIG KSU...' or 'CONFIG KSU is Not Set', that Line is Replaced
-          #   - Otherwise Entry is Appended to End of File
-          # Matching on Key (with Equals Sign) Prevents CONFIG KSU From
-          # Accidentally Matching a Longer Option such as CONFIG KSU
-          SETCONFIG() {
-            local value="$1"
-            local key="${value%%=*}"
-            if grep -qF "${key}=" "$DEFCONFIG" ||
-               grep -qF "# ${key} is not set" "$DEFCONFIG"; then
-              # Value is Passed via Environment so AWK Doesn't Mis-Interpret Special Characters
-              VALUE="$value" awk -v key="$key" '
-                $0 == "# " key " is not set" || index($0, key "=") == 1 {
-                  print ENVIRON["VALUE"]
-                  next
-                }
+          echo "└─ [Info] 📌 Linux Security Configuration Updated"
 
-                { print }
-              ' "$DEFCONFIG" > "${DEFCONFIG}.tmp" &&
-                mv "${DEFCONFIG}.tmp" "$DEFCONFIG" ||
-                rm -f "${DEFCONFIG}.tmp"   # Clean up the temp file if awk or mv failed
-            else
-              printf '%s\n' "$value" >> "$DEFCONFIG"
-            fi
-          }
-
-          # Linux Security Module (LSM) Baseband Guard Configuration
-          # Enable Baseband Guard When Requested Through Build Input
-          # Preserve Existing Configuration When Baseband Guard is Not Selected
-          if [[ "$LSMBBG" == "true" ]]; then
-            SETCONFIG "CONFIG_BBG=y"
-            # Keep Boot and Recovery Writable so Kernels and Custom Recovery (AERA or OrangeFox) can be Flashed From Android
-            SETCONFIG "CONFIG_BBG_BLOCK_BOOT=n"
-            SETCONFIG "CONFIG_BBG_BLOCK_RECOVERY=n"
-            echo "└─ [Info] 🎉 Linux Security Module Baseband Guard Configuration Applied"
-          else
-            echo "└─ [Info] ☘️ Linux Security Module Baseband Guard Disabled, Skipping..."
-          fi
-    
           # Detect Baseband Guard Source Directory
           BBGPATHDIR=""
           if [[ -d "$SOURCEDIR/Baseband-guard" ]]; then
@@ -2430,93 +2276,36 @@ jobs:
           fi
 
           # Validate Baseband Guard Source
-          echo "└─ 🔎 Checking Baseband Guard Source..."
+          echo "└─ [Info] 🔎 Checking Baseband Guard Source..."
           if [[ -z "$BBGPATHDIR" || ! -d "$BBGPATHDIR" ]]; then
-            echo "└─ ⚠️ Baseband Guard Directory Not Found"
+            echo "└─ [Warn] ⚠️ Baseband Guard Directory Not Found"
             exit 1
           fi
 
-          echo "└─ 📂 Baseband Guard Directory : $BBGPATHDIR"
+          echo "└─ [Info] 📂 Baseband Guard Directory : $BBGPATHDIR"
 
           if [[ ! -f "$BBGPATHDIR/baseband_guard.c" ]]; then
-            echo "└─ ⚠️ Baseband Guard Source File Not Found"
+            echo "└─ [Warn] ⚠️ Baseband Guard Source File Not Found"
             ls -la "$BBGPATHDIR" || true
             exit 1
           fi
 
           # Validate Security Build Integration
           if ! grep -qF 'baseband-guard/' "$SOURCEDIR/security/Makefile"; then
-            echo "└─ ⚠️ Baseband Guard Makefile Entry Missing"
+            echo "└─ [Warn] ⚠️ Baseband Guard Makefile Entry Missing"
             exit 1
           fi
 
           if ! grep -qF 'security/baseband-guard/Kconfig' "$BBGCONFIGFILE"; then
-            echo "└─ ⚠️ Baseband Guard Kernel Option Entry Missing"
+            echo "└─ [Warn] ⚠️ Baseband Guard Kernel Option Entry Missing"
             exit 1
           fi
 
-          echo "└─ 📌 Baseband Guard Source            : OK"
-          echo "└─ 📌 Linux Security Configuration     : OK"
-          echo "└─ 📌 Security Makefile Integration    : OK"
-          echo "└─ 📌 Security Kconfig Integration     : OK"
-          echo "└─ 🎉 Baseband Guard Fully Integrated"
-
-      - name: 🌐 Enable BetterNetwork Configuration
-        if: ${{ inputs.BETTERNET }}
-        shell: bash
-        run: |
-          # Enable BetterNetwork And Netfilter Options
-          echo "└─ 🌐 Configuring BetterNetwork..."
-          # Append Required Network Configuration Options to Default Configuration
-          cat <<'EOF' >> "$DEFCONFIG"
-          CONFIG_IP_SET=y
-          CONFIG_IP_SET_MAX=65534
-          CONFIG_IP_SET_BITMAP_IP=y
-          CONFIG_IP_SET_BITMAP_IPMAC=y
-          CONFIG_IP_SET_BITMAP_PORT=y
-          CONFIG_IP_SET_HASH_IP=y
-          CONFIG_IP_SET_HASH_IPMARK=y
-          CONFIG_IP_SET_HASH_IPPORT=y
-          CONFIG_IP_SET_HASH_IPPORTIP=y
-          CONFIG_IP_SET_HASH_IPPORTNET=y
-          CONFIG_IP_SET_HASH_IPMAC=y
-          CONFIG_IP_SET_HASH_MAC=y
-          CONFIG_IP_SET_HASH_NETPORTNET=y
-          CONFIG_IP_SET_HASH_NET=y
-          CONFIG_IP_SET_HASH_NETNET=y
-          CONFIG_IP_SET_HASH_NETPORT=y
-          CONFIG_IP_SET_HASH_NETIFACE=y
-          CONFIG_IP_SET_LIST_SET=y
-          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
-          CONFIG_NETFILTER_XT_SET=y
-          CONFIG_NETFILTER_XT_TARGET_LOG=y
-          CONFIG_NETFILTER_XT_MATCH_RECENT=y
-          CONFIG_IP6_NF_NAT=y
-          CONFIG_IP6_NF_TARGET_MASQUERADE=y
-          EOF
-
-          # Confirm BetterNetwork Options Were Added
-          echo "└─ 📌 BetterNetwork Configuration Enabled"
-          echo "└─ 📌 IP Set, Netfilter, And IPv6 NAT Options Added"
-
-      - name: 🌐 TCP Congestion Control
-        if: ${{ inputs.BBR }}
-        shell: bash
-        run: |
-          # Enable Advanced TCP Congestion Control Algorithms
-          echo "└─ 🌐 Configuring TCP Congestion Control..."
-          # Append TCP Congestion Control Options to Default Configuration
-          cat <<'EOF' >> "$DEFCONFIG"
-          CONFIG_TCP_CONG_ADVANCED=y
-          CONFIG_TCP_CONG_BBR=y
-          CONFIG_TCP_CONG_CUBIC=y
-          CONFIG_TCP_CONG_BIC=y
-          CONFIG_TCP_CONG_WESTWOOD=y
-          CONFIG_TCP_CONG_HTCP=y
-          EOF
- 
-          # Confirm TCP Congestion Control Configuration
-          echo "└─ 📌 TCP Congestion Control Options Added"
+          echo "└─ [Info] 📌 Baseband Guard Source         : OK"
+          echo "└─ [Info] 📌 Linux Security Configuration  : OK"
+          echo "└─ [Info] 📌 Security Makefile Integration : OK"
+          echo "└─ [Info] 📌 Security Kconfig Integration  : OK"
+          echo "└─ [Result] 🎉 Baseband Guard Fully Integrated"
 
       - name: 🧩 DroidSpaces / Synchronization Primitives
         shell: bash
@@ -2531,7 +2320,7 @@ jobs:
             apply() {
               local patchfile="$1"
               if patch -R -d "$SOURCEDIR" -p1 --dry-run < "$patchfile" >/dev/null 2>&1; then
-                echo "└─ 🎉 Already Applied             : $(basename "$patchfile")"
+                echo "└─ [Info] 🎉 Already Applied : $(basename "$patchfile")"
                 return
               fi
 
@@ -2539,10 +2328,10 @@ jobs:
               if patch -d "$SOURCEDIR" -p1 --dry-run < "$patchfile" >/dev/null 2>&1; then
                 # Apply Patch and Report Success
                 patch -d "$SOURCEDIR" -p1 --forward < "$patchfile"
-                echo "└─ 📌 Applied                     : $(basename "$patchfile")"
+                echo "└─ [Info] 📌 Applied : $(basename "$patchfile")"
               else
                 # Abort if Patch Cannot Be Applied
-                echo "└─ ⚠️ Failed Applying             : $(basename "$patchfile")"
+                echo "└─ [Warn] ⚠️ Failed Applying : $(basename "$patchfile")"
                 exit 1
               fi
             }
@@ -2551,102 +2340,86 @@ jobs:
             SCHEDFILE="${SOURCEDIR}/include/linux/sched.h"
             USERFILE="${SOURCEDIR}/include/linux/sched/user.h"
             if [[ ! -f "$SCHEDFILE" ]]; then
-              echo "└─ ⚠️ Missing Scheduler Header File : $SCHEDFILE"
+              echo "└─ [Warn] ⚠️ Missing Scheduler Header File : $SCHEDFILE"
               exit 1
             fi
 
             # Comment Out Existing SYSVSEM and SYSVSHM Fields to Prevent Duplicate Definitions
-            echo "└─ ⚙️ Disabling Original SYSVIPC Struct Fields to Prevent Duplicate Definitions..."
+            echo "└─ [Info] ⚙️ Disabling Original SYSVIPC Struct Fields to Prevent Duplicate Definitions..."
             sed -i 's/^\(\t\)struct sysv_sem\b.*sysvsem;/\1\/\/ struct sysv_sem\t\t\tsysvsem;/' "$SCHEDFILE"
             sed -i 's/^\(\t\)struct sysv_shm\b.*sysvshm;/\1\/\/ struct sysv_shm\t\t\tsysvshm;/' "$SCHEDFILE"
-     
+
             # Detect Scheduler and Kernel ABI Layout Before Injecting SYSVIPC Fields
             if grep -q "sched_dl_entity.*\*dl_server" "$SCHEDFILE"; then
-              echo "└─ ♻️ Detected DL Server Pointer — ☘️ Using Packed Union Strategy"
+              echo "└─ [Info] ♻️ Detected DL Server Pointer, Using Packed Union Strategy"
               sed -i 's|\tstruct sched_entity\t\tse;|#ifdef CONFIG_SYSVIPC\n\tunion {\n\t\tchar __kabi_ignored_0;\n\t\tstruct sysv_sem\t\t\tsysvsem;\n\t}__attribute__((packed));\n\tunion {\n\t\tchar __kabi_ignored_1;\n\t\tstruct sysv_shm\t\t\tsysvshm;\n\t}__attribute__((packed));\n#endif\n\n\tstruct sched_entity\t\tse;|' "$SCHEDFILE"
             elif grep -q "ANDROID_KABI_USE(1," "$SCHEDFILE"; then
-              echo "└─ ♻️ Detected Kernel ABI USE(1) — ☘️ Using Slots 6, 7 and 8"
+              echo "└─ [Info] ♻️ Detected Kernel ABI USE(1), Using Slots 6, 7 and 8"
               sed -i -e '/ANDROID_KABI_RESERVE(6);/{N;N;s|\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(6, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);\n#endif|;}' "$SCHEDFILE"
             elif grep -q "ANDROID_KABI_RESERVE(1);" "$SCHEDFILE"; then
-              echo "└─ ♻️ Detected Legacy Kernel ABI — ☘️ Using Slots 1, 2 and 3"
+              echo "└─ [Info] ♻️ Detected Legacy Kernel ABI, Using Slots 1, 2 and 3"
               sed -i -e '/ANDROID_KABI_RESERVE(1);/{N;N;N;N;N;N;N;s|\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(1, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(2); ANDROID_KABI_RESERVE(3), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(1);\n\tANDROID_KABI_RESERVE(2);\n\tANDROID_KABI_RESERVE(3);\n#endif\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);\n\tANDROID_KABI_RESERVE(7);\n\tANDROID_KABI_RESERVE(8);|;}' "$SCHEDFILE"
             elif grep -q "ANDROID_KABI_RESERVE(3);" "$SCHEDFILE"; then
-              echo "└─ ♻️ Fallback Kernel ABI Detected — ☘️ Using Slots 3, 4 and 5"
+              echo "└─ [Info] ♻️ Fallback Kernel ABI Detected, Using Slots 3, 4 and 5"
               sed -i -e '/ANDROID_KABI_RESERVE(3);/{N;N;N;s|\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n\tANDROID_KABI_RESERVE(6);|#ifdef CONFIG_SYSVIPC\n\tANDROID_KABI_USE(3, struct sysv_sem sysvsem);\n\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(4); ANDROID_KABI_RESERVE(5), struct sysv_shm sysvshm);\n#else\n\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n\tANDROID_KABI_RESERVE(5);\n#endif\n\tANDROID_KABI_RESERVE(6);|;}' "$SCHEDFILE"
             else
-              echo "└─ ⚠️ Unable to Determine Compatible Kernel ABI Layout — Aborting..."
+              echo "└─ [Warn] ⚠️ Unable to Determine Compatible Kernel ABI Layout, Aborting..."
               exit 9
             fi
 
             # Verify SYSVSEM, SYSVSHM and SYSVIPC Fields were Injected Successfully
-            echo "└─ 🔎 Verifying Injection..."
-    
+            echo "└─ [Info] 🔎 Verifying Injection..."
+
             # Verify SYSVSEM Field Was Injected Successfully
             grep -q "struct sysv_sem" "$SCHEDFILE" || {
-              echo "└─ ⚠️ Missing SYSVSEM Injection"
+              echo "└─ [Warn] ⚠️ Missing SYSVSEM Injection"
               exit 1
             }
 
             # Verify SYSVSHM Field was Injected Successfully
             grep -q "struct sysv_shm" "$SCHEDFILE" || {
-              echo "└─ ⚠️ Missing SYSVSHM Injection"
+              echo "└─ [Warn] ⚠️ Missing SYSVSHM Injection"
               exit 1
             }
 
             # Verify CONFIG SYSVIPC Guard Exists
             grep -q "CONFIG_SYSVIPC" "$SCHEDFILE" || {
-              echo "└─ ⚠️ Missing SYSVIPC Configuration Guard"
+              echo "└─ [Warn] ⚠️ Missing SYSVIPC Configuration Guard"
               exit 1
             }
-            
-            echo "└─ 📌 Injection Verification Passed"
-     
-            # Configure Kernel System and Network Options
-            {
-              echo "CONFIG_SYSVIPC=y"
-              echo "CONFIG_DEVTMPFS=y"
-              echo "CONFIG_PID_NS=y"
-              echo "CONFIG_IPC_NS=y"
-              echo "CONFIG_USER_NS=y"
-              echo "CONFIG_NAMESPACES=y"
-              echo "CONFIG_POSIX_MQUEUE=y"
-              echo "CONFIG_TMPFS_POSIX_ACL=y"
-              echo "CONFIG_TMPFS_XATTR=y"
-              echo "CONFIG_NETFILTER_XT_TARGET_REJECT=y"
-              echo "CONFIG_NETFILTER_XT_TARGET_LOG=y"
-              echo "CONFIG_NETFILTER_XT_MATCH_RECENT=y"
-            } >> "$DEFCONFIG"
-  
+
+            echo "└─ [Info] 📌 Injection Verification Passed"
+
             # Restore MIDAS Fix
-            echo "└─ 🔧 Applying Ghost Task Fix Patch For BSP Midas..."
+            echo "└─ [Info] 🔧 Applying Ghost Task Fix Patch For BSP Midas..."
             apply "${PATCHDIR}/001-Ghost-Task-Midas.patch"
-            echo "🎉 DroidSpaces SYSVIPC Injection Completed Successfully"
+            echo "└─ [Result] 🎉 DroidSpaces SYSVIPC Injection Completed Successfully"
           else
-            echo "└─ ⏭️ DroidSpaces Disabled — Skipping Integration"
+            echo "└─ [Info] ⏭️ DroidSpaces Disabled, Skipping Integration"
           fi
 
           # NT Synchronization Primitives
           if [[ "$NTSYNC" == "true" ]]; then
-            echo "└─ 🧠 NT Synchronization Primitives Enabled via DroidSpaces"
-   
+            echo "└─ [Info] 🧠 NT Synchronization Primitives Enabled via DroidSpaces"
+
             # Validate Required Variables Early
             if [[ -z "${KERNELMODULE:-}" ]]; then
-              echo "└─ ⚠️ Kernel Base Version is Not Set, Aborting..."
+              echo "└─ [Warn] ⚠️ Kernel Base Version is Not Set, Aborting..."
               exit 1
             fi
 
-            echo "└─ 🔄 Target Kernel Module Version : $KERNELMODULE"
-            echo "└─ 🛠️ Applying NT Synchronization Primitives Patches..."
-    
+            echo "└─ [Info] 🔄 Target Kernel Module Version : $KERNELMODULE"
+            echo "└─ [Info] 🛠️ Applying NT Synchronization Primitives Patches..."
+
             # Define NT Synchronization Primitives Paths
             NTSYNCDIR="${WORKDIR}/WildKernels/common/ntsync"
             NTSYNCCOMPATPATCH="ntsync_compat_${KERNELMODULE}.patch"
             NTSYNCBASEPATCH="ntsync_base.patch"
-            echo "└─ 📂 Patch Directory              : $NTSYNCDIR"
-  
+            echo "└─ [Info] 📂 Patch Directory : $NTSYNCDIR"
+
             # Ensure Patch Repository Exists
             if [[ ! -d "$NTSYNCDIR" ]]; then
-              echo "└─ 📥 NT Synchronization Primitives Patch Directory Missing, Cloning Repository..."
+              echo "└─ [Info] 📥 NT Synchronization Primitives Patch Directory Missing, Cloning Repository..."
               rm -rf "${WORKDIR}/WildKernels"
               git clone --depth=1 \
                 https://github.com/WildKernels/kernel_patches.git \
@@ -2655,39 +2428,39 @@ jobs:
 
             # Verify NT Synchronization Primitives Patch Directory
             if [[ ! -d "$NTSYNCDIR" ]]; then
-              echo "└─ ⚠️ Failed to Locate NT Synchronization Primitives Patch Directory After Clone..."
+              echo "└─ [Warn] ⚠️ Failed to Locate NT Synchronization Primitives Patch Directory After Clone"
               exit 1
             fi
 
-            echo "└─ 📄 Available NT Synchronization Primitives Patches :"
+            echo "└─ [Info] 📄 Available NT Synchronization Primitives Patches :"
             ls -la "$NTSYNCDIR"
-   
+
             # Function : Apply NT Synchronization Primitives Patch
             applyntsyncpatch() {
               local ntsyncpatchfile="$1"
               local ntsynctemppatch="${SOURCEDIR}/${ntsyncpatchfile}"
-    
+
               # Skip Missing NT Synchronization Primitives Patch
               if [[ ! -f "$NTSYNCDIR/$ntsyncpatchfile" ]]; then
-                echo "└─ ⚠️ Missing Patch             : $ntsyncpatchfile"
+                echo "└─ [Warn] ⚠️ Missing Patch : $ntsyncpatchfile"
                 return 0
               fi
 
               # Copy NT Synchronization Primitives Patch to Kernel Source
               cp "$NTSYNCDIR/$ntsyncpatchfile" "$ntsynctemppatch"
-              echo "└─ ➡️ Applying $ntsyncpatchfile"
-     
+              echo "└─ [Info] ➡️ Applying $ntsyncpatchfile"
+
               # Apply NT Synchronization Primitives Patch Forward
               patchstatus=0
               patch -d "$SOURCEDIR" -p1 --forward < "$ntsynctemppatch" || patchstatus=$?
 
               # Remove Temporary NT Synchronization Primitives Patch Copy
               rm -f "$ntsynctemppatch"
-              echo "└─ 🧹 Cleaned                    : $ntsyncpatchfile"
-     
+              echo "└─ [Info] 🧹 Cleaned : $ntsyncpatchfile"
+
               # Validate NT Synchronization Primitives Patch Result
               if [[ "$patchstatus" -ne 0 ]]; then
-                echo "└─ ⚠️ Patch Failed             : $ntsyncpatchfile"
+                echo "└─ [Warn] ⚠️ Patch Failed : $ntsyncpatchfile"
                 return "$patchstatus"
               fi
             }
@@ -2695,19 +2468,15 @@ jobs:
             # Apply NT Synchronization Primitives Patches
             applyntsyncpatch "$NTSYNCCOMPATPATCH"
             applyntsyncpatch "$NTSYNCBASEPATCH"
-            echo "└─ ☘️ NT Synchronization Primitives Patch Process Completed Successfully"
-   
+            echo "└─ [Result] 🎉 NT Synchronization Primitives Patch Process Completed Successfully"
+
             # Load Reject Checker and Run Rejection Check
             source "$REJECTCHECKER"
             checkrejects "$SOURCEDIR"
-    
-            # Configure NT Synchronization Primitives Kernel Configuration Options
-            {
-              echo "CONFIG_NTSYNC=y"
-            } >> "$DEFCONFIG"
-            echo "└─ 🎉 NT Synchronization Primitives Done!"
+
+            echo "└─ [Result] 🎉 NT Synchronization Primitives Done"
           else
-            echo "└─ ⏭️ NT Synchronization Primitives Disabled — Skipping Integration"
+            echo "└─ [Info] ⏭️ NT Synchronization Primitives Disabled, Skipping Integration"
           fi
 
       - name: ⚙️ ReKernel Integration
@@ -2715,71 +2484,92 @@ jobs:
         shell: bash
         run: |
           # Initialize ReKernel Built-in Integration
-          echo "└─ 🔧 ReKernel Built-in Integration"
-      
+          echo "└─ [Info] 🔧 ReKernel Built-in Integration"
+
           # Validate Kernel Source Directory
-          echo "└─ 🔍 Validating Kernel Source..."
+          echo "└─ [Info] 🔍 Validating Kernel Source..."
           test -f "$SOURCEDIR/Makefile" || {
-            echo "└─ ⚠️ Kernel Source Directory Not Found"
+            echo "└─ [Warn] ⚠️ Kernel Source Directory Not Found"
             exit 1
           }
-          
+
           # Define ReKernel Patch Path
-          echo "└─ 🔍 Validating ReKernel Patch..."
+          echo "└─ [Info] 🔍 Validating ReKernel Patch..."
           REKERNELPATCH="$PATCHDIR/AOSP/Misc/ReKernel-AOSP.patch"
-   
+
           # Ensure ReKernel Patch Exists
           if [[ ! -f "$REKERNELPATCH" ]]; then
-            echo "└─ ⚠️ ReKernel Patch Not Found : $REKERNELPATCH"
+            echo "└─ [Warn] ⚠️ ReKernel Patch Not Found : $REKERNELPATCH"
             exit 1
           fi
 
           # Display Kernel Source and Patch Paths
-          echo "└─ 📂 Kernel Source : $SOURCEDIR"
-          echo "└─ 📄 Patch File    : $REKERNELPATCH"
-   
+          echo "└─ [Info] 📂 Kernel Source : $SOURCEDIR"
+          echo "└─ [Info] 📄 Patch File    : $REKERNELPATCH"
+
           # Detect Whether ReKernel Patch is Already Applied
-          echo "└─ 🔎 Checking Patch Status..."
+          echo "└─ [Info] 🔎 Checking Patch Status..."
           if patch --dry-run -R -p1 -d "$SOURCEDIR" < "$REKERNELPATCH" >/dev/null 2>&1; then
-            echo "└─ 📌 ReKernel Patch Already Applied"
+            echo "└─ [Info] 📌 ReKernel Patch Already Applied"
           else
             # Apply ReKernel Patch
-            echo "└─ 🩹 Applying ReKernel AOSP Patch..."
+            echo "└─ [Info] 🩹 Applying ReKernel AOSP Patch..."
             patch --batch --forward -F3 -p1 -d "$SOURCEDIR" < "$REKERNELPATCH" || {
-              echo "└─ ⚠️ Failed to Apply ReKernel Patch"
+              echo "└─ [Warn] ⚠️ Failed to Apply ReKernel Patch"
               exit 1
             }
           fi
 
-          # Validate and Enable ReKernel Kernel Configuration
-          echo "└─ 🔍 Validating ReKernel Configuration..."
-          if ! grep -qF 'CONFIG_REKERNEL' "$DEFCONFIG"; then
-            # Add ReKernel Configuration When No Entry Exists
-            echo "└─ ⚙️ Enabling ReKernel..."
-            echo 'CONFIG_REKERNEL=y' >> "$DEFCONFIG"
-          elif ! grep -qE '^CONFIG_REKERNEL=y$' "$DEFCONFIG"; then
-            # Remove Existing ReKernel Setting Before Enabling
-            sed -i '/^# CONFIG_REKERNEL is not set$/d' "$DEFCONFIG"
-            sed -i '/^CONFIG_REKERNEL=/d' "$DEFCONFIG"
-            echo 'CONFIG_REKERNEL=y' >> "$DEFCONFIG"
-          fi
-
-          echo "└─ 🎉 ReKernel Integration Completed"
+          echo "└─ [Result] 🎉 ReKernel Integration Completed"
 
       - name: 💽 ADIOS I/O Scheduler
-        # Uses the Same Composite Action as the Main Workflow
+        # Patch Only, the Kernel Configuration Step Writes the Option Based on the Reported State
         id: adios
         uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/ADIOS
         with:
           ADIOS: ${{ vars.AOSPADIOS || 'true' }}
 
-      - name: ⚙️ Enable ADIOS Configuration
+      - name: 🧠 BORE Scheduler Integration
+        uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/BORE-Scheduler
+        with:
+          BORE: ${{ vars.AOSPBORE || 'true' }}
+          # Enabled by Default so BORE is Active at Boot (Set AOSPDEFAULTBORE to Disabled to Turn Off)
+          DEFAULTBORE: ${{ vars.AOSPDEFAULTBORE || 'Enabled' }}
+
+      - name: ⚙️ Kernel Configuration
+        # Single Owner of Every Defconfig Write in This Workflow
         shell: bash
         env:
+          # Values Passed in From Workflow Inputs and Earlier Steps
+          DEVICE: ${{ inputs.DEVICE }}
+          ROOTENGINE: ${{ inputs.ROOTENGINE }}
+          SUSFS: ${{ steps.validate.outputs.susfs }}        # '-1' = Off, Empty = Latest, Anything Else = Revision
+          NOMOUNT: ${{ inputs.NOMOUNT }}
+          BBG: ${{ inputs.BBG }}
+          BETTERNET: ${{ inputs.BETTERNET }}
+          BBR: ${{ inputs.BBR }}
+          DROIDSPACES: ${{ inputs.DROIDSPACES }}
+          NTSYNC: ${{ inputs.NTSYNC }}
+          REKERNEL: ${{ inputs.REKERNEL }}
           ADIOS: ${{ steps.adios.outputs.adios }}
         run: |
+          # Enable Strict Bash Error Handling
+          set -Eeuo pipefail
+
           # Kconfig Checks Below Use Paths Relative to the Kernel Source
           cd "$SOURCEDIR"
+
+          # Verify Default Configuration Exists
+          [[ -f "$DEFCONFIG" ]] || {
+            echo "└─ [Warn] ⚠️ Default Configuration Not Found : $DEFCONFIG"
+            exit 1
+          }
+
+          # Derived Variables
+          MAKEFILE="$SOURCEDIR/Makefile"
+
+          # Collects Option Names That Must Appear Disabled in Embedded Kernel Configuration
+          declare -a HIDECONFIGS=()
 
           # SETCONFIG 'CONFIG KSU=<Value>'
           # Sets an Option in Default Configuration :
@@ -2808,11 +2598,126 @@ jobs:
             fi
           }
 
-          # ADIOS I/O Scheduler Configuration
-          # Enable ADIOS Only When the ADIOS Action Reported its Patch as Present
-          # (Applied or AlreadyApplied, Disabled and Unsupported Kernels Never Reach the Configuration)
-          # Make ADIOS the Default I/O Scheduler Only When the Patch Provides that Option
-          # Preserve Existing Configuration When ADIOS is Not Applied
+          # HIDECONFIG 'CONFIG KSU=<Value>'
+          # Same as SETCONFIG, but also Records Option so FAKECONFIG can Make it
+          # Appear as 'Not Set' in Configuration Embedded in Kernel Configuration
+          # Option is Still Really Enabled in the Build
+          HIDECONFIG() {
+            local value="$1"
+            local key="${value%%=*}"
+            SETCONFIG "$value"
+            HIDECONFIGS+=("$key")
+          }
+
+          # FAKECONFIG
+          # Runs on Script Exit (See Trap Below) if Any Options were Hidden, it :
+          #   1. Appends a Rule to the Kernel Makefile (only Once) that Rewrites
+          #      'CONFIG KSU...' to '# CONFIG KSU is Not Set' When Generating Configuration Data
+          #   2. Exports CONFIG FAKE DISABLE (Space-Separated List) to Later Workflow Steps
+          FAKECONFIG() {
+            # Nothing was Hidden, so Leave Makefile Untouched
+            [[ ${#HIDECONFIGS[@]} -eq 0 ]] && return 0
+            local marker="# --- Fake Config Injector ---"
+            # Marker Makes this Idempotent Across Repeated Runs
+            if ! grep -qF "$marker" "$MAKEFILE"; then
+              {
+                printf '\n%s\n' "$marker"
+                printf 'ifneq ($(strip $(CONFIG_FAKE_DISABLE)),)\n'
+                printf '$(obj)/config_data: $(KCONFIG_CONFIG) FORCE\n'
+                printf '\t$(Q)sed $(foreach opt,$(CONFIG_FAKE_DISABLE),-e '"'"'s|^$(opt)=.*|# $(opt) is not set|'"'"') $(KCONFIG_CONFIG) > $@\n'
+                printf 'endif\n'
+              } >> "$MAKEFILE"
+            fi
+
+            CONFIG_FAKE_DISABLE="${HIDECONFIGS[*]}"
+            export CONFIG_FAKE_DISABLE
+
+            # Persist For Subsequent GitHub Actions Steps
+            echo "CONFIG_FAKE_DISABLE=$CONFIG_FAKE_DISABLE" >> "$GITHUB_ENV"
+          }
+
+          # Run FAKECONFIG on Any Exit, Including Failures, so State Stays Consistent
+          trap 'FAKECONFIG' EXIT
+
+          # Kernel Local Version
+          # LOCALVERSION Was Computed by the Kernel Build Metadata Step
+          echo "└─ [Info] 🔧 Applying Kernel Local Version : $LOCALVERSION"
+          SETCONFIG "CONFIG_LOCALVERSION=\"${LOCALVERSION}\""
+          sed -i '/^CONFIG_LOCALVERSION_AUTO=/d' "$DEFCONFIG"
+          grep -qxF '# CONFIG_LOCALVERSION_AUTO is not set' "$DEFCONFIG" ||
+            echo '# CONFIG_LOCALVERSION_AUTO is not set' >> "$DEFCONFIG"
+
+          # Root Engine
+          # Enable KernelSU Configuration For All Supported Root Engine Sources
+          SETCONFIG "CONFIG_KSU=y"
+
+          # BakaSU Multi-Manager and Toolkit Support
+          if [[ "$ROOTENGINE" == "BakaSU" ]]; then
+            SETCONFIG "CONFIG_KSU_MULTI_MANAGER_SUPPORT=y"
+            SETCONFIG "CONFIG_KSU_TOOLKIT_SUPPORT=y"
+            echo "└─ [Info] 🎉 Multi-Manager Support Enabled For $ROOTENGINE"
+          else
+            echo "└─ [Info] ☘️ Multi-Manager Support Not Enabled For $ROOTENGINE"
+          fi
+
+          # KernelSU-Next Disables Kprobes Hook to Use the Supported Hooking Mechanism
+          if [[ "$ROOTENGINE" == "KernelSU-Next" ]]; then
+            SETCONFIG "CONFIG_KSU_KPROBES_HOOK=n"
+            echo "└─ [Info] ☘️ Kprobes Hook Disabled For $ROOTENGINE"
+          fi
+
+          # SukiSU-Nova Does Not Support KernelPatch-Module (KPM)
+          if [[ "$ROOTENGINE" == "SukiSU-Nova" ]]; then
+            SETCONFIG "CONFIG_KPM=n"
+            echo "└─ [Info] ☘️ KernelPatch-Module Disabled, Not Supported"
+          fi
+
+          # SuSFS Core Configuration
+          # SUSFS is Treated as 'Off' When it is '-1' (Normalized by the Validate Step)
+          if [[ ! "$SUSFS" =~ ^-[0-9]+$ && "$SUSFS" != "0" ]]; then
+            SETCONFIG "CONFIG_KSU_SUSFS=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_SUS_PATH=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_TRY_UMOUNT=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_SUS_MAP=y"
+            SETCONFIG "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+            echo "└─ [Info] 🎉 SuSFS Core Configurations Enabled"
+          else
+            SETCONFIG "CONFIG_KSU_SUSFS=n"
+            echo "└─ [Info] ☘️ SuSFS Core Configurations Disabled"
+          fi
+
+          # NoMount Kernel Support (Stable and Dev Share the Same Kernel Option)
+          if [[ "$NOMOUNT" == "NoMount" || "$NOMOUNT" == "NoMount-Dev" ]]; then
+            SETCONFIG "CONFIG_NOMOUNT=y"
+            echo "└─ [Info] 🎉 NoMount Kernel Configuration Enabled"
+          else
+            echo "└─ [Info] ☘️ NoMount Kernel Configuration Disabled, Skipping"
+          fi
+
+          # Linux Security Module Baseband Guard
+          # Keep Boot and Recovery Writable so Kernels and Custom Recovery Can be Flashed From Android
+          if [[ "$BBG" == "true" ]]; then
+            SETCONFIG "CONFIG_BBG=y"
+            SETCONFIG "CONFIG_BBG_BLOCK_BOOT=n"
+            SETCONFIG "CONFIG_BBG_BLOCK_RECOVERY=n"
+            echo "└─ [Info] 🎉 Linux Security Module Baseband Guard Configuration Applied"
+          else
+            echo "└─ [Info] ☘️ Linux Security Module Baseband Guard Disabled, Skipping"
+          fi
+
+          # ADIOS I/O Scheduler
+          # Enable Only When the ADIOS Action Reported its Patch as Present
           if [[ "$ADIOS" == "Applied" || "$ADIOS" == "AlreadyApplied" ]]; then
             echo "└─ [Info] 🚀 Enabling ADIOS I/O Scheduler..."
             if [[ -f block/Kconfig.iosched ]] && grep -q 'MQ_IOSCHED_ADIOS' block/Kconfig.iosched; then
@@ -2821,24 +2726,155 @@ jobs:
                 SETCONFIG "CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y"
                 echo "└─ [Info] 🎉 ADIOS I/O Scheduler Enabled as Default"
               else
-                echo "::warning::Patch Has No MQ IOSCHED DEFAULT ADIOS Option, ADIOS is Available but Not Default"
+                echo "└─ [Warn] ⚠️ Patch Has No MQ IOSCHED DEFAULT ADIOS Option, ADIOS is Available but Not Default"
                 echo "└─ [Info] 🎉 ADIOS I/O Scheduler Enabled"
               fi
-
             else
-              echo "::error::ADIOS Reported as Applied but MQ_IOSCHED_ADIOS Not Found in block/Kconfig.iosched"
+              echo "└─ [Warn] ⚠️ ADIOS Reported as Applied but MQ_IOSCHED_ADIOS Not Found in block/Kconfig.iosched"
               exit 1
             fi
-
           else
-            echo "└─ [Info] ☘️ ADIOS I/O Scheduler Not Applied, Skipping..."
+            echo "└─ [Info] ☘️ ADIOS I/O Scheduler Not Applied, Skipping"
           fi
 
-      - name: 🧠 BORE Scheduler Integration
+          # TMPFS Extended Attributes and POSIX ACLs (Needed by Mountify-Style Modules, Always Applied)
+          echo "└─ [Info] 🚀 Applying TMPFS Configuration..."
+          SETCONFIG "CONFIG_TMPFS_XATTR=y"
+          SETCONFIG "CONFIG_TMPFS_POSIX_ACL=y"
+          echo "└─ [Result] 🎉 TMPFS Configuration Applied"
+
+          # TCP Congestion Control (BBR)
+          if [[ "$BBR" == "true" ]]; then
+            echo "└─ [Info] 🚀 Configuring TCP Congestion Control..."
+            SETCONFIG "CONFIG_TCP_CONG_CUBIC=y"
+            SETCONFIG "CONFIG_TCP_CONG_BIC=y"
+            SETCONFIG "CONFIG_TCP_CONG_WESTWOOD=y"
+            SETCONFIG "CONFIG_TCP_CONG_HTCP=y"
+            # TCP CONG ADVANCED is Hidden so the Embedded Configuration doesn't Reveal it
+            HIDECONFIG "CONFIG_TCP_CONG_ADVANCED=y"
+            SETCONFIG "CONFIG_TCP_CONG_BBR=y"
+            echo "└─ [Result] 🎉 BBRv1 Enabled"
+          else
+            echo "└─ [Info] ☘️ TCP Congestion Control Not Requested, Skipping"
+          fi
+
+          # BetterNetwork (Netfilter, IP Set and IPv6 NAT)
+          if [[ "$BETTERNET" == "true" ]]; then
+            echo "└─ [Info] 🌐 Configuring BetterNetwork..."
+            SETCONFIG "CONFIG_IP_SET=y"
+            SETCONFIG "CONFIG_IP_SET_MAX=65534"
+            SETCONFIG "CONFIG_IP_SET_BITMAP_IP=y"
+            SETCONFIG "CONFIG_IP_SET_BITMAP_IPMAC=y"
+            SETCONFIG "CONFIG_IP_SET_BITMAP_PORT=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_IP=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_IPMARK=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_IPPORT=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_IPPORTIP=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_IPPORTNET=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_IPMAC=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_MAC=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_NETPORTNET=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_NET=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_NETNET=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_NETPORT=y"
+            SETCONFIG "CONFIG_IP_SET_HASH_NETIFACE=y"
+            SETCONFIG "CONFIG_IP_SET_LIST_SET=y"
+            SETCONFIG "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y"
+            SETCONFIG "CONFIG_NETFILTER_XT_SET=y"
+            SETCONFIG "CONFIG_NETFILTER_XT_TARGET_LOG=y"
+            SETCONFIG "CONFIG_NETFILTER_XT_MATCH_RECENT=y"
+            # IPv6 NAT is Hidden From the Embedded Default Configuration
+            HIDECONFIG "CONFIG_IP6_NF_NAT=y"
+            SETCONFIG "CONFIG_IP6_NF_TARGET_MASQUERADE=y"
+            echo "└─ [Result] 🎉 BetterNetwork Configuration Applied"
+          else
+            echo "└─ [Info] ☘️ BetterNetwork Disabled, Skipping"
+          fi
+
+          # DroidSpaces Container Support
+          if [[ "$DROIDSPACES" == "true" ]]; then
+            echo "└─ [Info] 🚀 Applying DroidSpaces Kernel Configuration..."
+            SETCONFIG "CONFIG_SYSVIPC=y"
+            SETCONFIG "CONFIG_MACVLAN=y"
+            SETCONFIG "CONFIG_DEVTMPFS=y"
+            SETCONFIG "CONFIG_PID_NS=y"
+            SETCONFIG "CONFIG_IPC_NS=y"
+            SETCONFIG "CONFIG_USER_NS=y"
+            SETCONFIG "CONFIG_NAMESPACES=y"
+            SETCONFIG "CONFIG_POSIX_MQUEUE=y"
+            SETCONFIG "CONFIG_NETFILTER_XT_TARGET_REJECT=y"
+            SETCONFIG "CONFIG_NETFILTER_XT_TARGET_LOG=y"
+            SETCONFIG "CONFIG_NETFILTER_XT_MATCH_RECENT=y"
+            echo "└─ [Result] 🎉 DroidSpaces Kernel Configuration Applied"
+          else
+            echo "└─ [Info] ☘️ DroidSpaces Disabled, Skipping Configuration"
+          fi
+
+          # NT Synchronization Primitives
+          if [[ "$NTSYNC" == "true" ]]; then
+            SETCONFIG "CONFIG_NTSYNC=y"
+            echo "└─ [Result] 🎉 NT Synchronization Primitives Configuration Applied"
+          else
+            echo "└─ [Info] ☘️ NT Synchronization Primitives Disabled, Skipping"
+          fi
+
+          # ReKernel
+          if [[ "$REKERNEL" == "true" ]]; then
+            SETCONFIG "CONFIG_REKERNEL=y"
+            echo "└─ [Result] 🎉 ReKernel Configuration Applied"
+          else
+            echo "└─ [Info] ☘️ ReKernel Disabled, Skipping"
+          fi
+
+          # Device-Specific OnePlus 11 Sensor Configuration Fix
+          if [[ "$DEVICE" == "1+11" ]]; then
+            sed -i \
+              's/^CONFIG_OPLUS_FEATURE_SENSOR_CFG=y$/# CONFIG_OPLUS_FEATURE_SENSOR_CFG is not set/' \
+              "$DEFCONFIG"
+            echo "└─ [Info] 🚫 OPlus Sensor Configuration Disabled For $DEVICE"
+          fi
+
+          # Verify Local Version Was Written
+          grep -Fxq "CONFIG_LOCALVERSION=\"${LOCALVERSION}\"" "$DEFCONFIG" || {
+            echo "└─ [Warn] ⚠️ Failed to Apply Kernel Local Version"
+            exit 1
+          }
+
+          # Warn on Duplicate Options (Should Never Happen with SETCONFIG)
+          DUPES="$(grep -oE '^CONFIG_[A-Z0-9_]+=' "$DEFCONFIG" | sort | uniq -d || true)"
+          if [[ -n "$DUPES" ]]; then
+            echo "::warning::└─ [Warn] ⚠️ Duplicate Kernel Options Found in Default Configuration"
+            echo "└─ [Warn] ⚠️ $DUPES"
+          fi
+
+          echo "└─ [Result] 🎉 Kernel Configuration Complete"
+
+      - name: 🔍 Verify BORE Scheduler
+        if: ${{ !inputs.DEBUGKERNELBUILD }}
         uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/BORE-Scheduler
         with:
+          MODE: Verify
           BORE: ${{ vars.AOSPBORE || 'true' }}
-          DEFAULTBORE: ${{ vars.AOSPDEFAULTBORE || 'Disabled' }}
+          DEFAULTBORE: ${{ vars.AOSPDEFAULTBORE || 'Enabled' }}
+
+      - name: 🧪 Generate Dummy Kernel Image
+        if: ${{ inputs.DEBUGKERNELBUILD }}
+        shell: bash
+        run: |
+          IMAGE="$OUTDIR/arch/arm64/boot/Image"
+          mkdir -p "$(dirname "$IMAGE")"
+          printf '%s\n' "DEBUG DUMMY IMAGE" > "$IMAGE"
+          SIZE="$(stat -c%s "$IMAGE")"
+          echo "└─ [Info] 🧪 Debug Mode    : Kernel Build Skipped"
+          echo "└─ [Info] 📂 Kernel Output : $OUTDIR"
+          echo "└─ [Info] 📂 Dummy Image   : $IMAGE"
+          echo "└─ [Info] 📦 Image Size    : ${SIZE} Bytes"
+          if [[ "$SIZE" -le 0 ]]; then
+            echo "└─ [Warn] ⚠️ Failed to Create Dummy Image"
+            exit 1
+          fi
+
+          echo "└─ [Result] 🎉 Dummy Image Created Successfully"
 
       - name: 🔨 Compile Kernel
         if: ${{ !inputs.DEBUGKERNELBUILD }}
@@ -2846,22 +2882,22 @@ jobs:
         run: |
           # Configure Build Environment (Named WORKSPACE so it Never Shadows the Exported WORKDIR)
           WORKSPACE="$GITHUB_WORKSPACE"
-   
+
           # Prioritize Ccache and Clang Toolchain Directories
           export PATH="/usr/lib/ccache:$PATH"
           export PATH="$WORKSPACE/clang/bin:$PATH"
-  
+
           # Configure Kernel Architecture
           export ARCH=arm64
-   
+
           # Configure Clang Compiler and Integrated Assembler
           export LLVM=1
           export LLVM_IAS=1
- 
+
           # Configure Kernel Build Identity
           export KBUILD_BUILD_USER="${GITOWNER}"
           export KBUILD_BUILD_HOST="${GITHOST}"
-  
+
           # Configure Cache
           # Enable Detailed Ccache Logging When Debugging Is Requested
           if [[ "${{ inputs.DEBUGBUILDCCACHE }}" == "true" ]]; then
@@ -2876,10 +2912,10 @@ jobs:
           export CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/ccache}"
           export CCACHE_MAXSIZE="2G"
           export CCACHE_IS_KERNEL_COMPILING="true"
-    
+
           # Create Cache Directory First, it Does Not Exist When BUILDCCACHE is Off
           mkdir -p "$CCACHE_DIR"
-    
+
           # Configure Ccache Sloppiness For Faster Kernel Compilation (Written Once, Never Duplicated)
           touch "$CCACHE_DIR/ccache.conf"
           if ! grep -q '^sloppiness' "$CCACHE_DIR/ccache.conf"; then
@@ -2888,27 +2924,25 @@ jobs:
 
           # Validate Kernel Source Directory
           if [[ -z "${SOURCEDIR:-}" || ! -f "$SOURCEDIR/Makefile" ]]; then
-            echo "└─ ⚠️ Kernel Makefile Not Found"
-            echo "└─ 📂 Expected : ${SOURCEDIR:-Unset}/Makefile"
+            echo "└─ [Warn] ⚠️ Kernel Makefile Not Found : ${SOURCEDIR:-Unset}/Makefile"
             exit 1
           fi
 
           # Validate Kernel Output Directory
           if [[ -z "${OUTDIR:-}" ]]; then
-            echo "└─ ⚠️ Kernel Output Directory Not Set"
+            echo "└─ [Warn] ⚠️ Kernel Output Directory Not Set"
             exit 1
           fi
 
           # Validate Fake Time Library Directory
           if [[ -z "${LIBDIR:-}" ]]; then
-            echo "└─ ⚠️ Fake Time Library Directory Not Set"
+            echo "└─ [Warn] ⚠️ Fake Time Library Directory Not Set"
             exit 1
           fi
 
           # Validate GKI Default Configuration
           if [[ -z "${DEFCONFIG:-}" || ! -s "$DEFCONFIG" ]]; then
-            echo "└─ ⚠️ GKI Default Configuration Not Found or Empty"
-            echo "└─ 📂 Expected : ${DEFCONFIG:-Unset}"
+            echo "└─ [Warn] ⚠️ GKI Default Configuration Not Found or Empty : ${DEFCONFIG:-Unset}"
             exit 1
           fi
 
@@ -2917,12 +2951,12 @@ jobs:
           CCWRAPPER="$GITHUB_WORKSPACE/cc-wrapper"
           LDWRAPPER="$GITHUB_WORKSPACE/ld-wrapper"
           TESTWRAPPER="$GITHUB_WORKSPACE/test-wrapper.sh"
-   
+
           # Validate Required Build Tools
-          echo "└─ 🔎 Validating Build Tools..."
+          echo "└─ [Info] 🔎 Validating Build Tools..."
           for TOOL in make clang ld.lld ccache; do
             if ! command -v "$TOOL" >/dev/null 2>&1; then
-              echo "└─ ⚠️ Required Build Tool Not Found : $TOOL"
+              echo "└─ [Warn] ⚠️ Required Build Tool Not Found : $TOOL"
               exit 1
             fi
 
@@ -2932,32 +2966,32 @@ jobs:
           # Pahole is Used For Generating BTF Debug Information
           PAHOLEVERSION="$(pahole --version 2>/dev/null | head -n 1 || true)"
           if [[ -z "$PAHOLEVERSION" ]]; then
-            echo "└─ ⚠️ Pahole : Not Installed"
+            echo "└─ [Warn] ⚠️ Pahole Not Installed"
           else
-            echo "└─ 📌 Pahole : $PAHOLEVERSION"
+            echo "└─ [Info] 📌 Pahole : $PAHOLEVERSION"
           fi
 
           # Display Clang and LLD Versions
-          echo "└─ 📌 Clang  : $(clang --version | head -n 1)"   
-          echo "└─ 📌 LLD    : $(ld.lld --version | head -n 1)"
-   
+          echo "└─ [Info] 📌 Clang : $(clang --version | head -n 1)"
+          echo "└─ [Info] 📌 LLD   : $(ld.lld --version | head -n 1)"
+
           # Validate Fake Time Shared Libraries
           if [[ ! -s "$LIBDIR/libfakestat.so" || ! -s "$LIBDIR/libfaketimeMT.so" ]]; then
-            echo "└─ ⚠️ Fake Time Libraries Not Found"
-            echo "└─ 📂 Library Directory : $LIBDIR"
+            echo "└─ [Warn] ⚠️ Fake Time Libraries Not Found"
+            echo "└─ [Warn] ⚠️ Library Directory : $LIBDIR"
             exit 1
           fi
 
           # Set Executable Permissions For Fake Time Libraries
           chmod 755 "$LIBDIR/libfakestat.so" "$LIBDIR/libfaketimeMT.so"
-  
+
           # Configure Fake Time Environment
           export FAKESTAT="2025-05-25 12:00:00"
           export FAKETIME="@2025-05-25 13:00:00"
-  
+
           # Configure Libraries to Preload During Build Operations
           export PRELOAD_LIBS="$LIBDIR/libfakestat.so:$LIBDIR/libfaketimeMT.so"
-  
+
           # Create Clang Compiler Wrapper
           # Apply Fake Time Environment and Route Compilation Through Cache
           printf '%s\n' \
@@ -2967,7 +3001,7 @@ jobs:
             'export FAKETIME="$FAKETIME"' \
             'exec ccache clang "$@"' \
             > "$CCWRAPPER"
-  
+
           # Create LLD Linker Wrapper
           # Apply Fake Time Environment and Use LLVM Linker
           printf '%s\n' \
@@ -2977,7 +3011,7 @@ jobs:
             'export FAKETIME="$FAKETIME"' \
             'exec ld.lld "$@"' \
             > "$LDWRAPPER"
-  
+
           # Create Fake Time Test Wrapper
           # Verify Environment Variables Before Executing Commands
           printf '%s\n' \
@@ -2988,47 +3022,47 @@ jobs:
             'echo "Wrapper environment check complete."' \
             'exec "$@"' \
             > "$TESTWRAPPER"
-   
+
           # Set Executable Permissions For All Wrappers
           chmod 755 "$CCWRAPPER" "$LDWRAPPER" "$TESTWRAPPER"
-     
+
           # Test Fake Time Environment
-          echo "└─ 🧪 Testing Fake Time Wrappers..."
+          echo "└─ [Info] 🧪 Testing Fake Time Wrappers..."
           "$TESTWRAPPER" date
           "$TESTWRAPPER" stat "$SOURCEDIR/Makefile"
-     
+
           # Verify Fake Time Using Date and Stat
-          echo "└─ 🕒 Build Time: $(LD_PRELOAD="$PRELOAD_LIBS" date)"
+          echo "└─ [Info] 🕒 Build Time : $(LD_PRELOAD="$PRELOAD_LIBS" date)"
           LD_PRELOAD="$PRELOAD_LIBS" stat "$SOURCEDIR/Makefile"
-    
+
           # Validate Kernel Build Metadata
           if [[ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]]; then
-            echo "└─ ⚠️ Kbuild Build Timestamp Not Set"
+            echo "└─ [Warn] ⚠️ Kbuild Build Timestamp Not Set"
             exit 1
           fi
 
           if [[ -z "${KBUILD_BUILD_VERSION:-}" ]]; then
-            echo "└─ ⚠️ Kbuild Build Version Not Set"
+            echo "└─ [Warn] ⚠️ Kbuild Build Version Not Set"
             exit 1
           fi
 
           # Display Kernel Build Metadata
-          echo "└─ 📌 Build Timestamp : $KBUILD_BUILD_TIMESTAMP"
-          echo "└─ 📌 Build Version   : $KBUILD_BUILD_VERSION"
-     
+          echo "└─ [Info] 📌 Build Timestamp : $KBUILD_BUILD_TIMESTAMP"
+          echo "└─ [Info] 📌 Build Version   : $KBUILD_BUILD_VERSION"
+
           # Generate GKI Kernel Configuration
-          echo "└─ ⚙️ Generating GKI Kernel Configuration..."
+          echo "└─ [Info] ⚙️ Generating GKI Kernel Configuration..."
           make -C "$SOURCEDIR" \
             ARCH="$ARCH" \
             LLVM="$LLVM" \
             LLVM_IAS="$LLVM_IAS" \
             O="$OUTDIR" \
             gki_defconfig
-    
+
           # Validate Generated Kernel Configuration
           CONFIGFILE="$OUTDIR/.config"
           if [[ ! -s "$CONFIGFILE" ]]; then
-            echo "└─ ⚠️ GKI Configuration was Not Generated"
+            echo "└─ [Warn] ⚠️ GKI Configuration was Not Generated"
             exit 1
           fi
 
@@ -3065,60 +3099,61 @@ jobs:
           fi
 
           # Configure ThinLTO For Supported 5.x Kernels
-          echo "🧾 Configuring Link Time Optimization (LTO) For Kernel $KERNELVERSION"
+          echo "└─ [Info] 🧾 Configuring Link Time Optimization (LTO) For Kernel $KERNELVERSION"
           if [[ -z "$CONFIGTOOL" ]]; then
-            echo "└─ ⚠️ [Warn] Scripts / Configuration Tool Not Found"
-            echo "└─ 📊 [Info] LTO Status : Skipped (Missing Configuration Tool)"
+            echo "└─ [Warn] ⚠️ Scripts / Configuration Tool Not Found"
+            echo "└─ [Info] 📊 LTO Status : Skipped (Missing Configuration Tool)"
           else
-            echo "└─ 🧰 [Info] Configuration Tool : $CONFIGTOOL"
+            echo "└─ [Info] 🧰 Configuration Tool : $CONFIGTOOL"
             case "$KERNELVERSION" in
               5.*)
-                echo "└─ 🚀 [Info] LTO : Thin"
+                echo "└─ [Info] 🚀 LTO : Thin"
                 if "$CONFIGTOOL" \
                   --file "$CONFIGFILE" \
                   -e LTO_CLANG \
                   -e LTO_CLANG_THIN \
                   -d LTO_CLANG_NONE \
                   -d LTO_CLANG_FULL; then
-                  echo "└─ 📊 [Info] LTO Status : Applied (Thin)"
+                  echo "└─ [Result] 🎉 LTO Status : Applied (Thin)"
                 else
-                  echo "└─ ⚠️ [Warn] LTO Configuration Apply Failed"
-                  echo "└─ 📊 [Info] LTO Status : Skipped"
+                  echo "└─ [Warn] ⚠️ LTO Configuration Apply Failed"
+                  echo "└─ [Info] 📊 LTO Status : Skipped"
                 fi
                 ;;
-                
+
               *)
-                echo "└─ 🚀 [Skip] LTO Skipped For Kernel $KERNELVERSION"
-                echo "└─ 📊 [Info] LTO Status : Skipped (Unsupported Kernel)"
+                echo "└─ [Info] 🚀 LTO Skipped For Kernel $KERNELVERSION"
+                echo "└─ [Info] 📊 LTO Status : Skipped (Unsupported Kernel)"
                 ;;
-                
+
             esac
           fi
 
           # Resolve Kernel Configuration Dependencies
-          echo "└─ ⚙️ Resolving Kernel Configuration..."
+          echo "└─ [Info] ⚙️ Resolving Kernel Configuration..."
           make -C "$SOURCEDIR" \
             ARCH="$ARCH" \
             LLVM="$LLVM" \
             LLVM_IAS="$LLVM_IAS" \
             O="$OUTDIR" \
             olddefconfig
+
           # Validate Final Kernel Configuration
           if [[ ! -s "$CONFIGFILE" ]]; then
-            echo "└─ ⚠️ Final Kernel Configuration is Missing"
+            echo "└─ [Warn] ⚠️ Final Kernel Configuration is Missing"
             exit 1
           fi
 
           # Display Final LTO Configuration
-          echo "└─ 📊 Final LTO Configuration :"
+          echo "└─ [Info] 📊 Final LTO Configuration :"
           grep -E '^CONFIG_LTO_CLANG(=|_)|^# CONFIG_LTO_CLANG' "$CONFIGFILE" || true
-     
+
           # Start Kernel Build Timer and Remove Previous Image
           BUILDSTART="$(date +%s)"
           rm -f "$IMAGE"
-    
+
           # Build Kernel Image Using Clang and LLD
-          echo "└─ 🔨 Building Kernel Image..."
+          echo "└─ [Info] 🔨 Building Kernel Image..."
           make -C "$SOURCEDIR" \
             -j"$(nproc --all)" \
             ARCH="$ARCH" \
@@ -3130,38 +3165,38 @@ jobs:
             O="$OUTDIR" \
             KCFLAGS="-O2 -Wno-error" \
             Image
-    
+
           # Calculate Kernel Build Duration
           BUILDEND="$(date +%s)"
           BUILDTIME="$((BUILDEND - BUILDSTART))"
-    
+
           # Verify Fake Time Environment After Compilation
-          echo "└─ 🕒 Post-Build Fake Time : $(LD_PRELOAD="$PRELOAD_LIBS" date)"
+          echo "└─ [Info] 🕒 Post-Build Fake Time : $(LD_PRELOAD="$PRELOAD_LIBS" date)"
           LD_PRELOAD="$PRELOAD_LIBS" stat "$SOURCEDIR/Makefile"
-        
+
           # Display Compiler Cache Statistics
-          echo "└─ 📊 Compiler Cache Status"
+          echo "└─ [Info] 📊 Compiler Cache Status"
           ccache -s
-    
+
           # Validate Generated Kernel Image
           if [[ ! -s "$IMAGE" ]]; then
-            echo "└─ ⚠️ Kernel Image Missing or Empty"
-            echo "└─ 📂 Expected: $IMAGE"
+            echo "└─ [Warn] ⚠️ Kernel Image Missing or Empty"
+            echo "└─ [Warn] ⚠️ Expected : $IMAGE"
             exit 1
           fi
 
           # Display Generated Kernel Image Information
-          echo "└─ 📦 Kernel Image"
+          echo "└─ [Info] 📦 Kernel Image"
           ls -lh "$IMAGE"
-     
+
           # Display Kernel Build Duration and Completion Status
-          echo "└─ ⏱️ Build Duration : ${BUILDTIME}Second(s)"
-          echo "└─ 🎉 Kernel Build Complete"
-    
+          echo "└─ [Info] ⏱️ Build Duration : ${BUILDTIME} Second(s)"
+          echo "└─ [Result] 🎉 Kernel Build Complete"
+
           # Display Available Runner Disk Space
-          echo "└─ 💾 Disk Space"
+          echo "└─ [Info] 💾 Disk Space"
           df -h
-          
+
           # Generate Compiler Cache Summary
           CCACHESUMMARY="$(ccache -s 2>&1)"
           {
@@ -3181,60 +3216,33 @@ jobs:
             echo "**🎉 Build Completed Successfully**"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 🔎 Verify BORE Scheduler
-        if: ${{ !inputs.DEBUGKERNELBUILD }}
-        uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/BORE-Scheduler
-        with:
-          MODE: Verify
-          BORE: ${{ vars.AOSPBORE || 'true' }}
-          DEFAULTBORE: ${{ vars.AOSPDEFAULTBORE || 'Disabled' }}
-
-      - name: 🧪 Generate Dummy Kernel Image
-        if: ${{ inputs.DEBUGKERNELBUILD }}
-        shell: bash
-        run: |
-          IMAGE="$OUTDIR/arch/arm64/boot/Image"
-          mkdir -p "$(dirname "$IMAGE")"
-          printf '%s\n' "DEBUG DUMMY IMAGE" > "$IMAGE"
-          SIZE="$(stat -c%s "$IMAGE")"
-          echo "└─ 🧪 Debug Mode    : Kernel Build Skipped"
-          echo "└─ 📂 Kernel Output : $OUTDIR"
-          echo "└─ 📂 Dummy Image   : $IMAGE"
-          echo "└─ 📦 Image Size    : ${SIZE} Bytes"
-          if [[ "$SIZE" -le 0 ]]; then
-            echo "└─ ⚠️ Failed to Create Dummy Image"
-            exit 1
-          fi
-
-          echo "└─ 🎉 Dummy Image Created Successfully"
-
       - name: 🔎 Verify Kernel Build Metadata
         id: kernelverify
         shell: bash
         env:
           DEBUGKERNELBUILD: ${{ inputs.DEBUGKERNELBUILD }}
         run: |
-          echo "└─ 🔎 Verifying Kernel Build Metadata..."
-          echo "└─ 📌 Expected Kernel Version : $FULLVERSION"
-          echo "└─ 📌 Expected Build Time     : $KBUILD_BUILD_TIMESTAMP"
-          echo "└─ 📂 Kernel Output           : $OUTDIR"
+          echo "└─ [Info] 🔎 Verifying Kernel Build Metadata..."
+          echo "└─ [Info] 📌 Expected Kernel Version : $FULLVERSION"
+          echo "└─ [Info] 📌 Expected Build Time     : $KBUILD_BUILD_TIMESTAMP"
+          echo "└─ [Info] 📂 Kernel Output           : $OUTDIR"
           IMAGE="$OUTDIR/arch/arm64/boot/Image"
           UTSHEADER="$OUTDIR/include/generated/utsversion.h"
           if [[ ! -s "$IMAGE" ]]; then
-            echo "└─ ⚠️ Kernel Image Missing or Empty"
-            echo "└─ 📂 Expected : $IMAGE"
+            echo "└─ [Warn] ⚠️ Kernel Image Missing or Empty"
+            echo "└─ [Warn] ⚠️ Expected : $IMAGE"
             exit 1
           fi
 
-          echo "└─ 📌 Kernel Image Verified"
-          echo "└─ 📦 Image Size : $(stat -c%s "$IMAGE") Bytes"
+          echo "└─ [Info] 📌 Kernel Image Verified"
+          echo "└─ [Info] 📦 Image Size : $(stat -c%s "$IMAGE") Bytes"
           if [[ "$DEBUGKERNELBUILD" == "true" ]]; then
             UTSVERSION="DEBUG-DUMMY"
-            echo "└─ 🧪 Debug Build : Skipping UTS Metadata Verification"
+            echo "└─ [Info] 🧪 Debug Build : Skipping UTS Metadata Verification"
           else
             if [[ ! -f "$UTSHEADER" ]]; then
-              echo "└─ ⚠️ UTS Version Header Not Found"
-              echo "└─ 📂 Expected : $UTSHEADER"
+              echo "└─ [Warn] ⚠️ UTS Version Header Not Found"
+              echo "└─ [Warn] ⚠️ Expected : $UTSHEADER"
               exit 1
             fi
 
@@ -3245,23 +3253,23 @@ jobs:
                 sed -n '1p'
             )"
             if [[ -z "$UTSVERSION" ]]; then
-              echo "└─ ⚠️ UTS Version Not Found"
+              echo "└─ [Warn] ⚠️ UTS Version Not Found"
               exit 1
             fi
 
-            echo "└─ 📌 Kernel UTS Version : $UTSVERSION"
+            echo "└─ [Info] 📌 Kernel UTS Version : $UTSVERSION"
             if [[ "$UTSVERSION" == *"$KBUILD_BUILD_TIMESTAMP"* ]]; then
-              echo "└─ 📌 Kernel Build Timestamp Matches"
+              echo "└─ [Result] 🎉 Kernel Build Timestamp Matches"
             else
-              echo "└─ ⚠️ Kernel Build Timestamp Does Not Match"
-              echo "└─ 📌 Expected : $KBUILD_BUILD_TIMESTAMP"
-              echo "└─ 📌 Found    : $UTSVERSION"
+              echo "└─ [Warn] ⚠️ Kernel Build Timestamp Does Not Match"
+              echo "└─ [Warn] ⚠️ Expected : $KBUILD_BUILD_TIMESTAMP"
+              echo "└─ [Warn] ⚠️ Found    : $UTSVERSION"
               exit 1
             fi
           fi
 
           echo "utsversion=$UTSVERSION" >> "$GITHUB_OUTPUT"
-          echo "└─ 🎉 Kernel Build Metadata Verified"
+          echo "└─ [Result] 🎉 Kernel Build Metadata Verified"
 
       - name: 🩹 Apply KernelPatch-Next
         if: ${{ inputs.KERNELPATCH && !inputs.DEBUGKERNELBUILD }}
@@ -3270,6 +3278,7 @@ jobs:
           set -Eeuo pipefail
           cd "$OUTDIR/arch/arm64/boot"
           # Download KPatch-Next Tools With Retries (curl Reports Failures, wget -q Hid Them)
+          echo "└─ [Info] 📥 Downloading KPatch-Next Tools..."
           curl -fsSL --retry 3 --retry-all-errors \
             https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux \
             -o kptools-linux
@@ -3277,6 +3286,7 @@ jobs:
             https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux \
             -o kpimg-linux
           chmod +x kptools-linux
+          echo "└─ [Info] 🩹 Patching Kernel Image..."
           ./kptools-linux \
             -p \
             -i Image \
@@ -3284,7 +3294,7 @@ jobs:
             -o oImage
           mv -f oImage Image
           rm -f kptools-linux kpimg-linux
-          echo "└─ 🎉 KPM Patched"
+          echo "└─ [Result] 🎉 KPM Patched"
 
       - name: 📦 Package AnyKernel3
         id: package
@@ -3303,7 +3313,7 @@ jobs:
           AK3DIR="${GITHUB_WORKSPACE}/anykernel3"
           PACKDIR="${GITHUB_WORKSPACE}/pack"
           IMAGE="${OUTDIR}/arch/arm64/boot/Image"
-          
+
           # Define Source Branches and Metadata
           LINEAGEBRANCH=""
           CRDROIDBRANCH=""
@@ -3315,82 +3325,86 @@ jobs:
               LINEAGEBRANCH="lineage-24.0"
               OSLEVELVERSION="17.0.0"
               ;;
-              
+
             Lineage-23.2)
               LINEAGEBRANCH="lineage-23.2"
               OSLEVELVERSION="16.0.0"
               ;;
-              
+
             CrDroid-17.0)
               CRDROIDBRANCH="17.0"
               CRDROIDDEVICE="dodge"
               OSLEVELVERSION="17.0.0"
               ;;
-              
+
             CrDroid-16.0)
               CRDROIDBRANCH="16.0"
               CRDROIDDEVICE="dodge"
               OSLEVELVERSION="16.0.0"
               ;;
-              
+
             *)
-              echo "└─ ⚠️ Unsupported Android Source : $AOSPSOURCE"
+              echo "└─ [Warn] ⚠️ Unsupported Android Source : $AOSPSOURCE"
               exit 1
               ;;
-              
+
           esac
-          
+
           # Display Package Configuration
-          echo "└─ 📦 AnyKernel3 Packaging"
-          echo "└─ 📂 Device Model        : ${DEVICE}"
-          echo "└─ 📂 Kernel Source       : ${SOURCEDIR}"
-          echo "└─ 📂 AnyKernel3          : ${AK3DIR}"
-          echo "└─ 📂 Package Directory   : ${PACKDIR}"
-          echo "└─ 📂 Output Directory    : ${OUTDIR}"
-          echo "└─ 📌 Android Source      : ${AOSPSOURCE}"
+          echo "└─ [Info] 📦 AnyKernel3 Packaging"
+          echo "└─ [Info] 📂 Device Model      : ${DEVICE}"
+          echo "└─ [Info] 📂 Kernel Source     : ${SOURCEDIR}"
+          echo "└─ [Info] 📂 AnyKernel3        : ${AK3DIR}"
+          echo "└─ [Info] 📂 Package Directory : ${PACKDIR}"
+          echo "└─ [Info] 📂 Output Directory  : ${OUTDIR}"
+          echo "└─ [Info] 📌 Android Source    : ${AOSPSOURCE}"
           if [[ -n "$LINEAGEBRANCH" ]]; then
-            echo "└─ 📌 LineageOS Branch  : ${LINEAGEBRANCH}"
+            echo "└─ [Info] 📌 LineageOS Branch : ${LINEAGEBRANCH}"
           fi
 
           if [[ -n "$CRDROIDBRANCH" ]]; then
-            echo "└─ 📌 CrDroid Branch    : ${CRDROIDBRANCH}"
-            echo "└─ 📌 CrDroid Device    : ${CRDROIDDEVICE}"
+            echo "└─ [Info] 📌 CrDroid Branch : ${CRDROIDBRANCH}"
+            echo "└─ [Info] 📌 CrDroid Device : ${CRDROIDDEVICE}"
           fi
 
           # Validate Kernel Image
-          echo "└─ 🔎 Validating Kernel Image..."
+          echo "└─ [Info] 🔎 Validating Kernel Image..."
           if [[ ! -s "$IMAGE" ]]; then
-            echo "└─ ⚠️ Kernel Image Missing or Empty"
-            echo "└─ 📂 Expected : ${IMAGE}"
+            echo "└─ [Warn] ⚠️ Kernel Image Missing or Empty"
+            echo "└─ [Warn] ⚠️ Expected : ${IMAGE}"
             exit 1
           fi
 
           SIZE="$(stat -c%s "$IMAGE")"
-          echo "└─ 📌 Kernel Image Verified"
-          echo "└─ 📌 Kernel Image Size : ${SIZE} Bytes"
+          echo "└─ [Info] 📌 Kernel Image Verified"
+          echo "└─ [Info] 📌 Kernel Image Size : ${SIZE} Bytes"
+
           # Prepare Directories
           rm -rf "$AK3DIR" "$PACKDIR"
           mkdir -p "$OUTDIR" "$PACKDIR" "$RUNNER_TEMP"
+
           # Clone AnyKernel3
-          echo "└─ 📥 Cloning AnyKernel3..."
+          echo "└─ [Info] 📥 Cloning AnyKernel3..."
           git clone \
             --depth=1 \
             --branch master \
             https://github.com/AndreiMikh/AnyKernel3.git \
             "$AK3DIR"
-          echo "└─ 📌 AnyKernel3 Cloned Successfully"
+          echo "└─ [Info] 📌 AnyKernel3 Cloned Successfully"
+
           # Prepare AnyKernel3 Package
-          echo "└─ 📥 Preparing AnyKernel3 Package..."
+          echo "└─ [Info] 📥 Preparing AnyKernel3 Package..."
           cp -a "$AK3DIR"/. "$PACKDIR"/
           cp "$IMAGE" "$PACKDIR/Image"
           if [[ ! -s "$PACKDIR/anykernel.sh" ]]; then
-            echo "└─ ⚠️ AnyKernel3 Anykernel Script Missing"
+            echo "└─ [Warn] ⚠️ AnyKernel3 Anykernel Script Missing"
             exit 1
           fi
 
-          echo "└─ 📌 AnyKernel3 Package Prepared"
+          echo "└─ [Info] 📌 AnyKernel3 Package Prepared"
+
           # Configure AnyKernel3 Kernel Name
-          echo "└─ 🔧 Configuring AnyKernel3 Kernel Name..."
+          echo "└─ [Info] 🔧 Configuring AnyKernel3 Kernel Name..."
           if [[ "$ATTR" == "true" ]]; then
             KERNELNAME="AOSP ${AOSPSOURCE} Kernel | ${DEVICE} | Build by ${GITOWNER}"
           else
@@ -3398,34 +3412,34 @@ jobs:
           fi
 
           if ! grep -q '^kernel.string=' "$PACKDIR/anykernel.sh"; then
-            echo "└─ ⚠️ Kernel.String Setting Not Found"
+            echo "└─ [Warn] ⚠️ Kernel.String Setting Not Found"
             exit 1
           fi
 
           sed -i \
             "s#^kernel.string=.*#kernel.string=${KERNELNAME}#" \
             "$PACKDIR/anykernel.sh"
-          echo "└─ 📌 AnyKernel3 Kernel Name Configured"
-          
+          echo "└─ [Info] 📌 AnyKernel3 Kernel Name Configured"
+
           # Detect Android Security Patchlevel
-          echo "└─ 🔎 Detecting Android Security Patchlevel..."
+          echo "└─ [Info] 🔎 Detecting Android Security Patchlevel..."
           AOSPPATCHFULL=""
           case "$AOSPSOURCE" in
             Lineage-24.0|Lineage-23.2)
               # Define LineageOS Release Metadata
               LINEAGERELEASEURL="https://raw.githubusercontent.com/LineageOS/android_vendor_lineage/${LINEAGEBRANCH}/release/flag_values/cp2a/RELEASE_PLATFORM_SECURITY_PATCH.textproto"
-              echo "└─ 📌 Source   : LineageOS"
-              echo "└─ 📌 Branch   : ${LINEAGEBRANCH}"
-              echo "└─ 📂 Metadata : ${LINEAGERELEASEURL}"
+              echo "└─ [Info] 📌 Source   : LineageOS"
+              echo "└─ [Info] 📌 Branch   : ${LINEAGEBRANCH}"
+              echo "└─ [Info] 📂 Metadata : ${LINEAGERELEASEURL}"
               rm -f "$LINEAGEPATCH"
-              
+
               # Fetch LineageOS Release Metadata
               if curl -fsSL --retry 3 --retry-delay 2 \
                 "$LINEAGERELEASEURL" \
                 -o "$LINEAGEPATCH" &&
                 [[ -s "$LINEAGEPATCH" ]]; then
-                echo "└─ 📌 LineageOS Release Metadata Downloaded"
-                
+                echo "└─ [Info] 📌 LineageOS Release Metadata Downloaded"
+
                 # Extract Security Patchlevel
                 AOSPPATCHFULL="$(
                   awk '
@@ -3438,32 +3452,32 @@ jobs:
                   ' "$LINEAGEPATCH"
                 )"
                 if [[ -n "$AOSPPATCHFULL" ]]; then
-                  echo "└─ 📌 LineageOS Security Patchlevel Found"
-                  echo "└─ 📲 Detected Patchlevel : ${AOSPPATCHFULL}"
+                  echo "└─ [Info] 📌 LineageOS Security Patchlevel Found"
+                  echo "└─ [Info] 📲 Detected Patchlevel : ${AOSPPATCHFULL}"
                 else
-                  echo "└─ ⚠️ LineageOS Security Patchlevel Not Found"
+                  echo "└─ [Warn] ⚠️ LineageOS Security Patchlevel Not Found"
                 fi
               else
-                echo "└─ ⚠️ Failed to Fetch LineageOS Release Metadata"
+                echo "└─ [Warn] ⚠️ Failed to Fetch LineageOS Release Metadata"
               fi
               ;;
-              
+
             CrDroid-17.0|CrDroid-16.0)
               # Define CrDroid OTA Metadata
               CRDROIDURL="https://raw.githubusercontent.com/crdroidandroid/android_vendor_crDroidOTA/${CRDROIDBRANCH}/${CRDROIDDEVICE}.json"
-              echo "└─ 📌 Source   : CrDroid"
-              echo "└─ 📌 Branch   : ${CRDROIDBRANCH}"
-              echo "└─ 📌 Device   : ${CRDROIDDEVICE}"
-              echo "└─ 📂 Metadata : ${CRDROIDURL}"
+              echo "└─ [Info] 📌 Source   : CrDroid"
+              echo "└─ [Info] 📌 Branch   : ${CRDROIDBRANCH}"
+              echo "└─ [Info] 📌 Device   : ${CRDROIDDEVICE}"
+              echo "└─ [Info] 📂 Metadata : ${CRDROIDURL}"
               rm -f "$CRDROIDPATCH"
-              
+
               # Fetch CrDroid OTA Metadata
               if curl -fsSL --retry 3 --retry-delay 2 \
                 "$CRDROIDURL" \
                 -o "$CRDROIDPATCH" &&
                 [[ -s "$CRDROIDPATCH" ]]; then
-                echo "└─ 📌 CrDroid OTA Metadata Downloaded"
-                
+                echo "└─ [Info] 📌 CrDroid OTA Metadata Downloaded"
+
                 # Extract Security Patchlevel
                 AOSPPATCHFULL="$(
                   python3 - "$CRDROIDPATCH" <<'PY'
@@ -3495,77 +3509,78 @@ jobs:
           PY
                 )"
                 if [[ -n "$AOSPPATCHFULL" ]]; then
-                  echo "└─ 📌 CrDroid Security Patchlevel Found"
-                  echo "└─ 📲 Detected Patchlevel : ${AOSPPATCHFULL}"
+                  echo "└─ [Info] 📌 CrDroid Security Patchlevel Found"
+                  echo "└─ [Info] 📲 Detected Patchlevel : ${AOSPPATCHFULL}"
                 else
-                  echo "└─ ⚠️ CrDroid Security Patchlevel Not Found"
+                  echo "└─ [Warn] ⚠️ CrDroid Security Patchlevel Not Found"
                 fi
               else
-                echo "└─ ⚠️ Failed to Fetch CrDroid OTA Metadata"
+                echo "└─ [Warn] ⚠️ Failed to Fetch CrDroid OTA Metadata"
               fi
               ;;
-              
+
           esac
-          
+
           # Validate Security Patchlevel
           if [[ "$AOSPPATCHFULL" =~ ^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]]; then
             AOSPPATCHLEVEL="${AOSPPATCHFULL:0:7}"
-            echo "└─ 📌 Android Security Patchlevel Detected"
-            echo "└─ 📲 Full Patchlevel         : ${AOSPPATCHFULL}"
-            echo "└─ 📲 Boot Patchlevel         : ${AOSPPATCHLEVEL}"
+            echo "└─ [Info] 📌 Android Security Patchlevel Detected"
+            echo "└─ [Info] 📲 Full Patchlevel : ${AOSPPATCHFULL}"
+            echo "└─ [Info] 📲 Boot Patchlevel : ${AOSPPATCHLEVEL}"
           else
-            echo "└─ ⚠️ Valid Security Patchlevel Not Found"
-            echo "└─ ℹ️ Using Workflow Fallback   : 2026-07"
+            echo "└─ [Warn] ⚠️ Valid Security Patchlevel Not Found"
+            echo "└─ [Info] ℹ️ Using Workflow Fallback : 2026-07"
             AOSPPATCHLEVEL="2026-07"
           fi
 
           # Export Security Patchlevel
           echo "AOSPPATCHLEVEL=${AOSPPATCHLEVEL}" >> "$GITHUB_ENV"
-          echo "└─ 📲 Final Boot Patchlevel     : ${AOSPPATCHLEVEL}"
-          
+          echo "└─ [Result] 📲 Final Boot Patchlevel : ${AOSPPATCHLEVEL}"
+
           # Generate AnyKernel3 Package Name
           STAMP="$(date +%Y-%m-%d)"
           ZIP="AK3-${DEVICE}-(${FULLVERSION})(${BUILDSUFFIX})(${KSUVERSION})(${STAMP}).zip"
           ZIPPATH="${OUTDIR}/${ZIP}"
-          echo "└─ 📦 Creating AnyKernel3 ZIP..."
-          echo "└─ 📌 Package : ${ZIP}"
-          
+          echo "└─ [Info] 📦 Creating AnyKernel3 ZIP..."
+          echo "└─ [Info] 📌 Package : ${ZIP}"
+
           # Compress AnyKernel3 Package
           cd "$PACKDIR"
           if ! zip -r9 "$ZIPPATH" . -x "*.git*" >/dev/null; then
-            echo "└─ ⚠️ Failed to Create AnyKernel3 ZIP"
+            echo "└─ [Warn] ⚠️ Failed to Create AnyKernel3 ZIP"
             exit 1
           fi
 
           cd "$GITHUB_WORKSPACE"
           if [[ ! -s "$ZIPPATH" ]]; then
-            echo "└─ ⚠️ AnyKernel3 Zip Missing or Empty"
+            echo "└─ [Warn] ⚠️ AnyKernel3 Zip Missing or Empty"
             exit 1
           fi
 
           # Export Package Name
           echo "ak3name=${ZIP}" >> "$GITHUB_OUTPUT"
-          echo "└─ 📌 AnyKernel3 Package Created"
+          echo "└─ [Result] 🎉 AnyKernel3 Package Created"
           ls -lh "$ZIPPATH"
-          
+
           # Generate Additional Artifacts
           if [[ "$BUILDARTIFACT" == "All" ]]; then
-            echo "└─ 📦 Generating Additional Kernel Artifacts..."
+            echo "└─ [Info] 📦 Generating Additional Kernel Artifacts..."
+
             # Copy Raw Kernel Image
             cp "$IMAGE" "${OUTDIR}/Image"
             if [[ ! -s "${OUTDIR}/Image" ]]; then
-              echo "└─ ⚠️ Failed to Generate Raw Kernel Image"
+              echo "└─ [Warn] ⚠️ Failed to Generate Raw Kernel Image"
               exit 1
             fi
 
-            echo "└─ 📌 Raw Kernel Image Generated"
-            echo "└─ 📂 ${OUTDIR}/Image"
-            
+            echo "└─ [Info] 📌 Raw Kernel Image Generated"
+            echo "└─ [Info] 📂 ${OUTDIR}/Image"
+
             # Generate Boot Image
-            echo "└─ 📦 Generating Boot Image..."
-            echo "└─ 📲 Android Security Patchlevel : ${AOSPPATCHLEVEL}"
+            echo "└─ [Info] 📦 Generating Boot Image..."
+            echo "└─ [Info] 📲 Android Security Patchlevel : ${AOSPPATCHLEVEL}"
             if ! command -v mkbootimg >/dev/null 2>&1; then
-              echo "└─ ⚠️ MK Boot Img Not Found in Path"
+              echo "└─ [Warn] ⚠️ MK Boot Img Not Found in Path"
               exit 1
             fi
 
@@ -3578,28 +3593,28 @@ jobs:
               --pagesize 4096 \
               --base 0x80000000 \
               -o "${OUTDIR}/boot.img"; then
-              echo "└─ ⚠️ Failed To Generate Boot Image"
+              echo "└─ [Warn] ⚠️ Failed To Generate Boot Image"
               exit 1
             fi
 
             if [[ ! -s "${OUTDIR}/boot.img" ]]; then
-              echo "└─ ⚠️ Boot Image Missing or Empty"
+              echo "└─ [Warn] ⚠️ Boot Image Missing or Empty"
               exit 1
             fi
 
-            echo "└─ 📌 Boot Image Generated"
-            echo "└─ 📂 ${OUTDIR}/boot.img"
-            
+            echo "└─ [Info] 📌 Boot Image Generated"
+            echo "└─ [Info] 📂 ${OUTDIR}/boot.img"
+
             # Display Generated Artifacts
-            echo "└─ 🚀 All Mode               : Image + Boot Image Generated"
-            echo "└─ 📌 Generated Files        :"
+            echo "└─ [Info] 🚀 All Mode : Image + Boot Image Generated"
+            echo "└─ [Info] 📌 Generated Files :"
             ls -lh \
               "${OUTDIR}/Image" \
               "${OUTDIR}/boot.img"
-            echo "└─ 📲 Boot Image Patchlevel  : ${AOSPPATCHLEVEL}"
+            echo "└─ [Info] 📲 Boot Image Patchlevel : ${AOSPPATCHLEVEL}"
           fi
 
-          echo "└─ 🎉 AnyKernel3 Packaging Complete"
+          echo "└─ [Result] 🎉 AnyKernel3 Packaging Complete"
 
       - name: 📤 Upload Kernel Artifacts
         uses: actions/upload-artifact@v6
@@ -3624,31 +3639,31 @@ jobs:
             Lineage-24.0|Lineage-23.2)
               AOSPSOURCEREPO="Lineage"
               ;;
-              
+
             CrDroid-17.0|CrDroid-16.0)
               AOSPSOURCEREPO="CrDroid"
               ;;
-              
+
             *)
-              echo "└─ ⚠️ Unsupported AOSP Source : $AOSPSOURCE"
+              echo "└─ [Warn] ⚠️ Unsupported AOSP Source : $AOSPSOURCE"
               exit 1
               ;;
-              
+
           esac
-          
+
           # Define Kernel Configuration and Release Details
           CONFIGFILE="${GITHUB_WORKSPACE}/out/.config"
           RENAMEDCONFIG="${GITHUB_WORKSPACE}/out/${AOSPSOURCEREPO}-KernelConfig.txt"
           TAG="CCache-${CPU}-${AOSPSOURCEREPO}"
           ASSET="KernelConfig-${AOSPSOURCE}.zip"
           ZIPFILE="${RUNNER_TEMP}/${ASSET}"
-          
+
           # Validate Generated Kernel Configuration
-          echo "└─ 🔍 Checking Generated Kernel Configuration..."
-          echo "└─ 📂 Expected Path : $CONFIGFILE"
+          echo "└─ [Info] 🔍 Checking Generated Kernel Configuration..."
+          echo "└─ [Info] 📂 Expected Path : $CONFIGFILE"
           if [ ! -s "$CONFIGFILE" ]; then
-            echo "└─ ⚠️ Generated Configuration Not Found or Empty"
-            echo "└─ 📂 Output Directory :"
+            echo "└─ [Warn] ⚠️ Generated Configuration Not Found or Empty"
+            echo "└─ [Info] 📂 Output Directory :"
             ls -lah "${GITHUB_WORKSPACE}/out" 2>/dev/null || true
             exit 1
           fi
@@ -3656,67 +3671,67 @@ jobs:
           # Create Renamed Kernel Configuration Copy
           cp "$CONFIGFILE" "$RENAMEDCONFIG"
           CONFIGFILE="$RENAMEDCONFIG"
-          echo "└─ 📌 Configuration Copy Created"
-          echo "└─ 📂 Configuration Path : $CONFIGFILE"
-          
+          echo "└─ [Info] 📌 Configuration Copy Created"
+          echo "└─ [Info] 📂 Configuration Path : $CONFIGFILE"
+
           # Display Original Configuration File Size
-          echo "└─ 📌 Configuration Found"
-          echo "└─ 📊 Original Size : $(stat -c '%s bytes' "$CONFIGFILE")"
-          
+          echo "└─ [Info] 📌 Configuration Found"
+          echo "└─ [Info] 📊 Original Size : $(stat -c '%s bytes' "$CONFIGFILE")"
+
           # Validate ZIP Utility Availability
-          echo "└─ 🔍 Checking ZIP Utility..."
+          echo "└─ [Info] 🔍 Checking ZIP Utility..."
           if ! command -v zip >/dev/null 2>&1; then
-            echo "└─ ⚠️ ZIP Utility Not Found"
+            echo "└─ [Warn] ⚠️ ZIP Utility Not Found"
             exit 1
           fi
 
           # Create ZIP Archive Containing Kernel Configuration
-          echo "└─ 📦 Creating Configuration ZIP..."
+          echo "└─ [Info] 📦 Creating Configuration ZIP..."
           rm -f "$ZIPFILE"
           (
             cd "$(dirname "$CONFIGFILE")"
             zip -q "$ZIPFILE" "$(basename "$CONFIGFILE")"
           )
-          
+
           # Validate Zip Archive Integrity
           if ! unzip -tq "$ZIPFILE"; then
-            echo "└─ ⚠️ Configuration Zip Validation Failed"
+            echo "└─ [Warn] ⚠️ Configuration Zip Validation Failed"
             exit 1
           fi
 
           # Display Zip Archive Details and Contents
-          echo "└─ 📌 Zip Created Successfully"
-          echo "└─ 📊 Zip Size : $(stat -c '%s bytes' "$ZIPFILE")"
-          echo "└─ 📄 Contents :"
+          echo "└─ [Info] 📌 Zip Created Successfully"
+          echo "└─ [Info] 📊 Zip Size : $(stat -c '%s bytes' "$ZIPFILE")"
+          echo "└─ [Info] 📄 Contents :"
           unzip -l "$ZIPFILE"
-          
+
           # Validate GitHub CLI Availability
-          echo "└─ 🔍 Checking GitHub CLI..."
+          echo "└─ [Info] 🔍 Checking GitHub CLI..."
           if ! command -v gh >/dev/null 2>&1; then
-            echo "└─ ⚠️ GitHub CLI Not Found"
+            echo "└─ [Warn] ⚠️ GitHub CLI Not Found"
             exit 1
           fi
 
           # Validate GitHub Authentication
-          echo "└─ 🔍 Checking GitHub Authentication..."
+          echo "└─ [Info] 🔍 Checking GitHub Authentication..."
           if ! gh auth status; then
-            echo "└─ ⚠️ GitHub Authentication Failed"
+            echo "└─ [Warn] ⚠️ GitHub Authentication Failed"
             exit 1
           fi
 
           # Create Release or Update Existing Configuration Asset
-          echo "└─ 🔍 Checking GitHub Release..."
+          echo "└─ [Info] 🔍 Checking GitHub Release..."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Upload ZIP and Replace Existing Asset with Same File Name
-            echo "└─ 📌 Existing Release Found : $TAG"
-            echo "└─ 📦 Replacing Configuration Asset..."
+            echo "└─ [Info] 📌 Existing Release Found : $TAG"
+            echo "└─ [Info] 📦 Replacing Configuration Asset..."
             gh release upload "$TAG" \
               "$ZIPFILE" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber
           else
             # Create a New Release and Upload Kernel Configuration Zip
-            echo "└─ 📌 Release Not Found : Creating $TAG"
+            echo "└─ [Info] 📌 Release Not Found : Creating $TAG"
             gh release create "$TAG" \
               "$ZIPFILE" \
               --repo "$GITHUB_REPOSITORY" \
@@ -3725,8 +3740,8 @@ jobs:
           fi
 
           # Display Upload Confirmation / Release URL
-          echo "└─ 🎉 Kernel Configuration ZIP Uploaded Successfully"
-          echo "└─ 🔗 https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          echo "└─ [Result] 🎉 Kernel Configuration ZIP Uploaded Successfully"
+          echo "└─ [Info] 🔗 https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
 
       - name: ☁️ Upload Public Compiler Cache
         # Debug Builds Never Compile, so there is Nothing Worth Caching
@@ -3743,77 +3758,77 @@ jobs:
             Lineage-24.0|Lineage-23.2)
               AOSPSOURCEREPO="Lineage"
               ;;
-              
+
             CrDroid-17.0|CrDroid-16.0)
               AOSPSOURCEREPO="CrDroid"
               ;;
-              
+
             *)
-              echo "└─ ⚠️ Unsupported AOSP Source : $AOSPSOURCE"
+              echo "└─ [Warn] ⚠️ Unsupported AOSP Source : $AOSPSOURCE"
               exit 1
-              ;;              
+              ;;
           esac
-          
+
           ARCHIVE="CCache-${CPU}-${AOSPSOURCE}-${ROOTENGINE}.tar.zst"
           RELEASETAG="CCache-${CPU}-${AOSPSOURCEREPO}"
           MAXSIZE=$((2 * 1024 * 1024 * 1024))
           SELECTEDLEVEL=""
-          echo "└─ 📦 Packaging Public Compiler Cache..."
-          echo "└─ 📂 Compiler Cache Directory : $CCACHE_DIR"
-          echo "└─ 📏 Maximum Archive Size     : 2 GiB"
+          echo "└─ [Info] 📦 Packaging Public Compiler Cache..."
+          echo "└─ [Info] 📂 Compiler Cache Directory : $CCACHE_DIR"
+          echo "└─ [Info] 📏 Maximum Archive Size     : 2 GiB"
           ccache -s || true
           if [[ ! -d "$CCACHE_DIR" ]]; then
-            echo "└─ ⚠️ Compiler Cache Directory Not Found"
-            echo "└─ 📂 Expected : $CCACHE_DIR"
+            echo "└─ [Warn] ⚠️ Compiler Cache Directory Not Found"
+            echo "└─ [Warn] ⚠️ Expected : $CCACHE_DIR"
             exit 1
           fi
 
           # Remove Any Previous Archive
           rm -f "$ARCHIVE"
-          
+
           # Try Compression Levels Until Archive Fits
           for LEVEL in 1 3 5 7 9 11 13 15 17 19; do
-            echo "└─ 🗜️ Creating Archive with ZSTandard Level -$LEVEL..."
+            echo "└─ [Info] 🗜️ Creating Archive with ZSTandard Level -$LEVEL..."
             if ! tar -I "zstd -T0 -${LEVEL}" \
               -cf "$ARCHIVE" \
               -C "$CCACHE_DIR" .; then
-              echo "└─ ⚠️ Archive Creation Failed at Level -$LEVEL"
+              echo "└─ [Warn] ⚠️ Archive Creation Failed at Level -$LEVEL"
               rm -f "$ARCHIVE"
               exit 1
             fi
 
             ARCHIVESIZE="$(stat -c '%s' "$ARCHIVE")"
             ARCHIVEHUMAN="$(du -h "$ARCHIVE" | cut -f1)"
-            echo "└─ 📦 Archive Size : $ARCHIVEHUMAN ($ARCHIVESIZE Bytes)"
+            echo "└─ [Info] 📦 Archive Size : $ARCHIVEHUMAN ($ARCHIVESIZE Bytes)"
             if (( ARCHIVESIZE <= MAXSIZE )); then
               SELECTEDLEVEL="$LEVEL"
-              echo "└─ 📌 Archive Fits 2 GiB Limit"
+              echo "└─ [Info] 📌 Archive Fits 2 GiB Limit"
               break
             fi
-            
-            echo "└─ ⚠️ Archive Exceeds 2 GiB at Level -$LEVEL"
+
+            echo "└─ [Warn] ⚠️ Archive Exceeds 2 GiB at Level -$LEVEL"
             rm -f "$ARCHIVE"
 
           done
 
           # Verify Final Archive
           if [[ -z "$SELECTEDLEVEL" || ! -f "$ARCHIVE" ]]; then
-            echo "└─ ⚠️ No Compression Level Produced an Archive Within 2 GiB"
-            echo "└─ ⚠️ Public Compiler Cache Upload Aborted"
+            echo "└─ [Warn] ⚠️ No Compression Level Produced an Archive Within 2 GiB"
+            echo "└─ [Warn] ⚠️ Public Compiler Cache Upload Aborted"
             exit 1
           fi
 
           FINALSIZE="$(stat -c '%s' "$ARCHIVE")"
           if (( FINALSIZE > MAXSIZE )); then
-            echo "└─ ⚠️ Final Archive Exceeds Maximum Size"
+            echo "└─ [Warn] ⚠️ Final Archive Exceeds Maximum Size"
             rm -f "$ARCHIVE"
             exit 1
           fi
 
-          echo "└─ 📌 Selected ZSTandard Level  : -$SELECTEDLEVEL"
-          echo "└─ 📦 Final Archive Size        : $(du -sh "$ARCHIVE" | cut -f1)"
-          echo "└─ 🚀 Uploading Public Compiler Cache..."
-          
+          echo "└─ [Info] 📌 Selected ZSTandard Level : -$SELECTEDLEVEL"
+          echo "└─ [Info] 📦 Final Archive Size       : $(du -sh "$ARCHIVE" | cut -f1)"
+          echo "└─ [Info] 🚀 Uploading Public Compiler Cache..."
+
           # Check the Release First, Instead of Trying to Create it and Reading the Failure as a Signal
           # (Notes Use Double Quotes Now, the Old Single Quoted Text Never Expanded CPU)
           if gh release view "$RELEASETAG" --repo "$GH_REPO" >/dev/null 2>&1; then
@@ -3822,13 +3837,13 @@ jobs:
               "$ARCHIVE" \
               --repo "$GH_REPO" \
               --clobber; then
-              echo "└─ 📌 Public Compiler Cache Release Updated"
+              echo "└─ [Info] 📌 Public Compiler Cache Release Updated"
             else
-              echo "└─ ⚠️ Failed to Upload Public Compiler Cache"
+              echo "└─ [Warn] ⚠️ Failed to Upload Public Compiler Cache"
               rm -f "$ARCHIVE"
               exit 1
             fi
-            
+
           else
             if gh release create \
               "$RELEASETAG" \
@@ -3836,16 +3851,16 @@ jobs:
               --repo "$GH_REPO" \
               --title "$RELEASETAG" \
               --notes "Category: Compiler Cache | ${CPU} — Public Compiler Cache For OPlus AOSP Kernel Builds"; then
-              echo "└─ 📌 Public Compiler Cache Release Created"
+              echo "└─ [Info] 📌 Public Compiler Cache Release Created"
             else
-              echo "└─ ⚠️ Failed to Create Public Compiler Cache Release"
+              echo "└─ [Warn] ⚠️ Failed to Create Public Compiler Cache Release"
               rm -f "$ARCHIVE"
               exit 1
             fi
           fi
 
           rm -f "$ARCHIVE"
-          echo "└─ 🎉 Public Compiler Cache Uploaded Successfully"
+          echo "└─ [Result] 🎉 Public Compiler Cache Uploaded Successfully"
 
       - name: 🐞 Upload Compiler Cache Debug Logs
         # always() Keeps the Log Available Even When the Build Failed (the Most Useful Case)
@@ -3860,13 +3875,14 @@ jobs:
         if: ${{ failure() }}
         shell: bash
         run: |
-          echo "└─ 🧹 Cleaning Failed Build Outputs..."
+          echo "└─ [Info] 🧹 Cleaning Failed Build Outputs..."
+
           # Remove Kernel Build Output
           if [[ -n "${OUTDIR:-}" && -d "$OUTDIR" ]]; then
-            echo "└─ 🗑️ Removing Kernel Build Output..."
+            echo "└─ [Info] 🗑️ Removing Kernel Build Output..."
             rm -rf -- "$OUTDIR"
           else
-            echo "└─ ℹ️ Kernel Build Output Not Found"
+            echo "└─ [Info] ℹ️ Kernel Build Output Not Found"
           fi
 
           # Remove Generated Compiler Wrappers
@@ -3875,17 +3891,17 @@ jobs:
             "$GITHUB_WORKSPACE/ld-wrapper"; do
             if [[ -f "$FILE" ]]; then
               rm -f -- "$FILE"
-              echo "└─ 🗑️ Removed : $FILE"
+              echo "└─ [Info] 🗑️ Removed : $FILE"
             fi
 
           done
 
           # Preserve Compiler Cache Debug Logs
           if [[ -f "$GITHUB_WORKSPACE/ccache.log" ]]; then
-            echo "└─ 📋 Preserving Compiler Cache Debug Log"
+            echo "└─ [Info] 📋 Preserving Compiler Cache Debug Log"
           fi
 
           # Display Remaining Runner Storage
-          echo "└─ 📊 Runner Storage After Cleanup :"
+          echo "└─ [Info] 📊 Runner Storage After Cleanup :"
           df -h /
-          echo "└─ 🎉 Failure Cleanup Complete"
+          echo "└─ [Result] 🎉 Failure Cleanup Complete"
