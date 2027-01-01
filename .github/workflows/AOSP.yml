@@ -540,6 +540,7 @@ jobs:
           ROOTENGINE: ${{ inputs.ROOTENGINE }}
           ROOTBRANCHSOURCE: ${{ inputs.ROOTBRANCHSOURCE }}
           ROOTCOMMIT: ${{ inputs.ROOTCOMMIT }}
+          ROOTCOMMITSHORT: ${{ steps.manager.outputs.rootcommit }}
           SUSFSFLAG: ${{ steps.validate.outputs.susfs }}
           SUSFSVARIANT: ${{ inputs.SUSFSVARIANT }}
           SUSFSBRANCHDEV: ${{ inputs.SUSFSBRANCHDEV }}
@@ -655,71 +656,74 @@ jobs:
             echo "└─ [Info] 🔎 Kbuild Suffix : Empty"
           fi
 
-          # Build Identity Suffix (Used in ZIP Name, Starts Empty so Appends Are Safe)
-          SUFFIX=""
+          # Build Identity Suffix (Used in ZIP Name)
+          # Every Displayed Input is Represented, Using Short Codes to Fit the 255-Byte Filename Limit
+          # On/Off Features Appear Only When Enabled
+          clean() { printf '%s' "$1" | tr -c 'A-Za-z0-9._+()@,~=\n-' '_'; }
 
-          # Device
-          declare -A DEVICEMAP=(
-            ["1+13"]="1+13"
-            ["1+12"]="1+12"
-            ["1+11"]="1+11"
-          )
+          PARTS=()
+          add() { PARTS+=("$(clean "$1")"); }
 
-          SUFFIX+="${DEVICEMAP[$DEVICE]:-}"
+          add "$DEVICE"
+          add "$CPU"
+          add "${AOSPSOURCE%-*}(${AOSPSOURCE##*-})"
+          add "$ROOTENGINE"
 
-          # AOSP / Custom ROM Source
-          declare -A AOSPSOURCEMAP=(
-            ["Lineage-24.0"]="Lineage(24.0)"
-            ["Lineage-23.2"]="Lineage(23.2)"
-            ["CrDroid-17.0"]="CrDroid(17.0)"
-            ["CrDroid-16.0"]="CrDroid(16.0)"
-          )
+          # Root Branch Without the Repeated Engine Name
+          BRANCHTAG="${ROOTBRANCHSOURCE#"${ROOTENGINE}-"}"
+          add "${BRANCHTAG%-SUSFS}"
 
-          SUFFIX+="${AOSPSOURCEMAP[$AOSPSOURCE]:-}"
+          # Resolved Root Commit (the Latest One When the Input Was Empty)
+          add "@${ROOTCOMMITSHORT}"
 
-          # Root Engine Source (KernelSU was Missing From the Old Map)
-          declare -A ROOTENGINEMAP=(
-            ["BakaSU"]="-BakaSU"
-            ["KernelSU-Next"]="-KernelSU-Next"
-            ["SukiSU-Nova"]="-SukiSU-Nova"
-            ["KernelSU"]="-KernelSU"
-          )
-
-          SUFFIX+="${ROOTENGINEMAP[$ROOTENGINE]:-}"
-
-          # SuSFS Tags Only Appear When SuSFS is Enabled
-          declare -A SUSFSVARIANTVARMAP=(
-            ["GKI"]="-GKI"
-            ["OGKI"]="-OKI"
-          )
-
+          # SuSFS : Variant, Development Branch and Revision
           if [[ "$SUSFSFLAG" != "-1" ]]; then
-            SUFFIX+="-SuSFS"
-            [[ "$SUSFSBRANCHDEV" == "true" ]] && SUFFIX+="(Dev)"
-            SUFFIX+="${SUSFSVARIANTVARMAP[$SUSFSVARIANT]:-}"
+            TAG="$SUSFSVARIANT"
+            [[ "$SUSFSBRANCHDEV" == "true" ]] && TAG+=",Dev"
+            [[ -n "$SUSFSFLAG" ]] && TAG+=",${SUSFSFLAG:0:10}"
+            add "SuSFS(${TAG})"
           fi
 
-          # NoMount Kernel Integration
-          declare -A NOMOUNTVARMAP=(
-            ["Master"]="-NoMountMaster"
-            ["Dev"]="-NoMountDev"
-          )
+          [[ "$NOMOUNT" != "None" ]] && add "NM(${NOMOUNT/Master/M})"
+          [[ "$NEONLZ4UPDATE" == "true" ]] && add "LZ4"
+          [[ "$BBG" == "true" ]] && add "BBG"
+          [[ "$BETTERNET" == "true" ]] && add "Net"
+          [[ "$BBR" == "true" ]] && add "BBR"
+          [[ "$KERNELPATCH" == "true" ]] && add "KPN"
+          [[ "$DROIDSPACES" == "true" ]] && add "DS"
+          [[ "$NTSYNC" == "true" ]] && add "NTSync"
+          [[ "$REKERNEL" == "true" ]] && add "ReKernel"
 
-          SUFFIX+="${NOMOUNTVARMAP[$NOMOUNT]:-}"
-          [[ "$NEONLZ4UPDATE" == "true" ]] && SUFFIX+="-LZ4(Neon)"
-          [[ "$BBG" == "true" ]] && SUFFIX+="-BBG"
-          [[ "$BETTERNET" == "true" ]] && SUFFIX+="-BetterNet"
-          [[ "$BBR" == "true" ]] && SUFFIX+="-BBR"
-          [[ "$KERNELPATCH" == "true" ]] && SUFFIX+="-KPNext"
-          [[ "$DROIDSPACES" == "true" ]] && SUFFIX+="-DroidSpaces"
-          [[ "$NTSYNC" == "true" ]] && SUFFIX+="-NTSync"
-          [[ "$REKERNEL" == "true" ]] && SUFFIX+="-ReKernel"
+          if [[ "$BORE" == "true" ]]; then
+            if [[ "$RUNTIMEBORE" == "Enabled" ]]; then add "BORE(On)"; else add "BORE(Off)"; fi
+          fi
+          [[ "$ADIOS" == "true" ]] && add "ADIOS"
 
-          # Final Branding
-          SUFFIX+="-Andrei"
+          case "$PROFILE" in
+            Balance)              add "P(Bal)" ;;
+            Default-Runtime-BORE) add "P(RB)" ;;
+            Disable-Cleanspace)   add "P(NoClean)" ;;
+          esac
+          # Clean Space State is Implied by the Profile Tag
 
-          # Normalize Suffix (Collapse Repeated Dashes)
-          SUFFIX="$(printf '%s' "$SUFFIX" | sed 's/--*/-/g')"
+          KS="${KERNELSUFFIX:-GitCommit}"
+          add "${KS:0:24}"
+
+          if [[ -z "$KERNELBUILDTIME" ]]; then
+            add "T(Now)"
+          else
+            add "T($(date -u -d "$KERNELBUILDTIME" '+%y%m%d.%H%M' 2>/dev/null || echo Invalid))"
+          fi
+
+          [[ "$ATTR" == "true" ]] && add "Attr"
+          HOSTTAG="${GITHOST#AOSP-}"
+          add "${GITOWNER}@${HOSTTAG%-Kernel}"
+          add "${BUILDARTIFACT/AnyKernel3/AK3}"
+          [[ "$BUILDCCACHE" == "Enabled" ]] && add "CC"
+          [[ "$DEBUGBUILDCCACHE" == "true" ]] && add "CCDbg"
+          [[ "$DEBUGKERNELBUILD" == "true" ]] && add "Dummy"
+
+          SUFFIX="$(IFS=-; printf '%s' "${PARTS[*]}")"
 
           # Export Generated Build Identity
           echo "suffix=$SUFFIX" >> "$GITHUB_OUTPUT"
@@ -1587,11 +1591,12 @@ jobs:
           # Configure Kernel Local Version
           # (The Value is Written to the Defconfig by the Kernel Configuration Step)
           echo "└─ [Info] 🔧 Configuring Kernel Local Version..."
-          if [[ -n "$KERNELSUFFIX" ]]; then
-            LOCALVERSION="-${KERNELSUFFIX}-4k"
-          else
-            LOCALVERSION="-${SRCCOMMIT}-4k"
-          fi
+          # Strip a Leading Dash or Trailing '-4k' Typed by the User so Neither is Doubled
+          CLEANSUFFIX="${KERNELSUFFIX#-}"
+          CLEANSUFFIX="${CLEANSUFFIX%-4k}"
+          # Deliberately Not Named LOCALVERSION : Kbuild Appends That Environment Variable
+          # on Top of CONFIG_LOCALVERSION, Which Doubled the Suffix
+          KERNELLOCALVERSION="-${CLEANSUFFIX:-$SRCCOMMIT}-4k"
 
           # Verify Default Configuration Exists
           if [[ -z "${DEFCONFIG:-}" || ! -f "$DEFCONFIG" ]]; then
@@ -1653,13 +1658,13 @@ jobs:
 
           # Export Build Metadata To Following Workflow Steps
           {
-            echo "LOCALVERSION=$LOCALVERSION"
+            echo "KERNELLOCALVERSION=$KERNELLOCALVERSION"
             echo "KBUILD_BUILD_TIMESTAMP=$KBUILD_BUILD_TIMESTAMP"
             echo "KBUILD_BUILD_VERSION=$KBUILD_BUILD_VERSION"
           } >> "$GITHUB_ENV"
 
           # Display Final Build Metadata
-          echo "└─ [Info] 🔎 Final Kernel Local Version : $LOCALVERSION"
+          echo "└─ [Info] 🔎 Final Kernel Local Version : $KERNELLOCALVERSION"
           echo "└─ [Info] 🔍 Kbuild Build Metadata"
           echo "└─ [Info] 📌 Build Timestamp : $KBUILD_BUILD_TIMESTAMP"
           echo "└─ [Info] 📌 Build Version   : $KBUILD_BUILD_VERSION"
@@ -2735,9 +2740,9 @@ jobs:
           trap 'FAKECONFIG' EXIT
 
           # Kernel Local Version
-          # LOCALVERSION Was Computed by the Kernel Build Metadata Step
-          echo "└─ [Info] 🔧 Applying Kernel Local Version : $LOCALVERSION"
-          SETCONFIG "CONFIG_LOCALVERSION=\"${LOCALVERSION}\""
+          # KERNELLOCALVERSION Was Computed by the Kernel Build Metadata Step
+          echo "└─ [Info] 🔧 Applying Kernel Local Version : $KERNELLOCALVERSION"
+          SETCONFIG "CONFIG_LOCALVERSION=\"${KERNELLOCALVERSION}\""
           sed -i '/^CONFIG_LOCALVERSION_AUTO=/d' "$DEFCONFIG"
           grep -qxF '# CONFIG_LOCALVERSION_AUTO is not set' "$DEFCONFIG" ||
             echo '# CONFIG_LOCALVERSION_AUTO is not set' >> "$DEFCONFIG"
@@ -2930,7 +2935,7 @@ jobs:
           fi
 
           # Verify Local Version Was Written
-          grep -Fxq "CONFIG_LOCALVERSION=\"${LOCALVERSION}\"" "$DEFCONFIG" || {
+          grep -Fxq "CONFIG_LOCALVERSION=\"${KERNELLOCALVERSION}\"" "$DEFCONFIG" || {
             echo "└─ [Warn] ⚠️ Failed to Apply Kernel Local Version"
             exit 1
           }
@@ -2976,6 +2981,9 @@ jobs:
 
           # Configure Kernel Architecture
           export ARCH=arm64
+
+          # Set but Empty : Nothing Extra is Appended to the Release, Not Even '+'
+          export LOCALVERSION=""
 
           # Configure Clang Compiler and Integrated Assembler
           export LLVM=1
@@ -3363,6 +3371,16 @@ jobs:
             fi
           fi
 
+          # The Release Must End With Exactly One Copy of the Local Version
+          if [[ "$DEBUGKERNELBUILD" != "true" ]]; then
+            RELEASE="$(cat "$OUTDIR/include/config/kernel.release")"
+            echo "└─ [Info] 📌 Kernel Release : $RELEASE"
+            if [[ "$RELEASE" != *"$KERNELLOCALVERSION" || "${RELEASE%"$KERNELLOCALVERSION"}" == *"$KERNELLOCALVERSION"* ]]; then
+              echo "└─ [Warn] ⚠️ Unexpected Kernel Release : $RELEASE"
+              exit 1
+            fi
+          fi
+
           echo "utsversion=$UTSVERSION" >> "$GITHUB_OUTPUT"
           echo "└─ [Result] 🎉 Kernel Build Metadata Verified"
 
@@ -3403,6 +3421,7 @@ jobs:
           ROOTENGINE: ${{ inputs.ROOTENGINE }}
           KSUVERSION: ${{ steps.rootengine.outputs.ksuversion }}
           BUILDSUFFIX: ${{ steps.build-identity.outputs.suffix }}
+          ADIOSSTATE: ${{ steps.adios.outputs.adios }}
         run: |
           # Define AnyKernel3 Paths
           AK3DIR="${GITHUB_WORKSPACE}/anykernel3"
@@ -3634,7 +3653,21 @@ jobs:
 
           # Generate AnyKernel3 Package Name
           STAMP="$(date +%Y-%m-%d)"
-          ZIP="AK3-${DEVICE}-(${FULLVERSION})(${BUILDSUFFIX})(${KSUVERSION})(${STAMP}).zip"
+          # Drop the ADIOS Tag When the Patch Was Skipped
+          if [[ "$ADIOSSTATE" != "Applied" && "$ADIOSSTATE" != "AlreadyApplied" ]]; then
+            BUILDSUFFIX="${BUILDSUFFIX/-ADIOS-/-}"
+          fi
+
+          # Device is Already the First Part of the Suffix
+          ZIP="AK3-(${FULLVERSION})(${BUILDSUFFIX})(${KSUVERSION})(${STAMP}).zip"
+
+          # Linux Filenames are Limited to 255 Bytes, Trim the Suffix if Needed
+          OVER=$(( $(printf '%s' "$ZIP" | wc -c) - 250 ))
+          if (( OVER > 0 )); then
+            BUILDSUFFIX="${BUILDSUFFIX:0:${#BUILDSUFFIX}-OVER}"
+            ZIP="AK3-(${FULLVERSION})(${BUILDSUFFIX})(${KSUVERSION})(${STAMP}).zip"
+            echo "::warning::ZIP Name Too Long, Build Suffix Was Trimmed"
+          fi
           ZIPPATH="${OUTDIR}/${ZIP}"
           echo "└─ [Info] 📦 Creating AnyKernel3 ZIP..."
           echo "└─ [Info] 📌 Package : ${ZIP}"
