@@ -12,7 +12,7 @@
 #   - SETCONFIG Updates Existing Options or Appends Missing Ones
 #   - HIDECONFIG Records Options that must Appear 'Not Set' in Embedded Configuration
 #   - FAKECONFIG Injects the Makefile Rule that Rewrites those Options on Config Generation
-#   - BORE Runtime Default is Enabled Unless AOSPDEFAULTBORE Says Otherwise
+#   - BORE Runtime Default is Disabled Unless the 'Default-Runtime-BORE' Profile is Selected
 # Composite Contract :
 #   - Root-Configuration Does Change Directory to 'KERNELPLATFORM' so it is Pointed at the Kernel Source Directory
 #   - Root-Configuration Reads PATCHDIR and DEFCONFIG From the Environment
@@ -115,16 +115,16 @@ on:
         description: 'Enable BBR TCP Congestion Control For Improved Network Throughput and Latency'
         required: true
         default: true
-      DROIDSPACES:
-        type: boolean
-        description: 'DroidSpaces (SYSVIPC Injection and Container Kernel Options)'
+      LINUXCNTSYNC:
+        type: choice
+        description: "DroidSpaces+NTSync (Both), DroidSpaces (Linux Container Support Only), NTSync (NT Synchronization Primitives Only), or None to Skip"
         required: true
-        default: true
-      NTSYNC:
-        type: boolean
-        description: 'Windows-Compatible Synchronization Primitives (NTSync)'
-        required: true
-        default: true
+        default: DroidSpaces+NTSync
+        options:
+          - DroidSpaces+NTSync
+          - DroidSpaces
+          - NTSync
+          - None
       REKERNEL:
         type: boolean
         description: 'ReKernel Support (Freezer / NoActive Binder Hooks)'
@@ -135,6 +135,16 @@ on:
         description: 'Enable KernelPatch Support'
         required: true
         default: false
+      BORE:
+        type: boolean
+        description: 'Enable BORE Scheduler Integration'
+        required: true
+        default: true
+      ADIOS:
+        type: boolean
+        description: 'ADIOS I/O Scheduler (Kernel 6.6 Only, Skipped on Other Kernels)'
+        required: true
+        default: true
       KERNELSUFFIX:
         type: string
         description: 'Custom Kernel Version Suffix (Empty = Use Git Commit)'
@@ -158,16 +168,15 @@ on:
         options:
           - AnyKernel3
           - All
-      BUILDCCACHE:
-        type: boolean
-        description: 'Enable Public Compiler Cache Upload to a GitHub Release For Re-Use in Future Builds'
+      PROFILE:
+        type: choice
+        description: "Balance = Clean Space Enabled - Build Cache Enabled | Default Runtime BORE = Default Runtime BORE Enabled - Clean Space Enabled - Build Cache Enabled | Disable = Clean Space Disabled"
         required: true
-        default: true
-      CLEANSPACE:
-        type: boolean
-        description: 'Clean Unused Runner Components (.NET, Android SDK, GHC, CodeQL) to Free Build Space'
-        required: true
-        default: false
+        default: Default-Runtime-BORE
+        options:
+          - Balance
+          - Default-Runtime-BORE
+          - Disable-Cleanspace
       DEBUGBUILDCCACHE:
         type: boolean
         description: 'Enable Compiler Cache Debug Logs and Upload Them as Diagnostic Artifacts'
@@ -186,8 +195,82 @@ concurrency:
   group: aosp-test-${{ inputs.DEVICE }}-${{ inputs.AOSPSOURCE }}
   cancel-in-progress: false
 jobs:
+  prepare:
+    name: 🧩 Solve Build Profile
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # Job Outputs are the Only Way Resolved Values Reach Other Jobs
+    # (Step Outputs and Github Environment Do Not Cross Job Boundaries)
+    outputs:
+      cleanspace: ${{ steps.buildprofile.outputs.cleanspace }}
+      buildccache: ${{ steps.buildprofile.outputs.buildccache }}
+      # Effective BORE State
+      bore: ${{ steps.buildprofile.outputs.bore }}
+      runtimebore: ${{ steps.buildprofile.outputs.runtimebore }}
+    steps:
+      - name: 🚩 Build Profile Flags
+        id: buildprofile
+        shell: bash
+        # Values Go Through Environment, Never Directly into the Script
+        env:
+          PROFILE: ${{ inputs.PROFILE }}
+
+          # Requested BORE Value
+          BOREREQUESTED: ${{ inputs.BORE }}
+        run: |
+          set -Eeuo pipefail
+          # Initialize Default Build Profile Flags
+          CLEANSPACE="Enabled"
+          BUILDCCACHE="Enabled"
+          RUNTIMEBORE="Disabled"
+
+          # Start From the Requested BORE Value
+          BORE="$BOREREQUESTED"
+
+          # Resolve Build Profile Settings
+          case "$PROFILE" in
+            Balance)
+              ;;
+
+            Default-Runtime-BORE)
+              RUNTIMEBORE="Enabled"
+              ;;
+
+            Disable-Cleanspace)
+              CLEANSPACE="Disabled"
+              ;;
+
+            *)
+              echo "└─ [Warn] ⚠️ Unknown Profile : $PROFILE"
+              echo "└─ [Info] 📊 Using Default Settings"
+              ;;
+
+          esac
+
+          # Default Runtime BORE Makes No Sense Without BORE
+          if [ "$BORE" != "true" ]; then
+            RUNTIMEBORE="Disabled"
+          fi
+
+          # Display Resolved Build Profile Flags
+          echo "└─ [Info] 📌 Build Profile         : $PROFILE"
+          echo "└─ [Info] 🧹 Clean Space           : $CLEANSPACE"
+          echo "└─ [Info] 🗃️ Build Cache           : $BUILDCCACHE"
+          echo "└─ [Info] 🧠 BORE (Effective)      : $BORE"
+          echo "└─ [Info] 🗃️ BORE Runtime Default  : $RUNTIMEBORE"
+
+          # Export Build Profile Flags as Step Outputs
+          {
+            echo "cleanspace=$CLEANSPACE"
+            echo "buildccache=$BUILDCCACHE"
+            echo "bore=$BORE"
+            echo "runtimebore=$RUNTIMEBORE"
+          } >> "$GITHUB_OUTPUT"
+
   kernel-build:
     name: AOSP Kernel Build
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
@@ -207,9 +290,14 @@ jobs:
       # Configure Kernel Build Identity
       GITOWNER: AndreiMikh
       GITHOST: AOSP-Crimson-Kernel
+
+      # Build Profile
+      CLEANSPACE: ${{ needs.prepare.outputs.cleanspace }}
+      BUILDCCACHE: ${{ needs.prepare.outputs.buildccache }}
+      RUNTIMEBORE: ${{ needs.prepare.outputs.runtimebore }}
     steps:
       - name: 🧹 Clean Runner Environment
-        if: ${{ inputs.CLEANSPACE }}
+        if: ${{ env.CLEANSPACE == 'Enabled' }}
         shell: bash
         run: |
           echo "└─ [Info] 🧹 Cleaning Unused Runner Components..."
@@ -461,14 +549,16 @@ jobs:
           BETTERNET: ${{ inputs.BETTERNET }}
           BBR: ${{ inputs.BBR }}
           KERNELPATCH: ${{ inputs.KERNELPATCH }}
-          DROIDSPACES: ${{ inputs.DROIDSPACES }}
-          NTSYNC: ${{ inputs.NTSYNC }}
+          DROIDSPACES: ${{ contains(inputs.LINUXCNTSYNC, 'DroidSpaces') }}
+          NTSYNC: ${{ contains(inputs.LINUXCNTSYNC, 'NTSync') }}
           REKERNEL: ${{ inputs.REKERNEL }}
+          BORE: ${{ needs.prepare.outputs.bore }}
+          ADIOS: ${{ inputs.ADIOS }}
+          PROFILE: ${{ inputs.PROFILE }}
           KERNELSUFFIX: ${{ inputs.KERNELSUFFIX }}
           KERNELBUILDTIME: ${{ inputs.KERNELBUILDTIME }}
           ATTR: ${{ inputs.ATTR }}
           BUILDARTIFACT: ${{ inputs.BUILDARTIFACT }}
-          BUILDCCACHE: ${{ inputs.BUILDCCACHE }}
           DEBUGBUILDCCACHE: ${{ inputs.DEBUGBUILDCCACHE }}
           DEBUGKERNELBUILD: ${{ inputs.DEBUGKERNELBUILD }}
         run: |
@@ -492,6 +582,11 @@ jobs:
           printf '└─ [Info] 📌 %-24s : %s\n' "DroidSpaces"                 "$DROIDSPACES"
           printf '└─ [Info] 📌 %-24s : %s\n' "Synchronization Primitives"  "$NTSYNC"
           printf '└─ [Info] 📌 %-24s : %s\n' "Re-Kernel"                   "$REKERNEL"
+          printf '└─ [Info] 📌 %-24s : %s\n' "BORE Scheduler"              "$BORE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "BORE Runtime Default"        "$RUNTIMEBORE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "ADIOS I/O Scheduler"         "$ADIOS"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Build Profile"               "$PROFILE"
+          printf '└─ [Info] 📌 %-24s : %s\n' "Clean Space"                 "$CLEANSPACE"
           printf '└─ [Info] 📌 %-24s : %s\n' "Kernel Suffix"               "$KERNELSUFFIX"
           printf '└─ [Info] 📌 %-24s : %s\n' "Kernel Build Time"           "$KERNELBUILDTIME"
           printf '└─ [Info] 📌 %-24s : %s\n' "Attribution"                 "$ATTR"
@@ -834,7 +929,7 @@ jobs:
 
       - name: 📥 Restore Public Compiler Cache
         id: ccache-public
-        if: ${{ inputs.BUILDCCACHE }}
+        if: ${{ env.BUILDCCACHE == 'Enabled' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AOSPSOURCE: ${{ inputs.AOSPSOURCE }}
@@ -945,7 +1040,7 @@ jobs:
       - name: 💾 Restore Compiler Cache
         id: ccache-restore
         # Only Runs When the Public Release Cache was Not Restored
-        if: ${{ inputs.BUILDCCACHE && steps.ccache-public.outputs.restored != 'true' }}
+        if: ${{ env.BUILDCCACHE == 'Enabled' && steps.ccache-public.outputs.restored != 'true' }}
         uses: actions/cache@v6
         with:
           path: .ccache
@@ -960,7 +1055,7 @@ jobs:
             CCache-${{ steps.cpu-info.outputs.cpu }}-${{ inputs.AOSPSOURCE }}-
 
       - name: ⚙️ Configure Compiler Cache / ECS
-        if: ${{ inputs.BUILDCCACHE }}
+        if: ${{ env.BUILDCCACHE == 'Enabled' }}
         shell: bash
         run: |
           # Configure Compiler Cache Environment
@@ -2311,8 +2406,8 @@ jobs:
         shell: bash
         env:
           KERNELMODULE: ${{ steps.kernelversion.outputs.kernelmodule }}
-          DROIDSPACES: ${{ inputs.DROIDSPACES }}
-          NTSYNC: ${{ inputs.NTSYNC }}
+          DROIDSPACES: ${{ contains(inputs.LINUXCNTSYNC, 'DroidSpaces') }}
+          NTSYNC: ${{ contains(inputs.LINUXCNTSYNC, 'NTSync') }}
         run: |
           # Apply DroidSpaces SYSVIPC Injection Only When Enabled
           if [[ "$DROIDSPACES" == "true" ]]; then
@@ -2527,14 +2622,14 @@ jobs:
         id: adios
         uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/ADIOS
         with:
-          ADIOS: ${{ vars.AOSPADIOS || 'true' }}
+          ADIOS: ${{ inputs.ADIOS }}
 
       - name: 🧠 BORE Scheduler Integration
         uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/BORE-Scheduler
         with:
-          BORE: ${{ vars.AOSPBORE || 'true' }}
-          # Enabled by Default so BORE is Active at Boot (Set AOSPDEFAULTBORE to Disabled to Turn Off)
-          DEFAULTBORE: ${{ vars.AOSPDEFAULTBORE || 'Enabled' }}
+          BORE: ${{ needs.prepare.outputs.bore }}
+          # Enabled Only by the 'Default-Runtime-BORE' Profile
+          DEFAULTBORE: ${{ env.RUNTIMEBORE }}
 
       - name: ⚙️ Kernel Configuration
         # Single Owner of Every Defconfig Write in This Workflow
@@ -2548,8 +2643,8 @@ jobs:
           BBG: ${{ inputs.BBG }}
           BETTERNET: ${{ inputs.BETTERNET }}
           BBR: ${{ inputs.BBR }}
-          DROIDSPACES: ${{ inputs.DROIDSPACES }}
-          NTSYNC: ${{ inputs.NTSYNC }}
+          DROIDSPACES: ${{ contains(inputs.LINUXCNTSYNC, 'DroidSpaces') }}
+          NTSYNC: ${{ contains(inputs.LINUXCNTSYNC, 'NTSync') }}
           REKERNEL: ${{ inputs.REKERNEL }}
           ADIOS: ${{ steps.adios.outputs.adios }}
         run: |
@@ -2698,7 +2793,7 @@ jobs:
           fi
 
           # NoMount Kernel Support (Stable and Dev Share the Same Kernel Option)
-          if [[ "$NOMOUNT" == "NoMount" || "$NOMOUNT" == "NoMount-Dev" ]]; then
+          if [[ "$NOMOUNT" == "Master" || "$NOMOUNT" == "Dev" ]]; then
             SETCONFIG "CONFIG_NOMOUNT=y"
             echo "└─ [Info] 🎉 NoMount Kernel Configuration Enabled"
           else
@@ -3209,12 +3304,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 🔍 Verify BORE Scheduler
-        if: ${{ !inputs.DEBUGKERNELBUILD }}
+        if: ${{ !inputs.DEBUGKERNELBUILD && needs.prepare.outputs.bore == 'true' }}
         uses: ./work/AndreiMikh-Kernel-Lab/.github/actions/BORE-Scheduler
         with:
           MODE: Verify
-          BORE: ${{ vars.AOSPBORE || 'true' }}
-          DEFAULTBORE: ${{ vars.AOSPDEFAULTBORE || 'Enabled' }}
+          BORE: ${{ needs.prepare.outputs.bore }}
+          DEFAULTBORE: ${{ env.RUNTIMEBORE }}
 
       - name: 🔎 Verify Kernel Build Metadata
         id: kernelverify
@@ -3745,7 +3840,7 @@ jobs:
 
       - name: ☁️ Upload Public Compiler Cache
         # Debug Builds Never Compile, so there is Nothing Worth Caching
-        if: ${{ inputs.BUILDCCACHE && !inputs.DEBUGKERNELBUILD }}
+        if: ${{ env.BUILDCCACHE == 'Enabled' && !inputs.DEBUGKERNELBUILD }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -3905,3 +4000,4 @@ jobs:
           echo "└─ [Info] 📊 Runner Storage After Cleanup :"
           df -h /
           echo "└─ [Result] 🎉 Failure Cleanup Complete"
+          
