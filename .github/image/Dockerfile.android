@@ -1,0 +1,45 @@
+# Android/JVM toolchain on top of the shared base: SDK 37, NDK 27.2 / 29 / 30,
+# cmake, Gradle and the kpm tools. ADD unpacks the tar extracted from the old
+# image, so nothing is downloaded during the build. NDK r30 is the exception: it
+# arrives as a zip staged by build-images.sh, because sdkmanager cannot reach
+# dl.google.com from that network.
+#
+# Stage 0 exists only to unpack that zip, so the 738 MB archive stays out of the
+# final image.
+
+FROM forgejo-ci/base:1 AS ndk
+
+# The carved image only carries NDK 27.2 and 29, but app/build.gradle.kts pins
+# ndkVersion = 30.0.16248370 (android-ndk-r30). Without it Gradle stops at
+# "Preparing Install NDK (Side by side) 30.0.16248370" and tries to download the
+# archive mid-build.
+ADD ndk-r30-linux.zip /tmp/ndk-r30-linux.zip
+RUN set -eux; \
+    tmp="$(mktemp -d)"; \
+    unzip -q /tmp/ndk-r30-linux.zip -d "$tmp"; \
+    src="$(find "$tmp" -maxdepth 2 -name source.properties -printf '%h\n' | head -n 1)"; \
+    test -n "$src"; \
+    grep -q '^Pkg.Revision = 30\.0\.16248370$' "$src/source.properties"; \
+    mv "$src" /opt/ndk-r30; \
+    rm -rf "$tmp" /tmp/ndk-r30-linux.zip
+
+
+FROM forgejo-ci/base:1
+
+ADD android.tar /
+RUN rm -f /android.tar
+
+COPY --from=ndk /opt/ndk-r30 /opt/android-sdk/ndk/30.0.16248370
+
+# cargo-ndk jobs (ksud, ksuinit) stay on 27.2: the manager picks its NDK through
+# Gradle's ndkVersion, so ANDROID_NDK_HOME only affects the Rust cross-builds.
+ENV ANDROID_SDK_ROOT=/opt/android-sdk \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_NDK_HOME=/opt/android-sdk/ndk/27.2.12479018 \
+    PATH=/opt/gradle/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/opt/android-sdk/build-tools/37.0.0:/opt/android-sdk/cmake/3.31.6/bin:${PATH}
+
+RUN set -eux; \
+    gradle --version | head -3; \
+    test -x "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"; \
+    test -d /opt/android-sdk/ndk/29.0.14206865; \
+    test -x /opt/android-sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
