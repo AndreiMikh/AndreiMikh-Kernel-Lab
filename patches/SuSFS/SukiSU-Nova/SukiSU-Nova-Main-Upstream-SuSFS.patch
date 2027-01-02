@@ -34,7 +34,7 @@ index 3d4c635..e121787 100644
  
  ifeq ($(CONFIG_KPM),y)
 diff --git a/kernel/Kconfig b/kernel/Kconfig
-index 61253b8..d135fe3 100644
+index 61253b8..423fe6e 100644
 --- a/kernel/Kconfig
 +++ b/kernel/Kconfig
 @@ -2,7 +2,6 @@ menu "KernelSU"
@@ -45,7 +45,7 @@ index 61253b8..d135fe3 100644
  	default y
  	help
  	  Enable kernel-level root privileges on Android System.
-@@ -53,12 +52,106 @@ config KSU_DISABLE_POLICY
+@@ -53,12 +52,110 @@ config KSU_DISABLE_POLICY
  	  Escalation will always use the default full root profile, and
  	  non-root handling will follow the global umount policy only.
  
@@ -69,9 +69,13 @@ index 61253b8..d135fe3 100644
 +	help
 +	  - Allow hiding the user-defined path and all its sub-paths from various system calls.
 +	  - Use "add_sus_path_loop" instead of "add_sus_path" if the user-defined path is frequently modified.
++	  - By using sus_path_uid_filter via ksu_susfs tool, users can define which uid can see the sus paths,
++	    all root allowed apps can see the sus paths by default.
 +	  - Use with cautious as it may cause performance loss and will be vulnerable to side channel attacks,
-+	  	just disable this feature if it doesn't work for you or you don't need it at all.
-+	  - Effective only on zygote/zygote_next spawned user app process that is marked with TIF_PROC_UMOUNTED.
++	    just disable this feature if it doesn't work for you or you don't need it at all.
++	  - Effective when both of the following conditions are met:
++	    1. Target process with (uid % 100000) >= 10000.
++	    2. Target process uid is NOT scoped with sus_path_uid_filter.
 +
 +config KSU_SUSFS_SUS_MOUNT
 +	bool "Enable to hide suspicious mounts"
@@ -79,7 +83,7 @@ index 61253b8..d135fe3 100644
 +	default y
 +	help
 +	  - Automatically assign fake mnt_id and fake mnt_group_id for mounts mounted by ksu process until
-+	    /sdcard is  decrypted, this is to evade from mnt_id/mnt_group_id gap detections.
++	    /sdcard is decrypted, this is to evade from mnt_id/mnt_group_id gap detections.
 +	  - Allow hiding all sus mounts from /proc/self/[mounts|mountinfo|mountstat] for non-su processes.
 +	  - Effective only on zygote/zygote_next spawned user app process that is marked with TIF_PROC_UMOUNTED.
 +
@@ -178,7 +182,7 @@ index afbe87d..6fc439d 100644
 +
  # Keep a new line here!! Because someone may append config
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2d..a323c83 100644
+index 5941f2d..274b313 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -6,6 +6,7 @@
@@ -273,7 +277,7 @@ index 5941f2d..a323c83 100644
  #ifdef CONFIG_KSU_DEBUG
      pr_alert("*************************************************************");
      pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
-@@ -161,89 +124,54 @@ int __init kernelsu_init(void)
+@@ -161,69 +124,33 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -283,90 +287,83 @@ index 5941f2d..a323c83 100644
 +#endif // #ifdef CONFIG_KSU_SUSFS
  
      ksu_feature_init();
--    ksu_sulog_init();
--    ksu_adb_root_init();
++
++    ksu_supercalls_init();
++    ksu_app_profile_init();
++
++    // Formerly registered through syscall_hook_manager_init(), which is gone.
++    ksu_sucompat_init();
++    ksu_setuid_hook_init();
++
+     ksu_sulog_init();
+     ksu_adb_root_init();
 -    ksu_lsm_hook_init();
--    ksu_selinux_hide_init();
--    ksu_avc_spoof_init();
--    ksu_shell_su_adb_only_init();
+     ksu_selinux_hide_init();
+     ksu_avc_spoof_init();
+     ksu_shell_su_adb_only_init();
  
-     ksu_supercalls_init();
-     ksu_app_profile_init();
--    ksu_extension_init();
--    ksu_extension_register_all();
--
+-    ksu_supercalls_init();
+-    ksu_app_profile_init();
+     ksu_extension_init();
+     ksu_extension_register_all();
+ 
 -    if (ksu_late_loaded) {
 -        pr_info("late load mode, skipping kprobe hooks\n");
- 
+-
 -        apply_kernelsu_rules();
 -        cache_sid();
 -        setup_ksu_cred();
-+    ksu_sucompat_init();
- 
+-
 -        // Grant current process (ksud late-load) root
 -        // with KSU SELinux domain before enforcing SELinux, so it
 -        // can continue to access /data/app etc. after enforcement.
 -        escape_to_root_for_init();
-+    ksu_setuid_hook_init();
- 
+-
 -        ksu_allowlist_init();
 -        ksu_load_allow_list();
 -        ksu_dynamic_manager_load();
 -
 -        ksu_stop_ksud_execve_hook();
 -        ksu_syscall_hook_manager_init();
-+    ksu_sulog_init();
- 
+-
 -        ksu_throne_tracker_init();
 -        ksu_observer_init();
 -        ksu_file_wrapper_init();
-+    ksu_adb_root_init();
- 
+-
 -        ksu_boot_completed = true;
 -        track_throne(false);
-+    ksu_selinux_hide_init();
- 
+-
 -        ksu_avc_spoof_late_init();
 -        ksu_feature_apply_forced();
 -        ksu_extension_apply_forced();
-+    ksu_avc_spoof_init();
- 
+-
 -        if (!getenforce()) {
 -            pr_info("Permissive SELinux, enforcing\n");
 -            setenforce(true);
 -        }
-+    ksu_shell_su_adb_only_init();
- 
+-
 -    } else {
 -        ksu_syscall_hook_manager_init();
-+    ksu_extension_init();
-+    ksu_extension_register_all();
-+    // Must run after register_all(); see ksu_extension_apply_forced().
-+    ksu_extension_apply_forced();
- 
+-
 -        ksu_allowlist_init();
-+    ksu_allowlist_init();
- 
+-
 -        ksu_throne_tracker_init();
-+    ksu_throne_tracker_init();
- 
+-
 -        ksu_ksud_init();
-+    ksu_ksud_init();
- 
+-
 -        ksu_preinit_init();
-+    ksu_preinit_init();
- 
+-
 -        ksu_file_wrapper_init();
 -    }
++    ksu_allowlist_init();
++    ksu_throne_tracker_init();
++    ksu_ksud_init();
++    ksu_preinit_init();
 +    ksu_file_wrapper_init();
  
--#ifdef MODULE
--#ifndef CONFIG_KSU_DEBUG
--    kobject_del(&THIS_MODULE->mkobj.kobj);
--#endif
--#endif
-     return 0;
- }
+ #ifdef MODULE
+ #ifndef CONFIG_KSU_DEBUG
+@@ -235,30 +162,22 @@ int __init kernelsu_init(void)
  
  void __exit kernelsu_exit(void)
  {
@@ -380,41 +377,32 @@ index 5941f2d..a323c83 100644
 -        ksu_preinit_exit();
 -    }
 +    ksu_ksud_exit();
-+
 +    ksu_preinit_exit();
  
      // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
      synchronize_rcu();
-@@ -256,13 +184,23 @@ void __exit kernelsu_exit(void)
-     ksu_allowlist_exit();
  
+-    // Phase 2: Now safe to release data structures
+     ksu_observer_exit();
+-
+     ksu_throne_tracker_exit();
+-
+     ksu_allowlist_exit();
+-
      ksu_shell_su_adb_only_exit();
-+
      ksu_avc_spoof_exit();
-+
      ksu_selinux_hide_exit();
 -    ksu_lsm_hook_exit();
-+
 +    ksu_sucompat_exit();
-+
 +    ksu_setuid_hook_exit();
-+
      ksu_adb_root_exit();
-+
      ksu_sulog_exit();
-+
      ksu_feature_exit();
-+
-     ksu_module_blacklist_exit();
-+
-     ksu_extension_exit();
- 
-     put_cred(ksu_cred);
 diff --git a/kernel/feature/adb_root.c b/kernel/feature/adb_root.c
-index 5945bd1..3535ab2 100644
+index 5945bd1..9aeea9e 100644
 --- a/kernel/feature/adb_root.c
 +++ b/kernel/feature/adb_root.c
-@@ -9,9 +9,12 @@
+@@ -9,9 +9,13 @@
  #include <linux/ptrace.h>
  #include <linux/static_key.h>
  #include <linux/slab.h>
@@ -424,15 +412,16 @@ index 5945bd1..3535ab2 100644
  #include "adb_root.h"
  #include "arch.h"
 +#include "policy/app_profile.h"
++#include "util.h"
  #include "policy/feature.h"
  #include "selinux/selinux.h"
  
-@@ -19,32 +22,16 @@
+@@ -19,29 +23,9 @@
  
  DEFINE_STATIC_KEY_FALSE(ksu_adb_root);
  
 -static long is_exec_adbd(const char __user *filename_user)
-+static inline long is_exec_adbd(const char *filename)
++static inline bool is_exec_adbd(const char *filename)
  {
 -    static const char kAdbd[] = "/adbd";
 -    static const size_t kAdbdLen = sizeof(kAdbd) - 1;
@@ -453,26 +442,18 @@ index 5945bd1..3535ab2 100644
 -    if (ret < kAdbdLen || ret >= sizeof(buf) || memcmp(buf + ret - kAdbdLen, kAdbd, kAdbdLen + 1) != 0) {
 -        return 0;
 -    }
-+    if (strstr(filename, "adbd"))
-+        pr_info("is_exec_adbd() => filename: %s\n", filename);
- 
+-
 -    return 1;
-+    return (susfs_starts_with(filename, "/apex/") &&
-+                susfs_ends_with(filename, "/adbd"));
++    return susfs_ends_with(filename, "/adbd");
  }
  
--static long is_libadbroot_ok()
-+static long is_libadbroot_ok(void)
- {
-     static const char kLibAdbRoot[] = "/data/adb/ksu/lib/libadbroot.so";
-     struct path path;
-@@ -64,14 +51,16 @@ static long is_libadbroot_ok()
+ static long is_libadbroot_ok()
+@@ -64,13 +48,13 @@ static long is_libadbroot_ok()
      return ret;
  }
  
 -static long setup_ld_preload(struct pt_regs *regs, unsigned long *envp_p)
-+static long setup_ld_preload(void ***envp_user_ptr)
-+//static long setup_ld_preload(struct pt_regs *regs)
++static long setup_ld_preload(unsigned long *envp_p)
  {
      static const char kLdPreload[] = "LD_PRELOAD=/data/adb/ksu/lib/libadbroot.so";
      static const char kLdLibraryPath[] = "LD_LIBRARY_PATH=/data/adb/ksu/lib";
@@ -481,62 +462,32 @@ index 5945bd1..3535ab2 100644
 -    unsigned long stackp = user_stack_pointer(regs);
 +    unsigned long stackp = current_user_stack_pointer();
      unsigned long envp, ld_preload_p, ld_library_path_p;
-+    unsigned long *envp_p = (unsigned long)envp_user_ptr;
      unsigned long *tmp_env_p = NULL, *tmp_env_p2 = NULL;
      size_t env_count = 0, total_size;
-     long ret;
-@@ -81,14 +70,14 @@ static long setup_ld_preload(struct pt_regs *regs, unsigned long *envp_p)
-     ld_preload_p = stackp = ALIGN_DOWN(stackp - sizeof(kLdPreload), 8);
-     ret = copy_to_user(ld_preload_p, kLdPreload, sizeof(kLdPreload));
-     if (ret != 0) {
--        pr_warn("write ld_preload when adb_root_handle_execve failed: %ld\n", ret);
-+        pr_warn("write ld_preload when adb_root_handle_execveat failed: %ld\n", ret);
-         return -EFAULT;
-     }
- 
-     ld_library_path_p = stackp = ALIGN_DOWN(stackp - sizeof(kLdLibraryPath), 8);
-     ret = copy_to_user(ld_library_path_p, kLdLibraryPath, sizeof(kLdLibraryPath));
-     if (ret != 0) {
--        pr_warn("write ld_library_path when adb_root_handle_execve failed: %ld\n", ret);
-+        pr_warn("write ld_library_path when adb_root_handle_execveat failed: %ld\n", ret);
-         return -EFAULT;
-     }
- 
-@@ -102,7 +91,7 @@ static long setup_ld_preload(struct pt_regs *regs, unsigned long *envp_p)
-         tmp_env_p = tmp_env_p2;
-         ret = copy_from_user(&tmp_env_p[env_count], envp + env_count * kPtrSize, kReadEnvBatch * kPtrSize);
-         if (ret < 0) {
--            pr_warn("Access envp when adb_root_handle_execve failed: %ld\n", ret);
-+            pr_warn("Access envp when adb_root_handle_execveat failed: %ld\n", ret);
-             ret = -EFAULT;
-             goto out_release_env_p;
-         }
-@@ -157,9 +146,9 @@ out_release_env_p:
+@@ -157,9 +141,9 @@ out_release_env_p:
      return ret;
  }
  
 -static long do_ksu_adb_root_handle_execve(const char __user *filename_user, struct pt_regs *regs, unsigned long *envp_p)
-+static long do_ksu_adb_root_handle_execveat(const char *filename, void ***envp_user_ptr)
++static long do_ksu_adb_root_handle_execveat(const char *filename, unsigned long *envp_p)
  {
 -    if (likely(is_exec_adbd(filename_user) != 1)) {
-+    if (likely(is_exec_adbd(filename) != 1)) {
++    if (likely(!is_exec_adbd(filename))) {
          return 0;
      }
  
-@@ -167,30 +156,25 @@ static long do_ksu_adb_root_handle_execve(const char __user *filename_user, stru
+@@ -167,7 +151,7 @@ static long do_ksu_adb_root_handle_execve(const char __user *filename_user, stru
          return 0;
      }
  
 -    long ret = setup_ld_preload(regs, envp_p);
-+    long ret = setup_ld_preload(envp_user_ptr);
++    long ret = setup_ld_preload(envp_p);
      if (ret) {
          return ret;
      }
- 
-     pr_info("escape to root for adb\n");
-     escape_to_root_for_adb_root();
--    return 0;
--}
+@@ -177,20 +161,10 @@ static long do_ksu_adb_root_handle_execve(const char __user *filename_user, stru
+     return 0;
+ }
  
 -long ksu_adb_root_handle_execve(struct pt_regs *regs)
 -{
@@ -544,25 +495,21 @@ index 5945bd1..3535ab2 100644
 -        return do_ksu_adb_root_handle_execve((const char __user *)PT_REGS_SYSCALL_PARM1(regs), regs,
 -                                             (unsigned long *)&PT_REGS_PARM3(regs));
 -    }
-+    ret = escape_with_root_profile();
-+    if (ret)
-+        pr_err("escape_with_root_profile() failed: %d\n", (int)ret);
-+
-     return 0;
- }
- 
+-    return 0;
+-}
+-
 -long ksu_adb_root_handle_execveat(struct pt_regs *regs)
-+long ksu_adb_root_handle_execveat(const char *filename, void ***envp_user_ptr)
++long ksu_adb_root_handle_execveat(const char *filename, unsigned long *envp_p)
  {
      if (static_branch_unlikely(&ksu_adb_root)) {
 -        return do_ksu_adb_root_handle_execve((const char __user *)PT_REGS_PARM2(regs), regs,
 -                                             (unsigned long *)&PT_REGS_SYSCALL_PARM4(regs));
-+        return do_ksu_adb_root_handle_execveat(filename, envp_user_ptr);
++        return do_ksu_adb_root_handle_execveat(filename, envp_p);
      }
      return 0;
  }
 diff --git a/kernel/feature/adb_root.h b/kernel/feature/adb_root.h
-index 154a466..ac113ea 100644
+index 154a466..f67603b 100644
 --- a/kernel/feature/adb_root.h
 +++ b/kernel/feature/adb_root.h
 @@ -2,8 +2,7 @@
@@ -571,7 +518,7 @@ index 154a466..ac113ea 100644
  
 -long ksu_adb_root_handle_execve(struct pt_regs *regs);
 -long ksu_adb_root_handle_execveat(struct pt_regs *regs);
-+long ksu_adb_root_handle_execveat(const char *filename, void __user ***envp_user_ptr);
++long ksu_adb_root_handle_execveat(const char *filename, unsigned long *envp_p);
  
  void ksu_adb_root_init(void);
  
@@ -611,26 +558,10 @@ index 7e337ab..8b6e0b3 100644
      pr_info("handle umount for uid: %d, pid: %d\n", new_uid, current->pid);
  
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index f6cf641..a9ed3bb 100644
+index a2c3505..ffb6b73 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
-@@ -1,7 +1,4 @@
- #include "selinux_hide.h"
--#include "infra/symbol_resolver.h"
--#include "linux/jump_label.h"
--#include "linux/rcupdate.h"
- #include "selinux/sepolicy.h"
- #include "selinux/selinux.h"
- #include "ss/policydb.h"
-@@ -21,6 +18,7 @@
- #include <linux/mutex.h>
- #include <linux/security.h>
- #include <linux/xattr.h>
-+#include <linux/version.h>
- // security/selinux/include/security.h
- #include <security.h>
- #include <ss/context.h>
-@@ -29,434 +27,18 @@
+@@ -30,646 +30,20 @@
  #include <ss/conditional.h>
  #include "avc.h"
  #include "klog.h" // IWYU pragma: keep
@@ -640,12 +571,13 @@ index f6cf641..a9ed3bb 100644
  #include "ksu.h"
  #include "policy/feature.h"
 -#include "hook/lsm_hook.h"
--#include "util.h"
+ #include "util.h"
  
  static DEFINE_MUTEX(selinux_hide_mutex);
 -static bool ksu_selinux_hide_enabled __read_mostly = false;
 -static bool ksu_selinux_hide_running __read_mostly = false;
 -static bool ksu_selinux_hide_keep_backup __read_mostly = false;
++// Consumed by the SuSFS selinuxfs hooks (50_add_susfs patch): keep these non-static.
 +bool ksu_selinux_hide_enabled __read_mostly = false;
 +bool ksu_selinux_hide_running __read_mostly = false;
  
@@ -682,8 +614,8 @@ index f6cf641..a9ed3bb 100644
 -static int security_sid_to_context_with_policy(struct selinux_policy *policy, u32 sid, char **scontext,
 -                                               u32 *scontext_len);
 -static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid);
--static void security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid, u32 tsid, u16 tclass,
--                                                 struct av_decision *avd);
+-static int security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid, bool s_from_backup, u32 tsid,
+-                                                bool t_from_backup, u16 tclass, struct av_decision *avd);
 -static void (*security_dump_masked_av_fn)(struct policydb *policydb, struct context *scontext, struct context *tcontext,
 -                                          u16 tclass, u32 permissions, const char *reason) = NULL;
 -static void (*context_struct_compute_av_fn)(struct policydb *policydb, struct context *scontext,
@@ -701,6 +633,13 @@ index f6cf641..a9ed3bb 100644
 -
 -static write_op_fn *context_write, *access_write;
 -static write_op_fn orig_context_write, orig_access_write;
+-
+-// https://cs.android.com/android/_/android/kernel/common/+/e67b79850fcc4eb5816d69d34fd82aeda350aca7
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+-#define ksu_security_sid_to_context_compat(...) security_sid_to_context(__VA_ARGS__)
+-#else
+-#define ksu_security_sid_to_context_compat(...) security_sid_to_context(&selinux_state, __VA_ARGS__)
+-#endif
 -
 -#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
 -#define ksu_security_bounded_transition_compat(...) security_bounded_transition(__VA_ARGS__)
@@ -720,22 +659,34 @@ index f6cf641..a9ed3bb 100644
 -{
 -    // apply to all app uids
 -    if (likely(current_uid().val < 10000)) {
--        return orig_context_write(file, buf, size);
+-        return READ_ONCE(orig_context_write)(file, buf, size);
 -    }
 -    char *canon = NULL;
--    u32 sid, len;
+-    u32 sid = SECSID_NULL, backup_sid = SECSID_NULL, len = 0;
 -    ssize_t length;
+-    int live_rc = 0;
 -
 -    length =
 -        ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
 -    if (length)
 -        goto out;
--    length = security_context_to_sid_with_policy(backup_sepolicy, buf, size, &sid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
--    if (length) {
--        goto out;
--    }
 -
--    length = security_sid_to_context_with_policy(backup_sepolicy, sid, &canon, &len);
+-    // Share the live sid2str cache with proc/xattr readers after backup validation
+-    length = security_context_to_sid_live(buf, size, &sid);
+-    if (length == -EAGAIN) {
+-        length = security_context_to_sid_with_policy(backup_sepolicy, buf, size, &backup_sid, SECSID_NULL, GFP_KERNEL,
+-                                                     &sid, &live_rc);
+-        if (length)
+-            goto out;
+-        if (live_rc)
+-            length = security_sid_to_context_with_policy(backup_sepolicy, backup_sid, &canon, &len);
+-        else
+-            length = ksu_security_sid_to_context_compat(sid, &canon, &len);
+-    } else if (length) {
+-        goto out;
+-    } else {
+-        length = ksu_security_sid_to_context_compat(sid, &canon, &len);
+-    }
 -    if (length)
 -        goto out;
 -
@@ -754,12 +705,27 @@ index f6cf641..a9ed3bb 100644
 -    return length;
 -}
 -
+-static int resolve_access_context_sid(const char *scontext, u32 scontext_len, u32 *sid, bool *from_backup)
+-{
+-    int rc;
+-
+-    *from_backup = false;
+-    rc = security_context_to_sid_live(scontext, scontext_len, sid);
+-    if (rc == -EAGAIN) {
+-        *from_backup = true;
+-        rc = security_context_to_sid_with_policy(backup_sepolicy, scontext, scontext_len, sid, SECSID_NULL, GFP_KERNEL,
+-                                                 NULL, NULL);
+-    }
+-    return rc;
+-}
+-
 -static ssize_t my_write_access(struct file *file, char *buf, size_t size)
 -{
 -    // apply to all app uids
 -    if (likely(current_uid().val < 10000)) {
--        return orig_access_write(file, buf, size);
+-        return READ_ONCE(orig_access_write)(file, buf, size);
 -    }
+-    bool s_from_backup = false, t_from_backup = false;
 -    char *scon = NULL, *tcon = NULL;
 -    u32 ssid, tsid, sconlen, tconlen;
 -    u16 tclass;
@@ -787,19 +753,28 @@ index f6cf641..a9ed3bb 100644
 -    sconlen = strlen(scon);
 -    tconlen = strlen(tcon);
 -
--    length =
--        security_context_to_sid_with_policy(backup_sepolicy, scon, sconlen, &ssid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
--    if (length) {
+-    length = resolve_access_context_sid(scon, sconlen, &ssid, &s_from_backup);
+-    if (length)
 -        goto out;
--    }
 -
--    length =
--        security_context_to_sid_with_policy(backup_sepolicy, tcon, tconlen, &tsid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
--    if (length) {
+-    length = resolve_access_context_sid(tcon, tconlen, &tsid, &t_from_backup);
+-    if (length)
 -        goto out;
--    }
 -
--    security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);
+-    if (security_compute_av_user_with_policy(backup_sepolicy, ssid, s_from_backup, tsid, t_from_backup, tclass, &avd) ==
+-        -ESTALE) {
+-        length = security_context_to_sid_with_policy(backup_sepolicy, scon, sconlen, &ssid, SECSID_NULL, GFP_KERNEL,
+-                                                     NULL, NULL);
+-        if (length)
+-            goto out;
+-
+-        length = security_context_to_sid_with_policy(backup_sepolicy, tcon, tconlen, &tsid, SECSID_NULL, GFP_KERNEL,
+-                                                     NULL, NULL);
+-        if (length)
+-            goto out;
+-
+-        security_compute_av_user_with_policy(backup_sepolicy, ssid, true, tsid, true, tclass, &avd);
+-    }
 -
 -    // stock reads 1; a loader load_policy may have bumped the backup before we load
 -    avd.seqno = 1;
@@ -1004,9 +979,7 @@ index f6cf641..a9ed3bb 100644
 -    if (rc == -EINVAL) {
 -        struct audit_buffer *ab;
 -        size_t audit_size = value ? size : 0;
-+DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);
-+struct page *fake_status = NULL;
- 
+-
 -        if (!audit_log_n_untrustedstring_fn)
 -            goto call_orig;
 -
@@ -1062,15 +1035,186 @@ index f6cf641..a9ed3bb 100644
 -    return 0;
 -}
 -
+-// https://github.com/torvalds/linux/commit/749153636643aaa793f14e84e864fdaf5ed0620d
+-// clang-format off
+-#define ksu_level_datum_level(lev)                                                                                     \
+-    _Generic((lev)->level, struct mls_level *: (lev)->level, struct mls_level: &(lev)->level)
+-// clang-format on
+-
+-static bool sidtab_entry_visible_in_backup_slow(struct policydb *live_db, struct policydb *backup_db,
+-                                                const struct context *ctx)
+-{
+-    struct user_datum *usr;
+-    struct role_datum *role;
+-    struct type_datum *typ;
+-    struct context backup_ctx;
+-    const char *name;
+-
+-    if (live_db->mls_enabled != backup_db->mls_enabled)
+-        return false;
+-    if (!ctx->user || ctx->user > live_db->p_users.nprim || !ctx->role || ctx->role > live_db->p_roles.nprim ||
+-        !ctx->type || ctx->type > live_db->p_types.nprim)
+-        return false;
+-
+-    name = sym_name(live_db, SYM_TYPES, ctx->type - 1);
+-    if (!name)
+-        return false;
+-    typ = symtab_search(&backup_db->p_types, name);
+-    if (!typ || typ->attribute)
+-        return false;
+-    name = sym_name(live_db, SYM_ROLES, ctx->role - 1);
+-    if (!name)
+-        return false;
+-    role = symtab_search(&backup_db->p_roles, name);
+-    if (!role)
+-        return false;
+-    name = sym_name(live_db, SYM_USERS, ctx->user - 1);
+-    if (!name)
+-        return false;
+-    usr = symtab_search(&backup_db->p_users, name);
+-    if (!usr)
+-        return false;
+-
+-    backup_ctx = *ctx;
+-    backup_ctx.user = usr->value;
+-    backup_ctx.role = role->value;
+-    backup_ctx.type = typ->value;
+-    if (backup_db->mls_enabled) {
+-        int l;
+-
+-        for (l = 0; l < 2; l++) {
+-            const struct mls_level *lev_mls;
+-            struct level_datum *lev;
+-            u32 sens = ctx->range.level[l].sens;
+-
+-            if (!sens || sens > live_db->p_levels.nprim)
+-                return false;
+-            name = sym_name(live_db, SYM_LEVELS, sens - 1);
+-            if (!name)
+-                return false;
+-            lev = symtab_search(&backup_db->p_levels, name);
+-            if (!lev)
+-                return false;
+-            lev_mls = ksu_level_datum_level(lev);
+-            if (!lev_mls || !lev_mls->sens || lev_mls->sens > backup_db->p_levels.nprim ||
+-                !sym_name(backup_db, SYM_LEVELS, lev_mls->sens - 1))
+-                return false;
+-            backup_ctx.range.level[l].sens = lev_mls->sens;
+-        }
+-    }
+-    return policydb_context_isvalid(backup_db, &backup_ctx) != 0;
+-}
+-
+-// https://cs.android.com/android/_/android/kernel/common/+/66f8e2f03c02e812002f8e9e465681cc62edda5b
+-static int security_sidtab_hash_stats_filtered(struct selinux_policy *backup, char *page)
+-{
+-    struct selinux_policy *policy;
+-    struct policydb *live_db, *backup_db;
+-    struct sidtab *sidtab;
+-    struct sidtab_entry *entry;
+-    u32 orig_users, orig_roles, orig_types;
+-    bool fast_type_mark;
+-    unsigned int i;
+-    unsigned int cur_bucket = 0;
+-    int chain_len = 0;
+-    int slots_used = 0;
+-    int entries = 0;
+-    int max_chain_len = 0;
+-
+-    rcu_read_lock();
+-    policy = rcu_dereference(selinux_state.policy);
+-    if (unlikely(!policy || !policy->sidtab)) {
+-        rcu_read_unlock();
+-        return -EINVAL;
+-    }
++DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);
++struct page *fake_status = NULL;
+ 
+-    live_db = &policy->policydb;
+-    backup_db = &backup->policydb;
+-    orig_users = backup_db->p_users.nprim;
+-    orig_roles = backup_db->p_roles.nprim;
+-    orig_types = backup_db->p_types.nprim;
+-    fast_type_mark = orig_types && orig_types <= live_db->p_types.nprim &&
+-                     ksu_type_is_original(live_db, policy->latest_granting, 1) > 0;
+-
+-    sidtab = policy->sidtab;
+-    hash_for_each_rcu (sidtab->context_to_sid, i, entry, list) {
+-        const struct context *ctx = &entry->context;
+-
+-        if (unlikely(ctx->len))
+-            continue;
+-        if (likely(fast_type_mark)) {
+-            if (!ctx->type || ctx->type > orig_types || !ctx->user || ctx->user > orig_users || !ctx->role ||
+-                ctx->role > orig_roles)
+-                continue;
+-        } else if (!sidtab_entry_visible_in_backup_slow(live_db, backup_db, ctx)) {
+-            continue;
+-        }
+-        entries++;
+-        if (i == cur_bucket) {
+-            chain_len++;
+-            if (chain_len == 1)
+-                slots_used++;
+-        } else {
+-            cur_bucket = i;
+-            if (chain_len > max_chain_len)
+-                max_chain_len = chain_len;
+-            chain_len = 0;
+-        }
+-    }
+-    rcu_read_unlock();
+-
+-    if (chain_len > max_chain_len)
+-        max_chain_len = chain_len;
+-
+-    return scnprintf(page, PAGE_SIZE,
+-                     "entries: %d\nbuckets used: %d/%d\n"
+-                     "longest chain: %d\n",
+-                     entries, slots_used, SIDTAB_HASH_BUCKETS, max_chain_len);
+-}
+-
+-typedef typeof(((struct file_operations *)0)->read) sel_read_sidtab_hash_stats_fn;
+-static sel_read_sidtab_hash_stats_fn orig_sel_read_sidtab_hash_stats, *sel_read_sidtab_hash_stats_slot;
+-
+-static ssize_t my_sel_read_sidtab_hash_stats(struct file *filp, char __user *buf, size_t count, loff_t *ppos)
+-{
+-    sel_read_sidtab_hash_stats_fn orig_read = READ_ONCE(orig_sel_read_sidtab_hash_stats);
+-    struct selinux_policy *backup;
+-    char *page;
+-    ssize_t length;
+-
+-    if (unlikely(!orig_read))
+-        return -EINVAL;
+-
+-    if (likely(current_uid().val < 10000) || !READ_ONCE(ksu_selinux_hide_enabled))
+-        return orig_read(filp, buf, count, ppos);
+-
+-    backup = READ_ONCE(backup_sepolicy);
+-    if (unlikely(!backup))
+-        return orig_read(filp, buf, count, ppos);
+-
+-    page = (char *)__get_free_page(GFP_KERNEL);
+-    if (!page)
+-        return -ENOMEM;
+-
+-    length = security_sidtab_hash_stats_filtered(backup, page);
+-    if (length >= 0)
+-        length = simple_read_from_buffer(buf, count, ppos, page, length);
+-    free_page((unsigned long)page);
+-
+-    return length;
+-}
+-
 -static DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);
 -static struct page *fake_status = NULL;
 -
 -static void initialize_fake_status()
-+void initialize_fake_status()
++void initialize_fake_status(void)
  {
      mutex_lock(&selinux_state.status_lock);
      if (fake_status)
-@@ -467,7 +49,7 @@ static void initialize_fake_status()
+@@ -680,7 +54,7 @@ static void initialize_fake_status()
      }
  
      struct selinux_kernel_status *status = page_address(selinux_state.status_page);
@@ -1079,7 +1223,7 @@ index f6cf641..a9ed3bb 100644
          pr_warn("initialize_fake_status: skip not enforcing\n");
          goto out;
      }
-@@ -480,22 +62,6 @@ static void initialize_fake_status()
+@@ -693,22 +67,6 @@ static void initialize_fake_status()
  
      struct selinux_kernel_status *new_status = page_address(new_page);
      memcpy(new_status, status, sizeof(*status));
@@ -1102,16 +1246,15 @@ index f6cf641..a9ed3bb 100644
  
      fake_status = new_page;
      pr_info("initialize_fake_status initialized: sequence=%d, policyload=%d, enforcing=%d\n", new_status->sequence,
-@@ -505,147 +71,32 @@ out:
+@@ -718,189 +76,14 @@ out:
      mutex_unlock(&selinux_state.status_lock);
  }
  
 -typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
 -static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
 -static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
-+void ksu_selinux_hide_handle_second_stage()
- {
--    int ret = orig_sel_open_handle_status(inode, filp);
+-{
+-    int ret = READ_ONCE(orig_sel_open_handle_status)(inode, filp);
 -    if (ret)
 -        return ret;
 -
@@ -1122,29 +1265,32 @@ index f6cf641..a9ed3bb 100644
 -            return 0;
 -        }
 -    }
-+    initialize_fake_status();
-+    // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
-+    if (fake_status)
-+        static_key_disable(&fake_status_initialize_key.key);
-+    else
-+        pr_warn("selinux_hide: fake status need late initialization\n");
-+}
- 
+-
 -    if (static_branch_unlikely(&fake_status_initialize_key) && !fake_status) {
 -        initialize_fake_status();
 -    }
 -    return 0;
-+void ksu_selinux_hide_handle_post_fs_data()
-+{
-+    static_key_disable(&fake_status_initialize_key.key);
-+    if (!fake_status)
-+        pr_err("selinux_hide: fake status is not initialized after post-fs-data!\n");
- }
- 
+-}
+-
+-static int hook_selinux_write(write_op_fn *slot, write_op_fn *orig, write_op_fn fn)
++static int ksu_selinux_hide_enable(void)
+ {
+-    if (*slot == fn)
+-        return 0;
+-
+-    bool saved_orig = !READ_ONCE(*orig);
+-    if (saved_orig)
+-        WRITE_ONCE(*orig, *slot);
+-    int ret = ksu_patch_text(slot, &fn, sizeof(fn), KSU_PATCH_TEXT_FLUSH_DCACHE);
+-    if (ret && saved_orig)
+-        WRITE_ONCE(*orig, NULL);
+-    return ret;
+-}
+-
 -static void hook_selinux_status_open();
 -static void ksu_selinux_hide_unhook();
- static int ksu_selinux_hide_enable()
- {
+-static int ksu_selinux_hide_enable()
+-{
 -    int ret;
      pr_info("selinux_hide: init selinux hide\n");
      if (!backup_sepolicy) {
@@ -1187,11 +1333,9 @@ index f6cf641..a9ed3bb 100644
 -
 -    context_write = &selinux_write_op[SEL_CONTEXT];
 -    pr_info("selinux_hide: context_write: 0x%lx [%pSb]\n", (unsigned long)*context_write, *context_write);
--    write_op_fn my = my_write_context;
--    orig_context_write = *context_write;
 -    // Keep backup once hooks may run, including failed enable attempts
 -    ksu_selinux_hide_keep_backup = true;
--    ret = ksu_patch_text(context_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+-    ret = hook_selinux_write(context_write, &orig_context_write, my_write_context);
 -    if (ret) {
 -        pr_err("selinux_hide: init: patch_text context_write err: %d\n", ret);
 -        goto unhook;
@@ -1199,12 +1343,34 @@ index f6cf641..a9ed3bb 100644
 -
 -    access_write = &selinux_write_op[SEL_ACCESS];
 -    pr_info("selinux_hide: access_write: 0x%lx [%pSb]\n", (unsigned long)*access_write, *access_write);
--    my = my_write_access;
--    orig_access_write = *access_write;
--    ret = ksu_patch_text(access_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+-    ret = hook_selinux_write(access_write, &orig_access_write, my_write_access);
 -    if (ret) {
 -        pr_err("selinux_hide: init: patch_text access_write err: %d\n", ret);
 -        goto unhook;
+-    }
+-
+-    if (!sel_read_sidtab_hash_stats_slot) {
+-        struct file_operations *stats_ops = find_kernel_symbol_exact("sel_sidtab_hash_stats_ops");
+-        if (stats_ops && stats_ops->read)
+-            sel_read_sidtab_hash_stats_slot = &stats_ops->read;
+-        else
+-            pr_warn("selinux_hide: sel_sidtab_hash_stats_ops not found\n");
+-    }
+-    if (sel_read_sidtab_hash_stats_slot && *sel_read_sidtab_hash_stats_slot != my_sel_read_sidtab_hash_stats) {
+-        sel_read_sidtab_hash_stats_fn my_read = my_sel_read_sidtab_hash_stats;
+-        bool saved_orig = false;
+-
+-        if (!READ_ONCE(orig_sel_read_sidtab_hash_stats)) {
+-            WRITE_ONCE(orig_sel_read_sidtab_hash_stats, *sel_read_sidtab_hash_stats_slot);
+-            saved_orig = true;
+-        }
+-        ret = ksu_patch_text(sel_read_sidtab_hash_stats_slot, &my_read, sizeof(my_read), KSU_PATCH_TEXT_FLUSH_DCACHE);
+-        if (ret) {
+-            pr_err("selinux_hide: init: patch_text sel_read_sidtab_hash_stats err: %d\n", ret);
+-            if (saved_orig)
+-                WRITE_ONCE(orig_sel_read_sidtab_hash_stats, NULL);
+-            goto unhook;
+-        }
 -    }
 -
 -    ret = ksu_lsm_hook(&selinux_setprocattr_hook);
@@ -1218,7 +1384,7 @@ index f6cf641..a9ed3bb 100644
 -        pr_err("selinux_hide: init: selinux_inode_setxattr_hook err: %d\n", ret);
 -        goto unhook;
 -    }
- 
+-
      return 0;
 -
 -unhook:
@@ -1230,25 +1396,33 @@ index f6cf641..a9ed3bb 100644
 -{
 -    int ret;
 -    ksu_lsm_unhook(&selinux_inode_setxattr_hook);
--    if (orig_context_write) {
+-    // Keep originals for callbacks already dispatched or left installed after a failed restore
+-    if (context_write && *context_write == my_write_context) {
 -        ret =
 -            ksu_patch_text(context_write, &orig_context_write, sizeof(orig_context_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
--        orig_context_write = NULL;
 -        if (ret) {
 -            pr_err("selinux_hide: exit: patch_text context_write err: %d\n", ret);
 -        }
 -    }
--    if (orig_access_write) {
+-    if (access_write && *access_write == my_write_access) {
 -        ret = ksu_patch_text(access_write, &orig_access_write, sizeof(orig_access_write), KSU_PATCH_TEXT_FLUSH_DCACHE);
--        orig_access_write = NULL;
 -        if (ret) {
 -            pr_err("selinux_hide: exit: patch_text access_write err: %d\n", ret);
 -        }
 -    }
--    if (sel_open_handle_status_slot && orig_sel_open_handle_status) {
+-    if (sel_read_sidtab_hash_stats_slot && READ_ONCE(orig_sel_read_sidtab_hash_stats) &&
+-        *sel_read_sidtab_hash_stats_slot == my_sel_read_sidtab_hash_stats) {
+-        sel_read_sidtab_hash_stats_fn orig_read = READ_ONCE(orig_sel_read_sidtab_hash_stats);
+-
+-        ret =
+-            ksu_patch_text(sel_read_sidtab_hash_stats_slot, &orig_read, sizeof(orig_read), KSU_PATCH_TEXT_FLUSH_DCACHE);
+-        if (ret) {
+-            pr_err("selinux_hide: exit: patch_text sel_read_sidtab_hash_stats err: %d\n", ret);
+-        }
+-    }
+-    if (sel_open_handle_status_slot && *sel_open_handle_status_slot == my_sel_open_handle_status) {
 -        ret = ksu_patch_text(sel_open_handle_status_slot, &orig_sel_open_handle_status,
 -                             sizeof(orig_sel_open_handle_status), KSU_PATCH_TEXT_FLUSH_DCACHE);
--        orig_sel_open_handle_status = NULL;
 -        if (ret) {
 -            pr_err("selinux_hide: exit: patch_text sel_open_handle_status err: %d\n", ret);
 -        }
@@ -1263,7 +1437,7 @@ index f6cf641..a9ed3bb 100644
  }
  
  static int selinux_hide_feature_get(u64 *value)
-@@ -670,10 +121,11 @@ static int selinux_hide_feature_set(u64 value)
+@@ -925,10 +108,11 @@ static int selinux_hide_feature_set(u64 value)
          }
      } else {
          if (ksu_selinux_hide_running) {
@@ -1276,32 +1450,31 @@ index f6cf641..a9ed3bb 100644
      mutex_unlock(&selinux_hide_mutex);
      return ret;
  }
-@@ -685,65 +137,18 @@ static const struct ksu_feature_handler selinux_hide_handler = {
+@@ -940,7 +124,7 @@ static const struct ksu_feature_handler selinux_hide_handler = {
      .set_handler = selinux_hide_feature_set,
  };
  
 -void ksu_selinux_hide_handle_second_stage()
--{
--    initialize_fake_status();
--    // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
--    if (fake_status) {
--        static_key_disable(&fake_status_initialize_key.key);
--    } else {
--        pr_warn("selinux_hide: fake status need late initialization\n");
--    }
--}
--
++void ksu_selinux_hide_handle_second_stage(void)
+ {
+     initialize_fake_status();
+     // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
+@@ -951,7 +135,7 @@ void ksu_selinux_hide_handle_second_stage()
+     }
+ }
+ 
 -void ksu_selinux_hide_handle_post_fs_data()
--{
--    static_key_disable(&fake_status_initialize_key.key);
--    if (!fake_status) {
--        pr_err("selinux_hide: fake status is not initialized after post-fs-data!\n");
--    }
--}
--
++void ksu_selinux_hide_handle_post_fs_data(void)
+ {
+     static_key_disable(&fake_status_initialize_key.key);
+     if (!fake_status) {
+@@ -959,49 +143,18 @@ void ksu_selinux_hide_handle_post_fs_data()
+     }
+ }
+ 
 -static void hook_selinux_status_open()
 -{
--    if (orig_sel_open_handle_status)
+-    if (sel_open_handle_status_slot && *sel_open_handle_status_slot == my_sel_open_handle_status)
 -        return;
 -    if (!sel_open_handle_status_slot) {
 -        struct file_operations *ops = find_kernel_symbol_exact("sel_handle_status_ops");
@@ -1312,16 +1485,20 @@ index f6cf641..a9ed3bb 100644
 -        sel_open_handle_status_slot = &ops->open;
 -    }
 -    sel_open_handle_status_fn new_fn = my_sel_open_handle_status;
--    orig_sel_open_handle_status = *sel_open_handle_status_slot;
+-    bool saved_orig = !READ_ONCE(orig_sel_open_handle_status);
+-    if (saved_orig)
+-        WRITE_ONCE(orig_sel_open_handle_status, *sel_open_handle_status_slot);
 -    int ret = ksu_patch_text(sel_open_handle_status_slot, &new_fn, sizeof(new_fn), KSU_PATCH_TEXT_FLUSH_DCACHE);
 -    if (ret) {
 -        pr_err("selinux_hide: init: patch_text sel_open_handle_status err: %d\n", ret);
 -        sel_open_handle_status_slot = NULL;
--        orig_sel_open_handle_status = NULL;
+-        if (saved_orig)
+-            WRITE_ONCE(orig_sel_open_handle_status, NULL);
 -    }
 -}
 -
- void __init ksu_selinux_hide_init()
+-void __init ksu_selinux_hide_init()
++void __init ksu_selinux_hide_init(void)
  {
      if (ksu_register_feature_handler(&selinux_hide_handler)) {
          pr_err("Failed to register selinux_hide feature handler\n");
@@ -1335,7 +1512,8 @@ index f6cf641..a9ed3bb 100644
 +    static_key_enable(&fake_status_initialize_key.key);
  }
  
- void __exit ksu_selinux_hide_exit()
+-void __exit ksu_selinux_hide_exit()
++void __exit ksu_selinux_hide_exit(void)
  {
      mutex_lock(&selinux_hide_mutex);
      if (ksu_selinux_hide_running) {
@@ -1343,20 +1521,19 @@ index f6cf641..a9ed3bb 100644
          ksu_selinux_hide_running = false;
      }
      mutex_unlock(&selinux_hide_mutex);
-@@ -758,7 +163,7 @@ void __exit ksu_selinux_hide_exit()
- void ksu_selinux_hide_drop_backup_if_unused()
- {
+@@ -1018,7 +171,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+     struct selinux_policy *backup = NULL;
+ 
      mutex_lock(&selinux_hide_mutex);
 -    if (!ksu_selinux_hide_keep_backup && backup_sepolicy) {
 +    if (!ksu_selinux_hide_running && backup_sepolicy) {
-         pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
-         sidtab_destroy(backup_sepolicy->sidtab);
-         kfree(backup_sepolicy->sidtab);
-@@ -766,827 +171,4 @@ void ksu_selinux_hide_drop_backup_if_unused()
-         backup_sepolicy = NULL;
+         backup = backup_sepolicy;
+         WRITE_ONCE(backup_sepolicy, NULL);
+         ksu_set_original_types(NULL, &backup->policydb, 0);
+@@ -1033,880 +186,3 @@ void ksu_selinux_hide_drop_backup_if_unused()
+         ksu_destroy_sepolicy(backup);
      }
-     mutex_unlock(&selinux_hide_mutex);
--}
+ }
 -
 -/*
 - * Caveat:  Mutates scontext.
@@ -1625,10 +1802,12 @@ index f6cf641..a9ed3bb 100644
 -        goto out;
 -
 -    type_is_original = ksu_type_is_original(live_pol, policy_generation, typdatum->value);
--    if (type_is_original <= 0) {
+-    if (type_is_original < 0) {
 -        rc = -EAGAIN;
 -        goto out;
 -    }
+-    if (!type_is_original)
+-        goto out;
 -
 -    ctx->type = typdatum->value;
 -
@@ -1639,8 +1818,13 @@ index f6cf641..a9ed3bb 100644
 -    /* Check the validity of the new context. */
 -    // user, role and original type values are the same in both policies
 -    rc = -EINVAL;
--    if (!policydb_context_isvalid(pol, ctx) || !policydb_context_isvalid(live_pol, ctx))
+-    if (!policydb_context_isvalid(pol, ctx))
 -        goto out;
+-    if (unlikely(ctx->user > live_pol->p_users.nprim || ctx->role > live_pol->p_roles.nprim ||
+-                 ctx->type > live_pol->p_types.nprim)) {
+-        rc = -EAGAIN;
+-        goto out;
+-    }
 -    rc = 0;
 -out:
 -    if (rc)
@@ -1654,7 +1838,6 @@ index f6cf641..a9ed3bb 100644
 -    struct selinux_policy *policy;
 -    struct context context;
 -    char *scontext2;
--    u32 backup_sid;
 -    int rc;
 -
 -    /* An empty security context is never valid. */
@@ -1675,10 +1858,7 @@ index f6cf641..a9ed3bb 100644
 -    if (rc)
 -        goto out_unlock;
 -
--    // update backup sidtab first
--    rc = sidtab_context_to_sid(backup_sepolicy->sidtab, &context, &backup_sid);
--    if (!rc)
--        rc = sidtab_context_to_sid(policy->sidtab, &context, sid);
+-    rc = sidtab_context_to_sid(policy->sidtab, &context, sid);
 -    context_destroy(&context);
 -    if (rc == -ESTALE) {
 -        // retry after live policy reload
@@ -2133,23 +2313,64 @@ index f6cf641..a9ed3bb 100644
 -    type_attribute_bounds_av(policydb, scontext, tcontext, tclass, avd);
 -}
 -
--static void __nocfi security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid, u32 tsid, u16 tclass,
--                                                         struct av_decision *avd)
+-static bool live_context_matches_backup(struct selinux_policy *live_policy, struct policydb *policydb,
+-                                        const struct context *ctx)
 -{
--    struct policydb *policydb;
--    struct sidtab *sidtab;
--    struct context *scontext = NULL, *tcontext = NULL;
+-    if (!live_policy || !ctx)
+-        return false;
+-    if (ksu_type_is_original(&live_policy->policydb, live_policy->latest_granting, ctx->type) <= 0)
+-        return false;
+-    if (!ctx->type || ctx->type > policydb->p_types.nprim)
+-        return false;
+-    return ctx->user && ctx->user <= policydb->p_users.nprim && ctx->role && ctx->role <= policydb->p_roles.nprim;
+-}
 -
--    // remove: rcu lock
+-static int __nocfi security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid, bool s_from_backup,
+-                                                        u32 tsid, bool t_from_backup, u16 tclass,
+-                                                        struct av_decision *avd)
+-{
+-    struct selinux_policy *live_policy;
+-    struct policydb *policydb;
+-    struct sidtab *s_sidtab, *t_sidtab;
+-    struct context *scontext = NULL, *tcontext = NULL;
+-    int rc = 0;
+-
 -    avd_init(policy, avd);
--    // remove: if (!selinux_initialized())
 -
 -    policydb = &policy->policydb;
--    sidtab = policy->sidtab;
 -
--    scontext = sidtab_search(sidtab, ssid);
+-    rcu_read_lock();
+-    live_policy = rcu_dereference(selinux_state.policy);
+-    s_sidtab = s_from_backup ? policy->sidtab : (live_policy ? live_policy->sidtab : NULL);
+-    t_sidtab = t_from_backup ? policy->sidtab : (live_policy ? live_policy->sidtab : NULL);
+-
+-    if (s_sidtab)
+-        scontext = sidtab_search(s_sidtab, ssid);
 -    if (!scontext) {
+-        if (!s_from_backup) {
+-            rc = -ESTALE;
+-            goto out;
+-        }
 -        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, ssid);
+-        goto out;
+-    }
+-    if (!s_from_backup && !live_context_matches_backup(live_policy, policydb, scontext)) {
+-        rc = -ESTALE;
+-        goto out;
+-    }
+-
+-    if (t_sidtab)
+-        tcontext = sidtab_search(t_sidtab, tsid);
+-    if (!tcontext) {
+-        if (!t_from_backup) {
+-            rc = -ESTALE;
+-            goto out;
+-        }
+-        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, tsid);
+-        goto out;
+-    }
+-    if (!t_from_backup && !live_context_matches_backup(live_policy, policydb, tcontext)) {
+-        rc = -ESTALE;
 -        goto out;
 -    }
 -
@@ -2157,11 +2378,16 @@ index f6cf641..a9ed3bb 100644
 -    if (ebitmap_get_bit(&policydb->permissive_map, scontext->type))
 -        avd->flags |= AVD_FLAGS_PERMISSIVE;
 -
--    tcontext = sidtab_search(sidtab, tsid);
--    if (!tcontext) {
--        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, tsid);
--        goto out;
--    }
+-#ifdef AVD_FLAGS_NEVERAUDIT
+-    // https://cs.android.com/android/_/android/kernel/common/+/1106896146d8711fdc899e6fc792e1d01f9b9f15
+-    /* neveraudit domain? */
+-    if (ebitmap_get_bit(&policydb->neveraudit_map, scontext->type))
+-        avd->flags |= AVD_FLAGS_NEVERAUDIT;
+-
+-    /* both permissive and neveraudit => allow */
+-    if (avd->flags == (AVD_FLAGS_PERMISSIVE | AVD_FLAGS_NEVERAUDIT))
+-        goto allow;
+-#endif
 -
 -    if (unlikely(!tclass)) {
 -        if (policydb->allow_unknown)
@@ -2175,15 +2401,18 @@ index f6cf641..a9ed3bb 100644
 -        context_struct_compute_av(policydb, scontext, tcontext, tclass, avd, NULL);
 -    }
 -out:
--    return;
+-    rcu_read_unlock();
+-#ifdef AVD_FLAGS_NEVERAUDIT
+-    if (avd->flags & AVD_FLAGS_NEVERAUDIT)
+-        avd->auditallow = avd->auditdeny = 0;
+-#endif
+-    return rc;
 -allow:
 -    avd->allowed = 0xffffffff;
 -    goto out;
 -}
-+}
-\ No newline at end of file
 diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
-index 003f86b..7e54f85 100644
+index 003f86b..3a93e80 100644
 --- a/kernel/feature/sucompat.c
 +++ b/kernel/feature/sucompat.c
 @@ -1,6 +1,3 @@
@@ -2193,30 +2422,35 @@ index 003f86b..7e54f85 100644
  #include <linux/compiler_types.h>
  #include <linux/preempt.h>
  #include <linux/printk.h>
-@@ -14,6 +11,12 @@
+@@ -9,11 +6,17 @@
+ #include <linux/uaccess.h>
+ #include <asm/current.h>
+ #include <linux/cred.h>
++#include <linux/err.h>
+ #include <linux/fs.h>
++#include <linux/fs_struct.h>
++#include <linux/jump_label.h>
++#include <linux/minmax.h>
++#include <linux/namei.h>
+ #include <linux/types.h>
  #include <linux/version.h>
  #include <linux/sched/task_stack.h>
  #include <linux/ptrace.h>
 +#include <linux/susfs_def.h>
-+#include <linux/namei.h>
-+#include <linux/minmax.h>
-+#include <linux/fs_struct.h>
-+#include "selinux/selinux.h"
-+#include "objsec.h"
  
  #include "arch.h"
  #include "policy/allowlist.h"
-@@ -21,28 +24,38 @@
+@@ -21,28 +24,35 @@
  #include "klog.h" // IWYU pragma: keep
  #include "runtime/ksud.h"
  #include "feature/sucompat.h"
 +#include "feature/adb_root.h"
  #include "policy/app_profile.h"
 -#include "hook/syscall_hook.h"
++#include "selinux/selinux.h"
  #include "supercall/supercall.h"
  #include "sulog/event.h"
 -#include "ksu.h"
-+#include "uapi/sulog.h"
  #include "util.h"
  
  #define SU_PATH "/system/bin/su"
@@ -2232,10 +2466,7 @@ index 003f86b..7e54f85 100644
  static int su_compat_feature_get(u64 *value)
  {
 -    *value = ksu_su_compat_enabled ? 1 : 0;
-+    if (static_key_enabled(&ksu_su_compat_enabled))
-+        *value = 1;
-+    else
-+        *value = 0;
++    *value = static_key_enabled(&ksu_su_compat_enabled.key) ? 1 : 0;
      return 0;
  }
  
@@ -2250,41 +2481,37 @@ index 003f86b..7e54f85 100644
      pr_info("su_compat: set to %d\n", enable);
      return 0;
  }
-@@ -54,217 +67,194 @@ static const struct ksu_feature_handler su_compat_handler = {
+@@ -54,220 +64,177 @@ static const struct ksu_feature_handler su_compat_handler = {
      .set_handler = su_compat_feature_set,
  };
  
 -static char __user *ksud_user_path(void)
-+static char __user *sh_user_path(void)
++/*
++ * return 0     -> no further su checks are needed for this exec
++ * return non-0 -> continue with the regular su checks
++ */
++static int ksu_handle_execveat_init(struct filename *filename, struct user_arg_ptr *argv_user,
++                                    struct user_arg_ptr *envp_user)
  {
 -    static const char ksud_path[] = KSUD_PATH;
-+    static const char sh_path[] = "/system/bin/sh";
- 
+-
 -    return userspace_stack_buffer(ksud_path, sizeof(ksud_path));
-+    return userspace_stack_buffer(sh_path, sizeof(sh_path));
- }
- 
+-}
+-
 -static char __user *empty_user_path(void)
-+static char __user *ksud_user_path(void)
- {
+-{
 -    return userspace_stack_buffer("", sizeof(""));
-+    static const char ksud_path[] = KSUD_PATH;
-+
-+    return userspace_stack_buffer(ksud_path, sizeof(ksud_path));
- }
+-}
++    int ret;
  
 -static const char su_path[] = SU_PATH;
-+/*
-+ * return 0 -> No further checks should be required afterwards
-+ * return non-zero -> Further checks should be continued afterwards
-+ */
-+int ksu_handle_execveat_init(struct filename *filename, struct user_arg_ptr *argv_user, struct user_arg_ptr *envp_user) {
-+    int ret;
++    if (current->pid == 1)
++        return -EINVAL;
  
 -static bool is_ksud_exists()
 -{
 -    struct path path;
-+    if (current->pid == 1)
++    if (!is_init(current_cred()))
 +        return -EINVAL;
  
 -    if (kern_path(KSUD_PATH, 0, &path) < 0) {
@@ -2293,18 +2520,16 @@ index 003f86b..7e54f85 100644
 -    path_put(&path);
 -    return true;
 -}
-+    if (!is_init(current_cred()))
-+        return -EINVAL;
++    if (unlikely(!strcmp(filename->name, KSUD_PATH))) {
++        const char __user *argv_user_ptr = ksu_get_user_arg_ptr(*argv_user, 0);
++        struct ksu_sulog_pending_event *pending_sucompat = NULL;
  
 -long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
 -{
 -    const char __user **filename_user, *orig_filename;
 -    long ret;
 -    const struct cred *old_cred;
-+    if (unlikely(!strcmp(filename->name, KSUD_PATH))) {
-+        const char __user *argv_user_ptr = ksu_get_user_arg_ptr(*argv_user, 0);
-+        struct ksu_sulog_pending_event *pending_sucompat = NULL;
- 
+-
 -    if (!ksu_is_allow_uid_for_current(current_uid().val)) {
 -        goto do_orig_facessat;
 -    }
@@ -2329,12 +2554,14 @@ index 003f86b..7e54f85 100644
 +        ret = escape_to_root_for_init();
 +        if (ret) {
 +            pr_err("escape_to_root_for_init() failed: %d\n", ret);
++            ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
              return ret;
 -        } else {
 -            revert_creds(old_cred);
          }
 +        if (!argv_user_ptr || IS_ERR(argv_user_ptr)) {
 +            pr_err("!argv_user_ptr || IS_ERR(argv_user_ptr)\n");
++            ksu_sulog_emit_pending(pending_sucompat, -EINVAL, GFP_KERNEL);
 +            return 0;
 +        }
 +        ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
@@ -2353,7 +2580,8 @@ index 003f86b..7e54f85 100644
 -
 -    if (!ksu_is_allow_uid_for_current(current_uid().val)) {
 -        goto do_orig_stat;
-+    if (likely(!strstr(filename->name, "/app_process") && !strstr(filename->name, "/adbd") && !strstr(filename->name, "/stub_zygote"))) {
++    if (likely(!strstr(filename->name, "/app_process") && !strstr(filename->name, "/adbd") &&
++               !strstr(filename->name, "/stub_zygote"))) {
 +        pr_info("susfs: mark no sucompat checks for pid: '%d', exec: '%s'\n", current->pid, filename->name);
 +        susfs_set_current_proc_no_su();
 +        // - marking proc umounted here is useless because only zygote spawned processes will umount
@@ -2383,29 +2611,25 @@ index 003f86b..7e54f85 100644
 -        }
 -    }
 +#ifdef CONFIG_COMPAT
++    // adbd is always a native binary, so only the 64-bit envp layout is rewritten.
 +    if (unlikely(envp_user->is_compat))
-+        ret = ksu_adb_root_handle_execveat(filename->name, (void ***)&envp_user->ptr.compat);
-+    else
-+        ret = ksu_adb_root_handle_execveat(filename->name, (void ***)&envp_user->ptr.native);
-+#else
-+        ret = ksu_adb_root_handle_execveat(filename->name, (void ***)&envp_user->ptr.native);
++        return 0;
 +#endif
++
++    ret = ksu_adb_root_handle_execveat(filename->name, (unsigned long *)&envp_user->ptr.native);
++    if (ret)
++        pr_err("adb root failed: %d\n", ret);
  
 -do_orig_stat:
 -    return ksu_syscall_table[orig_nr](regs);
-+    if (ret)
-+        pr_err("adb root failed: %d\n", ret);
-+
 +    return ret;
  }
  
 -static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
 -                                              const char __user *const __user *argv_user, unsigned long envp,
 -                                              bool execveat, int orig_nr, struct pt_regs *regs)
-+// the call from execve_handler_pre won't provided correct value for __never_use_argument, use them after fix execve_handler_pre, keeping them for consistence for manually patched code
-+int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
-+                 void *argv_user, void *envp_user,
-+                 int *flags)
++int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv_user, void *envp_user,
++                                 int *flags)
  {
 -    const char __user *fn;
 +    struct filename *filename;
@@ -2417,6 +2641,7 @@ index 003f86b..7e54f85 100644
 -    int tmp_fd;
 -    struct file *ksud_file;
 -    const struct cred *old_cred;
++    const char __user *argv_user_ptr;
 +    int ret;
  
 -    if (execveat && ((int)PT_REGS_SYSCALL_PARM1(regs) != AT_FDCWD || (int)PT_REGS_PARM5(regs) != 0))
@@ -2432,7 +2657,7 @@ index 003f86b..7e54f85 100644
  
 -    if (!ksu_is_allow_uid_for_current(current_uid().val))
 -        goto do_orig_execve;
-+    if (!ksu_handle_execveat_init(filename, (struct user_arg_ptr*)argv_user, (struct user_arg_ptr*)envp_user))
++    if (!ksu_handle_execveat_init(filename, (struct user_arg_ptr *)argv_user, (struct user_arg_ptr *)envp_user))
 +        return -EINVAL;
  
 -    addr = untagged_addr((unsigned long)*filename_user);
@@ -2448,26 +2673,26 @@ index 003f86b..7e54f85 100644
 -    if (ret < 0) {
 -        pr_warn("Access filename when execve failed: %ld", ret);
 -        goto do_orig_execve;
-+    if (current_chrooted())
-+    {
++    if (current_chrooted()) {
 +        pr_err("ksu_handle_execveat_sucompat: su found but NOT allowed! Because current process is running in chrooted environment\n");
 +        return -EINVAL;
      }
  
 -    if (likely(memcmp(path, su_path, sizeof(su_path))))
 -        goto do_orig_execve;
-+    ret = escape_with_root_profile();
- 
+-
 -    pr_info("sys_execve su found\n");
-+    pr_info("ksu_handle_execveat_sucompat: su->ksud!\n");
-+    memcpy((void *)filename->name, ksud_path, sizeof(ksud_path));
- 
+-
 -    tmp_fd = get_unused_fd_flags(O_CLOEXEC);
 -    if (tmp_fd < 0) {
 -        pr_err("alloc tmp fd err: %d\n", tmp_fd);
 -        goto do_orig_execve;
--    }
-+    pending_sucompat = ksu_sulog_capture_sucompat(filename->name, (struct user_arg_ptr*)argv_user, GFP_KERNEL);
++    // Escalate first: if that fails, the exec must not be rewritten to ksud.
++    ret = escape_with_root_profile();
++    if (ret) {
++        pr_err("escape_with_root_profile() failed: %d\n", ret);
++        return -EINVAL;
+     }
  
 -    old_cred = override_creds(ksu_cred);
 -    ksud_file = filp_open(KSUD_PATH, O_PATH, 0);
@@ -2476,7 +2701,7 @@ index 003f86b..7e54f85 100644
 -        pr_err("open ksud err: %ld\n", PTR_ERR(ksud_file));
 -        put_unused_fd(tmp_fd);
 -        goto do_orig_execve;
-+    const char __user *argv_user_ptr = ksu_get_user_arg_ptr(*((struct user_arg_ptr*)argv_user), 0);
++    argv_user_ptr = ksu_get_user_arg_ptr(*(struct user_arg_ptr *)argv_user, 0);
 +    if (!argv_user_ptr || IS_ERR(argv_user_ptr)) {
 +        pr_err("!argv_user_ptr || IS_ERR(argv_user_ptr)\n");
 +        return -EINVAL;
@@ -2497,18 +2722,19 @@ index 003f86b..7e54f85 100644
 -    regs->__PT_PARM3_REG = (unsigned long)argv_user;
 -    regs->__PT_PARM2_REG = empty_user_path();
 -    PT_REGS_SYSCALL_PARM1(regs) = tmp_fd;
-+    ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
- 
--    ret = escape_with_root_profile();
-     if (ret) {
--        pr_err("escape_with_root_profile failed: %ld\n", ret);
-+        pr_err("escape_with_root_profile() failed: %d\n", ret);
-+        return -EINVAL;
-     }
--    ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
++    pr_info("ksu_handle_execveat_sucompat: su->ksud!\n");
++    memcpy((void *)filename->name, ksud_path, sizeof(ksud_path));
++    pending_sucompat = ksu_sulog_capture_sucompat(filename->name, (struct user_arg_ptr *)argv_user, GFP_KERNEL);
++    ksu_sulog_emit_pending(pending_sucompat, 0, GFP_KERNEL);
 +    return 0;
 +}
  
+-    ret = escape_with_root_profile();
+-    if (ret) {
+-        pr_err("escape_with_root_profile failed: %ld\n", ret);
+-    }
+-    ksu_sulog_emit_pending(pending_sucompat, ret, GFP_KERNEL);
+-
 -    ret = ksu_syscall_table[__NR_execveat](regs);
 -    if (ret < 0) {
 -        ksu_close_fd(tmp_fd);
@@ -2524,38 +2750,51 @@ index 003f86b..7e54f85 100644
 -        if (su_fd < 0) {
 -            pr_warn("install su session fd failed: %d\n", su_fd);
 -        }
-+int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr,
-+                 void *argv_user, void *envp_user,
-+                 int *flags, int *retval)
-+{
-+    if (*retval >= 0) {
-+        (void)ksu_install_su_fd();
-     }
+-    }
 -    return ret;
--
++int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv_user, void *envp_user,
++                                      int *flags, int *retval)
++{
++    if (*retval >= 0)
++        (void)ksu_install_su_fd();
++    return 0;
++}
+ 
 -do_orig_execve:
 -    return ksu_syscall_table[orig_nr](regs);
-+    return 0;
- }
- 
--long ksu_handle_execve_sucompat(const char __user **filename_user, int orig_nr, struct pt_regs *regs)
 +extern struct static_key_true is_first_zygote;
 +
-+int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
-+            void *envp, int *flags)
- {
--    return ksu_handle_execve_sucompat_common(filename_user, (const char __user *const __user *)PT_REGS_PARM2(regs),
--                                             PT_REGS_PARM3(regs), false, orig_nr, regs);
++int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags)
++{
 +    if (static_branch_unlikely(&is_first_zygote))
 +        (void)ksu_handle_execveat_ksud(fd, filename_ptr, argv, envp, flags);
 +
-+    return ksu_handle_execveat_sucompat(fd, filename_ptr, argv, envp,
-+                        flags);
++    return ksu_handle_execveat_sucompat(fd, filename_ptr, argv, envp, flags);
+ }
+ 
+-long ksu_handle_execve_sucompat(const char __user **filename_user, int orig_nr, struct pt_regs *regs)
++int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags)
+ {
+-    return ksu_handle_execve_sucompat_common(filename_user, (const char __user *const __user *)PT_REGS_PARM2(regs),
+-                                             PT_REGS_PARM3(regs), false, orig_nr, regs);
++    if (unlikely(IS_ERR(*filename) || (*filename)->name == NULL))
++        return 0;
++
++    if (likely(memcmp((*filename)->name, su_path, sizeof(su_path))))
++        return 0;
++
++    if (current_chrooted()) {
++        pr_err("ksu_handle_faccessat: su found but NOT allowed! Because current process is running in chrooted environment\n");
++        return 0;
++    }
++
++    pr_info("ksu_handle_faccessat: su->sh!\n");
++    memcpy((void *)((*filename)->name), sh_path, sizeof(sh_path));
++    return 0;
  }
  
 -long ksu_handle_execveat_sucompat(const char __user **filename_user, int orig_nr, struct pt_regs *regs)
-+int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode,
-+             int *__unused_flags)
++int ksu_handle_stat(int *dfd, struct filename **filename, int *flags)
  {
 -    return ksu_handle_execve_sucompat_common(filename_user, (const char __user *const __user *)PT_REGS_PARM3(regs),
 -                                             PT_REGS_SYSCALL_PARM4(regs), true, orig_nr, regs);
@@ -2565,26 +2804,7 @@ index 003f86b..7e54f85 100644
 +    if (likely(memcmp((*filename)->name, su_path, sizeof(su_path))))
 +        return 0;
 +
-+    if (current_chrooted())
-+    {
-+        pr_err("ksu_handle_faccessat: su found but NOT allowed! Because current process is running in chrooted environment\n");
-+        return 0;
-+    }
-+
-+    pr_info("ksu_handle_faccessat: su->sh!\n");
-+    memcpy((void *)((*filename)->name), sh_path, sizeof(sh_path));
-+    return 0;
-+}
-+
-+int ksu_handle_stat(int *dfd, struct filename **filename, int *flags) {
-+    if (unlikely(IS_ERR(*filename) || (*filename)->name == NULL))
-+        return 0;
-+
-+    if (likely(memcmp((*filename)->name, su_path, sizeof(su_path))))
-+        return 0;
-+
-+    if (current_chrooted())
-+    {
++    if (current_chrooted()) {
 +        pr_err("ksu_handle_stat: su found but NOT allowed! Because current process is running in chrooted environment\n");
 +        return 0;
 +    }
@@ -2595,21 +2815,29 @@ index 003f86b..7e54f85 100644
  }
  
  // sucompat: permitted process can execute 'su' to gain root access.
- void __init ksu_sucompat_init()
+-void __init ksu_sucompat_init()
++void __init ksu_sucompat_init(void)
  {
--    if (ksu_register_feature_handler(&su_compat_handler)) {
-+    if (ksu_register_feature_handler(&su_compat_handler))
+     if (ksu_register_feature_handler(&su_compat_handler)) {
          pr_err("Failed to register su_compat feature handler\n");
--    }
+     }
  }
  
- void __exit ksu_sucompat_exit()
+-void __exit ksu_sucompat_exit()
++void __exit ksu_sucompat_exit(void)
+ {
+     ksu_unregister_feature_handler(KSU_FEATURE_SU_COMPAT);
+ }
 diff --git a/kernel/feature/sucompat.h b/kernel/feature/sucompat.h
-index 5e2cfe1..d9a14a6 100644
+index 5e2cfe1..1411756 100644
 --- a/kernel/feature/sucompat.h
 +++ b/kernel/feature/sucompat.h
-@@ -3,15 +3,17 @@
+@@ -1,17 +1,23 @@
+ #ifndef __KSU_H_SUCOMPAT
+ #define __KSU_H_SUCOMPAT
++
  #include <asm/ptrace.h>
++#include <linux/jump_label.h>
  #include <linux/types.h>
  
 -extern bool ksu_su_compat_enabled;
@@ -2625,32 +2853,32 @@ index 5e2cfe1..d9a14a6 100644
 -long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs);
 -long ksu_handle_execve_sucompat(const char __user **filename_user, int orig_nr, struct pt_regs *regs);
 -long ksu_handle_execveat_sucompat(const char __user **filename_user, int orig_nr, struct pt_regs *regs);
++// Hooks called by the SuSFS kernel patch (fs/exec.c, fs/open.c, fs/stat.c)
 +int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);
 +int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);
-+int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
-+                 void *argv_user, void *envp_user,
-+                 int *flags);
++int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv_user, void *envp_user,
++                                 int *flags);
++int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv_user, void *envp_user,
++                                      int *flags, int *retval);
  
--#endif
-+#endif
-\ No newline at end of file
+ #endif
 diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
-index e7e7cd5..f807521 100644
+index e7e7cd5..ac4a1d0 100644
 --- a/kernel/hook/setuid_hook.c
 +++ b/kernel/hook/setuid_hook.c
-@@ -11,6 +11,9 @@
+@@ -11,44 +11,158 @@
  #include <linux/types.h>
  #include <linux/uaccess.h>
  #include <linux/uidgid.h>
 +#include <linux/workqueue.h>
 +#include <linux/susfs_def.h>
-+#include "selinux/selinux.h"
  
  #include "policy/allowlist.h"
  #include "hook/setuid_hook.h"
-@@ -18,37 +21,150 @@
+ #include "klog.h" // IWYU pragma: keep
  #include "manager/manager_identity.h"
  #include "infra/seccomp_cache.h"
++#include "selinux/selinux.h"
  #include "supercall/supercall.h"
 -#include "hook/tp_marker.h"
  #include "feature/kernel_umount.h"
@@ -2691,7 +2919,8 @@ index e7e7cd5..f807521 100644
 -        spin_lock_irq(&current->sighand->siglock);
 -        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
 -        spin_unlock_irq(&current->sighand->siglock);
-+static int handle_zygote_setresuid(uid_t ruid) {
++static int handle_zygote_setresuid(uid_t ruid)
++{
 +    // Check if spawned process is isolated service first, and force to do umount if so
 +    if (is_isolated_process(ruid)) {
 +        susfs_set_current_proc_no_su();
@@ -2700,10 +2929,9 @@ index e7e7cd5..f807521 100644
 +    }
  
 -        ksu_mark_task(current, true);
-+    // - Since ksu maanger app uid is excluded in allow_list_arr, so ksu_uid_should_umount(manager_uid)
-+    //   will always return true, that's why we need to explicitly check if new_uid belongs to
-+    //   ksu manager.
-+    // - Keep seccomp enabled for KSU manager, but allow __NR_reboot (SukiSU Nova seccomp handling)
++    // - The manager uid is excluded from the allow list, so ksu_uid_should_umount()
++    //   would report true for it; check the manager explicitly first.
++    // - Keep seccomp enabled for KSU manager, but allow __NR_reboot
 +    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
 +        ksu_seccomp_allow_manager_reboot();
 +        pr_info("install fd for manager: %d\n", ruid);
@@ -2720,15 +2948,15 @@ index e7e7cd5..f807521 100644
 -        ksu_mark_task(current, true);
 -    } else {
 -        ksu_unmark_current();
-+    // - Check if spawned process is normal user app and needs to be umounted
-+    // - Now app_profile for webview_zygote is available in KernelSU manager
++    // - Normal user app that needs to be umounted
++    // - app_profile for webview_zygote is available in KernelSU manager
 +    if (likely(is_appuid(ruid) && ksu_uid_should_umount(ruid))) {
 +        susfs_set_current_proc_no_su();
 +        susfs_set_current_proc_umounted();
 +        goto do_umount;
-+    }
-+
-+    // Keep seccomp enabled for root allowed apps, only allow __NR_reboot (SukiSU Nova seccomp handling)
+     }
+ 
++    // Keep seccomp enabled for root allowed apps, only allow __NR_reboot
 +    if (ksu_is_allow_uid_for_current(ruid)) {
 +        ksu_seccomp_allow_root_reboot();
 +        return 0;
@@ -2739,32 +2967,26 @@ index e7e7cd5..f807521 100644
 +    return 0;
 +
 +do_umount:
-+    {
-+        // Handle kernel umount
-+        ksu_handle_umount(current_uid().val, ruid);
+     // Handle kernel umount
+-    ksu_handle_umount(old_uid, new_uid);
++    ksu_handle_umount(current_uid().val, ruid);
 +
-+        // Handle extra susfs work
-+        ksu_handle_extra_susfs_work();
-+    }
-+
++    // Handle extra susfs work
++    ksu_handle_extra_susfs_work();
 +    return 0;
 +}
 +
-+static int handle_zygote_next_setresuid(uid_t ruid) {
++static int handle_zygote_next_setresuid(uid_t ruid)
++{
 +    // Check if spawned process is isolated service first, and force to do umount if so
 +    if (is_isolated_process(ruid)) {
 +        susfs_set_current_proc_no_su();
 +        susfs_set_current_proc_umounted();
 +        susfs_set_current_proc_umounted_for_zygote_next();
 +        goto do_susfs_work;
-     }
- 
--    // Handle kernel umount
--    ksu_handle_umount(old_uid, new_uid);
-+    // - Since ksu maanger app uid is excluded in allow_list_arr, so ksu_uid_should_umount(manager_uid)
-+    //   will always return true, that's why we need to explicitly check if new_uid belongs to
-+    //   ksu manager.
-+    // - Keep seccomp enabled for KSU manager, but allow __NR_reboot (SukiSU Nova seccomp handling)
++    }
++
++    // Same manager special case as handle_zygote_setresuid()
 +    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
 +        ksu_seccomp_allow_manager_reboot();
 +        pr_info("install fd for manager: %d\n", ruid);
@@ -2772,8 +2994,6 @@ index e7e7cd5..f807521 100644
 +        return 0;
 +    }
 +
-+    // - Check if spawned process is normal user app and needs to be umounted
-+    // - Now app_profile for webview_zygote is available in KernelSU manager
 +    if (likely(is_appuid(ruid) && ksu_uid_should_umount(ruid))) {
 +        susfs_set_current_proc_no_su();
 +        susfs_set_current_proc_umounted();
@@ -2781,7 +3001,7 @@ index e7e7cd5..f807521 100644
 +        goto do_susfs_work;
 +    }
 +
-+    // Keep seccomp enabled for root allowed apps, only allow __NR_reboot (SukiSU Nova seccomp handling)
++    // Keep seccomp enabled for root allowed apps, only allow __NR_reboot
 +    if (ksu_is_allow_uid_for_current(ruid)) {
 +        ksu_seccomp_allow_root_reboot();
 +        return 0;
@@ -2792,22 +3012,27 @@ index e7e7cd5..f807521 100644
 +    return 0;
 +
 +do_susfs_work:
-+    {
-+        // Do not umount here as we are in init namespace now
-+
-+        // Handle extra susfs work
-+        ksu_handle_extra_susfs_work();
-+    }
-+
++    // Do not umount here as we are in init namespace now
++    ksu_handle_extra_susfs_work();
 +    return 0;
 +}
 +
 +int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)
 +{
-+    uid_t cur_uid = current_uid().val;
-+
-+    if (cur_uid != 0)
++    // Only root processes can be zygote / zygote_next children we care about
++    if (current_uid().val != 0)
 +        return 0;
++
++    // Nova seccomp handling, done for any root setresuid() as in the original code:
++    // the manager gets its fd, root-allowed uids keep seccomp with __NR_reboot allowed.
++    if (likely(ksu_is_manager_appid_valid()) && unlikely(is_uid_manager(ruid))) {
++        ksu_seccomp_allow_manager_reboot();
++        pr_info("install fd for manager: %d\n", ruid);
++        ksu_install_fd();
++        return 0;
++    }
++    if (ksu_is_allow_uid_for_current(ruid))
++        ksu_seccomp_allow_root_reboot();
 +
 +    // We only interest in process spawned by zygote or zygote_next
 +    if (susfs_is_sid_equal(current_cred(), susfs_zygote_sid))
@@ -2819,16 +3044,16 @@ index e7e7cd5..f807521 100644
      return 0;
  }
 diff --git a/kernel/hook/setuid_hook.h b/kernel/hook/setuid_hook.h
-index 3a3dfea..b848623 100644
+index 3a3dfea..da33829 100644
 --- a/kernel/hook/setuid_hook.h
 +++ b/kernel/hook/setuid_hook.h
-@@ -7,7 +7,4 @@
- void ksu_setuid_hook_init(void);
+@@ -8,6 +8,6 @@ void ksu_setuid_hook_init(void);
  void ksu_setuid_hook_exit(void);
  
--// Handler functions for hook_manager
+ // Handler functions for hook_manager
 -int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid);
--
++int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
+ 
  #endif
 diff --git a/kernel/include/ksu.h b/kernel/include/ksu.h
 index 91ff02f..7e3136c 100644
@@ -2847,7 +3072,7 @@ index 91ff02f..7e3136c 100644
  extern bool ksu_no_custom_rc;
  
 diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
-index 4d48e8b..fede1a5 100644
+index 4d48e8b..a0bacd1 100644
 --- a/kernel/manager/pkg_observer.c
 +++ b/kernel/manager/pkg_observer.c
 @@ -8,6 +8,7 @@
@@ -2867,23 +3092,22 @@ index 4d48e8b..fede1a5 100644
  
  static void ksu_track_throne_tw_func(struct callback_head *cb)
  {
-@@ -35,6 +36,15 @@ static void ksu_track_throne_tw_func(struct callback_head *cb)
+@@ -35,6 +36,14 @@ static void ksu_track_throne_tw_func(struct callback_head *cb)
      if (current->flags & PF_EXITING)
          return;
      track_throne(false);
 +#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 +    // Renew the priority uid bitmap filter
 +    susfs_parse_priority_app_strings();
-+#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
++#endif
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 +    // Renew the sus path uid bitmap filter
 +    susfs_parse_sus_path_app_strings();
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+
++#endif
  }
  
  // Never scan from the fsnotify handler: fsnotify_mark_srcu and the rename's dir
-@@ -94,7 +104,7 @@ static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark
+@@ -94,7 +103,7 @@ static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark
      if (!m)
          return -ENOMEM;
  
@@ -2892,7 +3116,7 @@ index 4d48e8b..fede1a5 100644
      m->mask = mask;
  
      if (fsnotify_add_inode_mark(m, inode, 0)) {
-@@ -130,7 +140,7 @@ static int watch_one_dir(struct watch_dir *wd)
+@@ -130,7 +139,7 @@ static int watch_one_dir(struct watch_dir *wd)
  static void unwatch_one_dir(struct watch_dir *wd)
  {
      if (wd->mark) {
@@ -2901,7 +3125,7 @@ index 4d48e8b..fede1a5 100644
          fsnotify_put_mark(wd->mark);
          wd->mark = NULL;
      }
-@@ -144,29 +154,29 @@ static void unwatch_one_dir(struct watch_dir *wd)
+@@ -144,29 +153,29 @@ static void unwatch_one_dir(struct watch_dir *wd)
      }
  }
  
@@ -2938,9 +3162,7 @@ index 4d48e8b..fede1a5 100644
 -    fsnotify_destroy_group(g);
 +    fsnotify_destroy_group(ksu_fsnotify_group);
      pr_info("observer exit done\n");
--}
-+}
-\ No newline at end of file
+ }
 diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
 index 0aa3c5f..5f81fe2 100644
 --- a/kernel/policy/allowlist.c
@@ -2957,7 +3179,7 @@ index 0aa3c5f..5f81fe2 100644
      return !__ksu_is_allow_uid(uid);
  #else
 diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
-index 20bf5ff..2ad8868 100644
+index 20bf5ff..ab24362 100644
 --- a/kernel/policy/app_profile.c
 +++ b/kernel/policy/app_profile.c
 @@ -19,7 +19,6 @@
@@ -2977,32 +3199,7 @@ index 20bf5ff..2ad8868 100644
      struct root_profile *profile = NULL;
      struct user_struct *new_user;
  
-@@ -139,11 +136,6 @@ int escape_with_root_profile(void)
-         return -ENOMEM;
-     }
- 
--    if (cred->euid.val == 0) {
--        pr_warn("Already root, don't escape!\n");
--        goto out_abort_creds;
--    }
--
-     if (test_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT)) {
-         pr_warn("TIF_KSU_DISABLE_ESCAPE_WITH_ROOT found, don't escape!\n");
-         goto out_abort_creds;
-@@ -193,7 +185,11 @@ int escape_with_root_profile(void)
-     }
- #endif
- 
--    memcpy(&cred->cap_effective, &profile->capabilities.effective, sizeof(cred->cap_effective));
-+    // setup capabilities
-+    // we need CAP_DAC_READ_SEARCH becuase `/data/adb/ksud` is not accessible for non root process
-+    // we add it here but don't add it to cap_inhertiable, it would be dropped automaticly after exec!
-+    u64 cap_for_ksud = profile->capabilities.effective | CAP_DAC_READ_SEARCH;
-+    memcpy(&cred->cap_effective, &cap_for_ksud, sizeof(cred->cap_effective));
-     memcpy(&cred->cap_permitted, &profile->capabilities.effective, sizeof(cred->cap_permitted));
-     memcpy(&cred->cap_bset, &profile->capabilities.effective, sizeof(cred->cap_bset));
-     if (profile->uid != 0) {
-@@ -212,12 +208,6 @@ int escape_with_root_profile(void)
+@@ -212,12 +209,6 @@ int escape_with_root_profile(void)
          set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
      }
  
@@ -3015,7 +3212,7 @@ index 20bf5ff..2ad8868 100644
      setup_mount_ns(profile->namespaces);
      ksu_put_root_profile(profile);
      return 0;
-@@ -229,16 +219,18 @@ out_abort_creds:
+@@ -229,16 +220,18 @@ out_abort_creds:
      return ret;
  }
  
@@ -3049,21 +3246,8 @@ index 4776099..63f7f94 100644
  
  void __init ksu_app_profile_init(void);
  
-diff --git a/kernel/policy/feature.h b/kernel/policy/feature.h
-index e393607..50d1891 100644
---- a/kernel/policy/feature.h
-+++ b/kernel/policy/feature.h
-@@ -2,7 +2,7 @@
- #define __KSU_H_FEATURE
- 
- #include <linux/types.h>
--#include "uapi/feature.h" // IWYU pragma: keep
-+#include "uapi/feature.h"
- 
- typedef int (*ksu_feature_get_t)(u64 *value);
- typedef int (*ksu_feature_set_t)(u64 value);
 diff --git a/kernel/preinit/preinit.c b/kernel/preinit/preinit.c
-index 5bf94f1..308a77a 100644
+index 5bf94f1..d91fc73 100644
 --- a/kernel/preinit/preinit.c
 +++ b/kernel/preinit/preinit.c
 @@ -12,7 +12,7 @@
@@ -3075,7 +3259,7 @@ index 5bf94f1..308a77a 100644
  #include "preinit/preinit.h"
  
  #define INIT_PATH "/system/bin/init"
-@@ -80,84 +80,80 @@ void ksu_preinit_exit(void)
+@@ -80,84 +80,78 @@ void ksu_preinit_exit(void)
      ksu_preinit_release();
  }
  
@@ -3085,14 +3269,12 @@ index 5bf94f1..308a77a 100644
      static const char expected[] = "selinux_setup";
 -    const char __user *arg;
 -    char buf[sizeof(expected) + 1];
-+    char buf[sizeof(expected) + 1] = {0};
++    char buf[sizeof(expected) + 1] = { 0 };
 +    const char __user *argv_user_ptr = ksu_get_user_arg_ptr(*argv_user, 1);
  
 -    if (!argv_user || get_user(arg, argv_user + 1) || !arg)
-+    if (!argv_user_ptr || IS_ERR(argv_user_ptr)) {
-+        pr_err("!argv_user_ptr || IS_ERR(argv_user_ptr)\n");
++    if (!argv_user_ptr || IS_ERR(argv_user_ptr))
          return false;
-+    }
  
 -    memset(buf, 0, sizeof(buf));
 -    if (strncpy_from_user(buf, arg, sizeof(buf) - 1) < 0)
@@ -3109,7 +3291,7 @@ index 5bf94f1..308a77a 100644
 -    const char __user *orig_filename;
 -    char path[sizeof(INIT_PATH) + 1];
 -    char fd_path[32];
-+    char fd_path[32] = {0};
++    char fd_path[32] = { 0 };
      struct file *file;
 -    struct path p;
 +    struct path path;
@@ -3120,19 +3302,19 @@ index 5bf94f1..308a77a 100644
 -
 -    if (!filename_user || !*filename_user)
 -        return false;
-+        return -EINVAL;
- 
+-
 -    memset(path, 0, sizeof(path));
 -    if (strncpy_from_user(path, (const char __user *)untagged_addr((unsigned long)*filename_user), sizeof(path) - 1) <
 -        0)
 -        return false;
--
++        return -EINVAL;
+ 
 -    if (strcmp(path, INIT_PATH) || !is_selinux_setup(argv_user))
 -        return false;
 +    if (strcmp((*filename_ptr)->name, INIT_PATH) || !is_selinux_setup(argv_user))
 +        return -EINVAL;
  
--    // One shot: the runner's own exec of the real init must pass through.
+     // One shot: the runner's own exec of the real init must pass through.
      file = xchg(&ksu_preinit_file, NULL);
      if (!file)
 -        return false;
@@ -3167,8 +3349,9 @@ index 5bf94f1..308a77a 100644
 -        ksu_close_fd(fd);
 -        return false;
 -    }
-+    memset((void*)(*filename_ptr)->name, 0, strlen((*filename_ptr)->name));
-+    memcpy((void*)(*filename_ptr)->name, (void*)fd_path, strlen(fd_path));
++    // Rewrite the exec target in the kernel filename buffer (PATH_MAX bytes).
++    // Copy the terminating NUL too, the new path may be longer than INIT_PATH.
++    memcpy((void *)(*filename_ptr)->name, fd_path, len + 1);
  
      pr_info("preinit: exec runner via %s\n", fd_path);
 -    *ret = ksu_syscall_table[orig_nr](regs);
@@ -3180,14 +3363,12 @@ index 5bf94f1..308a77a 100644
 +    return fd;
 +}
 +
-+int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr,
-+                 void *argv_user, void *envp_user,
-+                 int *flags, int *retval, int *preinit_fd)
++int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv_user, void *envp_user,
++                                     int *flags, int *retval, int *preinit_fd)
 +{
 +    if (*retval && *preinit_fd > 0) {
 +        ksu_close_fd(*preinit_fd);
-+        memset((void*)(*filename_ptr)->name, 0, strlen((*filename_ptr)->name));
-+        memcpy((void*)(*filename_ptr)->name, INIT_PATH, strlen(INIT_PATH));
++        memcpy((void *)(*filename_ptr)->name, INIT_PATH, sizeof(INIT_PATH));
 +        return -EINVAL;
      }
 -    return true;
@@ -3199,37 +3380,8 @@ index 5bf94f1..308a77a 100644
 +{
 +    return false;
  }
-diff --git a/kernel/preinit/preinit.h b/kernel/preinit/preinit.h
-index 34eb056..a51d2c9 100644
---- a/kernel/preinit/preinit.h
-+++ b/kernel/preinit/preinit.h
-@@ -21,6 +21,7 @@ bool ksu_preinit_enabled_param(void);
- #else
- static inline void ksu_preinit_init(void)
- {
-+    pr_info("ksu_preinit_init: KSU_NO_PREINIT flag is defined\n");
- }
- static inline void ksu_preinit_exit(void)
- {
-@@ -29,13 +30,16 @@ static inline bool ksu_preinit_handle_execve(const char __user **filename_user,
-                                              const char __user *const __user *argv_user, int orig_nr,
-                                              struct pt_regs *regs, long *ret)
- {
-+    pr_info("ksu_preinit_handle_execve: KSU_NO_PREINIT flag is defined\n");
-     return false;
- }
- static inline void ksu_preinit_release(void)
- {
-+    pr_info("ksu_preinit_release: KSU_NO_PREINIT flag is defined\n");
- }
- static inline bool ksu_preinit_enabled_param(void)
- {
-+    pr_info("ksu_preinit_enabled_param: KSU_NO_PREINIT flag is defined\n");
-     return false;
- }
- #endif
 diff --git a/kernel/runtime/boot_event.c b/kernel/runtime/boot_event.c
-index 2932a18..9e70ef5 100644
+index 2932a18..917352f 100644
 --- a/kernel/runtime/boot_event.c
 +++ b/kernel/runtime/boot_event.c
 @@ -16,6 +16,7 @@
@@ -3245,7 +3397,7 @@ index 2932a18..9e70ef5 100644
      ksu_observer_init();
      // Sanity check for safe mode only needs early-boot input samples.
 -    ksu_stop_input_hook_runtime();
-+    if (static_key_enabled(&ksu_is_input_hook_enabled)) {
++    if (static_key_enabled(&ksu_is_input_hook_enabled.key)) {
 +        static_branch_disable(&ksu_is_input_hook_enabled);
 +        pr_info("ksu_input_hook is disabled\n");
 +    }
@@ -3253,7 +3405,7 @@ index 2932a18..9e70ef5 100644
      // retry forced features which failed at second stage
      ksu_feature_apply_forced();
 diff --git a/kernel/runtime/ksud.h b/kernel/runtime/ksud.h
-index 09384de..941bb2b 100644
+index 09384de..4150179 100644
 --- a/kernel/runtime/ksud.h
 +++ b/kernel/runtime/ksud.h
 @@ -2,14 +2,52 @@
@@ -3307,24 +3459,25 @@ index 09384de..941bb2b 100644
 +
 +    return native;
 +}
- 
-+int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
-+                             struct user_arg_ptr *argv,
++
++int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr, struct user_arg_ptr *argv,
 +                             struct user_arg_ptr *envp, int *flags);
+ 
  #endif
 diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
-index 2c1aae2..72fa424 100644
+index 2c1aae2..fb919e2 100644
 --- a/kernel/runtime/ksud_integration.c
 +++ b/kernel/runtime/ksud_integration.c
-@@ -11,7 +11,6 @@
+@@ -11,7 +11,7 @@
  #include <linux/fs.h>
  #include <linux/version.h>
  #include <linux/input-event-codes.h>
 -#include <linux/kprobes.h>
++#include <linux/jump_label.h>
  #include <linux/printk.h>
  #include <linux/types.h>
  #include <linux/uaccess.h>
-@@ -28,10 +27,13 @@
+@@ -28,10 +28,13 @@
  #include "policy/feature.h"
  #include "feature/module_blacklist.h"
  #include "selinux/selinux.h"
@@ -3340,7 +3493,7 @@ index 2c1aae2..72fa424 100644
  // clang-format off
  static const char KERNEL_SU_RC[] =
      "\n"
-@@ -52,45 +54,6 @@ static const char KERNEL_SU_RC[] =
+@@ -52,45 +55,6 @@ static const char KERNEL_SU_RC[] =
      "\n";
  // clang-format on
  
@@ -3386,7 +3539,7 @@ index 2c1aae2..72fa424 100644
  /*
   * count() counts the number of strings in array ARGV.
   */
-@@ -106,7 +69,7 @@ static int __maybe_unused count(struct user_arg_ptr argv, int max)
+@@ -106,7 +70,7 @@ static int __maybe_unused count(struct user_arg_ptr argv, int max)
  
      if (argv.ptr.native != NULL) {
          for (;;) {
@@ -3395,7 +3548,7 @@ index 2c1aae2..72fa424 100644
  
              if (!p)
                  break;
-@@ -134,11 +97,11 @@ static bool check_argv(struct user_arg_ptr argv, int index, const char *expected
+@@ -134,7 +98,7 @@ static bool check_argv(struct user_arg_ptr argv, int index, const char *expected
      if (argc <= index)
          return false;
  
@@ -3404,12 +3557,7 @@ index 2c1aae2..72fa424 100644
      if (!p || IS_ERR(p))
          goto fail;
  
--    if (strncpy_from_user_nofault(buf, p, buf_len) <= 0)
-+    if (strncpy_from_user(buf, p, buf_len) <= 0)
-         goto fail;
- 
-     buf[buf_len - 1] = '\0';
-@@ -149,44 +112,58 @@ fail:
+@@ -149,44 +113,58 @@ fail:
      return false;
  }
  
@@ -3484,7 +3632,7 @@ index 2c1aae2..72fa424 100644
 +            char buf[16];
 +            if (check_argv(*argv, 1, "-Xzygote", buf, sizeof(buf))) {
 +                pr_info("exec zygote, /data prepared, second_stage: %d\n",
-+                        !static_key_enabled(&is_init_second_stage_not_executed));
++                        !static_key_enabled(&is_init_second_stage_not_executed.key));
 +                ksu_preinit_release();
 +                on_post_fs_data();
 +                static_branch_disable(&is_first_zygote);
@@ -3496,26 +3644,20 @@ index 2c1aae2..72fa424 100644
  }
  
  static ssize_t (*orig_read)(struct file *, char __user *, size_t, loff_t *);
-@@ -446,13 +423,16 @@ static void ksu_install_rc_hook(struct file *file)
+@@ -446,7 +424,11 @@ static void ksu_install_rc_hook(struct file *file)
          return;
      }
      rc_hooked = true;
 -    stop_init_rc_hook();
 +
-+    if (static_key_enabled(&ksu_is_init_rc_hook_enabled)) {
++    if (static_key_enabled(&ksu_is_init_rc_hook_enabled.key)) {
 +        static_branch_disable(&ksu_is_init_rc_hook_enabled);
 +        pr_info("ksu_init_rc_hook is disabled\n");
 +    }
  
      // now we can sure that the init process is reading
      // `/system/etc/init/init.rc`
- 
-     load_module_rc_once();
--
-     pr_info("read init.rc, comm: %s, rc_count: %zu, module_rc: %zu\n", current->comm, ksu_rc_len, module_rc_len);
- 
-     // Now we need to proxy the read and modify the result!
-@@ -471,7 +451,7 @@ static void ksu_install_rc_hook(struct file *file)
+@@ -471,7 +453,7 @@ static void ksu_install_rc_hook(struct file *file)
      file->f_op = &fops_proxy;
  }
  
@@ -3524,17 +3666,12 @@ index 2c1aae2..72fa424 100644
  {
      struct file *file = fget(fd);
      if (!file) {
-@@ -498,23 +478,25 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
- {
+@@ -499,22 +481,20 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
      if (*type == EV_KEY && *code == KEY_VOLUMEDOWN) {
          int val = *value;
-+
          if (val) {
-+	    // - We cannot call static_branch_disable() here as we are within the
-+	    //   spinlock section, which is not sleepable.
-+            // - So if volumedown is enough, just do nothing until it gets disabled by on_post_fs_data().
 +            if (is_volumedown_enough(volumedown_pressed_count))
-+                return 0;
++                return 0; // hook is disabled in on_post_fs_data()
              // key pressed, count it
              volumedown_pressed_count += 1;
 -            if (is_volumedown_enough(volumedown_pressed_count)) {
@@ -3547,7 +3684,7 @@ index 2c1aae2..72fa424 100644
          int val = *value;
          if (val) {
 +            if (is_volumeup_enough(volumeup_pressed_count))
-+                return 0;
++                return 0; // hook is disabled in on_post_fs_data()
              // key pressed, count it
              volumeup_pressed_count += 1;
 -            if (is_volumeup_enough(volumeup_pressed_count)) {
@@ -3556,7 +3693,7 @@ index 2c1aae2..72fa424 100644
          }
      }
  
-@@ -534,12 +516,11 @@ bool ksu_is_safe_mode()
+@@ -534,12 +514,11 @@ bool ksu_is_safe_mode()
          return true;
      }
  
@@ -3566,14 +3703,14 @@ index 2c1aae2..72fa424 100644
 -
      // stop hook first!
 -    ksu_stop_input_hook_runtime();
-+    if (static_key_enabled(&ksu_is_input_hook_enabled)) {
++    if (static_key_enabled(&ksu_is_input_hook_enabled.key)) {
 +        static_branch_disable(&ksu_is_input_hook_enabled);
 +        pr_info("ksu_input_hook is disabled\n");
 +    }
  
      pr_info("volumedown_pressed_count: %d\n", volumedown_pressed_count);
      if (is_volumedown_enough(volumedown_pressed_count)) {
-@@ -552,66 +533,13 @@ bool ksu_is_safe_mode()
+@@ -552,153 +531,36 @@ bool ksu_is_safe_mode()
      return false;
  }
  
@@ -3644,7 +3781,9 @@ index 2c1aae2..72fa424 100644
      if (file) {
          if (is_init_rc(file)) {
              pr_info("stat init.rc");
-@@ -621,84 +549,20 @@ static long ksu_sys_fstat(const struct pt_regs *regs)
+             is_rc = true;
+-            load_module_rc_once();
+         }
          fput(file);
      }
  
@@ -3665,7 +3804,11 @@ index 2c1aae2..72fa424 100644
 -        } else {
 -            pr_err("read statbuf 0x%lx failed", (unsigned long)st_size_ptr);
 -        }
--    }
++        extra = ksu_rc_len + module_rc_len;
++        *kstat_size_ptr = orig_size + extra;
++        pr_info("adding rc len: %lld -> %lld (static=%zu module=%zu)", orig_size, *kstat_size_ptr, ksu_rc_len,
++                module_rc_len);
+     }
 -
 -    return ret;
 -}
@@ -3700,10 +3843,7 @@ index 2c1aae2..72fa424 100644
 -    static bool input_hook_stopped = false;
 -    if (input_hook_stopped) {
 -        return;
-+        extra = ksu_rc_len + module_rc_len;
-+        *kstat_size_ptr = orig_size + extra;
-+        pr_info("adding rc len: %lld -> %lld (static=%zu module=%zu)", orig_size, *kstat_size_ptr, ksu_rc_len, module_rc_len);
-     }
+-    }
 -    input_hook_stopped = true;
 -    schedule_work(&stop_input_hook_work);
  }
@@ -3733,78 +3873,23 @@ index 2c1aae2..72fa424 100644
          free_module_rc();
      }
 diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
-index fe4cfd6..090c9c1 100644
+index ae65a1f..39a2c58 100644
 --- a/kernel/selinux/rules.c
 +++ b/kernel/selinux/rules.c
-@@ -27,17 +27,17 @@ extern int avc_ss_reset(u32 seqno);
- extern int avc_ss_reset(struct selinux_avc *avc, u32 seqno);
- #endif
- // reset avc cache table, otherwise the new rules will not take effect if already denied
--static void reset_avc_cache(u32 seqno)
-+static void reset_avc_cache()
- {
- #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
--    avc_ss_reset(seqno);
--    selnl_notify_policyload(seqno);
--    selinux_status_update_policyload(seqno);
-+    avc_ss_reset(0);
-+    selnl_notify_policyload(0);
-+    selinux_status_update_policyload(0);
- #else
-     struct selinux_avc *avc = selinux_state.avc;
--    avc_ss_reset(avc, seqno);
--    selnl_notify_policyload(seqno);
--    selinux_status_update_policyload(&selinux_state, seqno);
-+    avc_ss_reset(avc, 0);
-+    selnl_notify_policyload(0);
-+    selinux_status_update_policyload(&selinux_state, 0);
- #endif
-     selinux_xfrm_notify_policyload();
- }
-@@ -84,10 +84,6 @@ void apply_kernelsu_rules()
- 
-     db = &pol->policydb;
- 
--    pol->latest_granting = old_pol->latest_granting + 1;
--    if (!ksu_set_original_types(db, &old_pol->policydb, pol->latest_granting))
--        pr_warn("failed to save original type metadata, use backup lookups\n");
--
-     ksu_type(db, KERNEL_SU_DOMAIN, "domain");
-     ksu_permissive(db, KERNEL_SU_DOMAIN);
-     ksu_typeattribute(db, KERNEL_SU_DOMAIN, "mlstrustedsubject");
-@@ -167,7 +163,9 @@ void apply_kernelsu_rules()
-     synchronize_rcu();
+@@ -173,6 +173,8 @@ void apply_kernelsu_rules()
      ksu_destroy_sepolicy(old_pol);
  
--    reset_avc_cache(pol->latest_granting);
-+    reset_avc_cache();
+     reset_avc_cache(pol->latest_granting);
 +
 +    susfs_set_batch_sid();
  out_unlock:
      mutex_unlock(&selinux_state.policy_mutex);
  }
-@@ -522,15 +520,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
-         cmd_index++;
-     }
- 
--    pol->latest_granting = old_pol->latest_granting + 1;
--    if (!ksu_advance_original_types(db, &old_pol->policydb, old_pol->latest_granting, pol->latest_granting))
--        pr_warn("failed to carry original type metadata, use backup lookups\n");
--
-     rcu_assign_pointer(selinux_state.policy, pol);
-     synchronize_rcu();
-     ksu_destroy_sepolicy(old_pol);
- 
--    reset_avc_cache(pol->latest_granting);
-+    reset_avc_cache();
-     ret = success_cmd_count;
-     goto out_unlock;
- 
 diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
-index e5dcc4d..72084b6 100644
+index e5dcc4d..368475d 100644
 --- a/kernel/selinux/selinux.c
 +++ b/kernel/selinux/selinux.c
-@@ -234,3 +234,93 @@ void escape_to_root_for_adb_root(void)
+@@ -234,3 +234,95 @@ void escape_to_root_for_adb_root(void)
      }
      commit_creds(cred);
  }
@@ -3823,14 +3908,13 @@ index e5dcc4d..72084b6 100644
 +static inline void susfs_set_sid(const char *secctx_name, u32 *out_sid)
 +{
 +    int err;
-+    
++
 +    if (!secctx_name || !out_sid) {
 +        pr_err("secctx_name || out_sid is NULL\n");
 +        return;
 +    }
 +
-+    err = security_secctx_to_secid(secctx_name, strlen(secctx_name),
-+                       out_sid);
++    err = security_secctx_to_secid(secctx_name, strlen(secctx_name), out_sid);
 +    if (err) {
 +        pr_err("failed setting sid for '%s', err: %d\n", secctx_name, err);
 +        return;
@@ -3838,16 +3922,16 @@ index e5dcc4d..72084b6 100644
 +    pr_info("sid '%u' is set for secctx_name '%s'\n", *out_sid, secctx_name);
 +}
 +
-+bool susfs_is_sid_equal(const struct cred *cred, u32 sid2) {
++bool susfs_is_sid_equal(const struct cred *cred, u32 sid2)
++{
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
 +    const struct task_security_struct *tsec = selinux_cred(cred);
 +#else
 +    const struct cred_security_struct *tsec = selinux_cred(cred);
 +#endif
 +
-+    if (!tsec) {
++    if (!tsec)
 +        return false;
-+    }
 +    return tsec->sid == sid2;
 +}
 +
@@ -3855,13 +3939,12 @@ index e5dcc4d..72084b6 100644
 +{
 +    u32 out_sid = 0;
 +    int err;
-+    
++
 +    if (!secctx_name) {
 +        pr_err("secctx_name is NULL\n");
 +        return 0;
 +    }
-+    err = security_secctx_to_secid(secctx_name, strlen(secctx_name),
-+                       &out_sid);
++    err = security_secctx_to_secid(secctx_name, strlen(secctx_name), &out_sid);
 +    if (err) {
 +        pr_err("failed getting sid from secctx_name: %s, err: %d\n", secctx_name, err);
 +        return 0;
@@ -3869,23 +3952,28 @@ index e5dcc4d..72084b6 100644
 +    return out_sid;
 +}
 +
-+u32 susfs_get_current_sid(void) {
++u32 susfs_get_current_sid(void)
++{
 +    return current_sid();
 +}
 +
-+bool susfs_is_current_zygote_domain(void) {
++bool susfs_is_current_zygote_domain(void)
++{
 +    return unlikely(current_sid() == susfs_zygote_sid);
 +}
 +
-+bool susfs_is_current_zygote_next_domain(void) {
++bool susfs_is_current_zygote_next_domain(void)
++{
 +    return unlikely(current_sid() == susfs_zygote_next_sid);
 +}
 +
-+bool susfs_is_current_ksu_domain(void) {
++bool susfs_is_current_ksu_domain(void)
++{
 +    return unlikely(current_sid() == susfs_ksu_sid);
 +}
 +
-+bool susfs_is_current_init_domain(void) {
++bool susfs_is_current_init_domain(void)
++{
 +    return unlikely(current_sid() == susfs_init_sid);
 +}
 +
@@ -3897,12 +3985,11 @@ index e5dcc4d..72084b6 100644
 +    susfs_set_sid(KERNEL_INIT_DOMAIN, &susfs_init_sid);
 +    susfs_set_sid(KERNEL_PRIV_APP_DOMAIN, &susfs_priv_app_sid);
 +}
-+
 diff --git a/kernel/selinux/selinux.h b/kernel/selinux/selinux.h
-index 3aa6a3f..1815c74 100644
+index 3aa6a3f..34aa098 100644
 --- a/kernel/selinux/selinux.h
 +++ b/kernel/selinux/selinux.h
-@@ -68,4 +68,12 @@ static inline int ksu_selinux_superblock_init(void)
+@@ -68,4 +68,13 @@ static inline int ksu_selinux_superblock_init(void)
  
  extern u32 ksu_file_sid;
  
@@ -3914,24 +4001,25 @@ index 3aa6a3f..1815c74 100644
 +bool susfs_is_current_zygote_next_domain(void);
 +bool susfs_is_current_ksu_domain(void);
 +bool susfs_is_current_init_domain(void);
++
  #endif
 diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
-index 54bc1b9..1574587 100644
+index 39c7d9e..7a8e815 100644
 --- a/kernel/selinux/sepolicy.c
 +++ b/kernel/selinux/sepolicy.c
-@@ -14,6 +14,11 @@
+@@ -17,6 +17,11 @@
  #include "klog.h" // IWYU pragma: keep
  #include "ss/symtab.h"
  
 +#ifdef CONFIG_KSU_SUSFS
-+extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u16 type, u32 orig_avd_allowed);
++extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed);
 +extern int susfs_add_sus_type(const char *secctx, u32 type_value);
 +#endif // #ifdef CONFIG_KSU_SUSFS
 +
  #define KSU_SUPPORT_ADD_TYPE
  
  //////////////////////////////////////////////////////
-@@ -311,6 +316,10 @@ static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct typ
+@@ -296,6 +301,10 @@ static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct typ
                  return false;
          }
  
@@ -3942,18 +4030,19 @@ index 54bc1b9..1574587 100644
          if (invert) {
              if (perm)
                  node->datum.u.data &= ~(1U << (perm->value - 1));
-@@ -728,6 +737,9 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+@@ -713,6 +722,10 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
          ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1, 1);
      }
  
 +#ifdef CONFIG_KSU_SUSFS
 +    susfs_add_sus_type(type_name, type->value);
 +#endif // #ifdef CONFIG_KSU_SUSFS
++
      return true;
  }
  
 diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
-index 51d6fa8..e13131b 100644
+index 51d6fa8..9961452 100644
 --- a/kernel/sulog/event.c
 +++ b/kernel/sulog/event.c
 @@ -14,6 +14,7 @@
@@ -3983,10 +4072,27 @@ index 51d6fa8..e13131b 100644
  static struct ksu_event_queue sulog_queue;
  
  struct ksu_sulog_pending_event {
-@@ -67,27 +56,6 @@ static struct user_arg_ptr ksu_sulog_user_argv(const char __user *const __user *
-     return argv;
- }
+@@ -50,44 +39,6 @@ struct ksu_sulog_identity {
+     __u32 euid;
+ };
  
+-static struct user_arg_ptr ksu_sulog_user_argv(const char __user *const __user *argv_user)
+-{
+-    struct user_arg_ptr argv;
+-
+-#ifdef CONFIG_COMPAT
+-    if (unlikely(in_compat_syscall())) {
+-        argv.is_compat = true;
+-        argv.ptr.compat = (const compat_uptr_t __user *)argv_user;
+-        return argv;
+-    }
+-
+-    argv.is_compat = false;
+-#endif
+-    argv.ptr.native = argv_user;
+-    return argv;
+-}
+-
 -static const char __user *ksu_sulog_get_user_arg_ptr(struct user_arg_ptr argv, int nr)
 -{
 -    const char __user *native;
@@ -4011,13 +4117,13 @@ index 51d6fa8..e13131b 100644
  static void ksu_sulog_fill_task_info(struct ksu_sulog_event *event, __u16 event_type, int retval)
  {
      event->version = KSU_SULOG_EVENT_VERSION;
-@@ -116,6 +84,28 @@ static __u32 ksu_sulog_copy_empty_string(char *dst)
+@@ -116,6 +67,25 @@ static __u32 ksu_sulog_copy_empty_string(char *dst)
      return 1;
  }
  
 +static __u32 ksu_sulog_copy_filename_kernel(const char *filename, char *dst, __u32 dst_len)
 +{
-+    long ret;
++    size_t len;
 +
 +    if (!dst_len)
 +        return 0;
@@ -4025,22 +4131,19 @@ index 51d6fa8..e13131b 100644
 +    if (!filename)
 +        return ksu_sulog_copy_empty_string(dst);
 +
-+    ret = strncpy(dst, filename, dst_len);
-+    if (ret <= 0)
-+        return ksu_sulog_copy_empty_string(dst);
++    len = strnlen(filename, dst_len);
++    if (len >= dst_len)
++        len = dst_len - 1; // truncated, keep room for the NUL
 +
-+    if (ret >= dst_len) {
-+        dst[dst_len - 1] = '\0';
-+        return dst_len;
-+    }
-+
-+    return ret + 1;
++    memcpy(dst, filename, len);
++    dst[len] = '\0';
++    return len + 1;
 +}
 +
  static __u32 ksu_sulog_copy_filename(const char __user *filename_user, char *dst, __u32 dst_len)
  {
      long ret;
-@@ -138,9 +128,8 @@ static __u32 ksu_sulog_copy_filename(const char __user *filename_user, char *dst
+@@ -138,9 +108,8 @@ static __u32 ksu_sulog_copy_filename(const char __user *filename_user, char *dst
      return ret + 1;
  }
  
@@ -4051,7 +4154,7 @@ index 51d6fa8..e13131b 100644
      char arg[KSU_SULOG_MAX_ARG_CHUNK];
      __u32 used = 0;
      int i;
-@@ -159,7 +148,7 @@ static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user,
+@@ -159,7 +128,7 @@ static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user,
          if (fatal_signal_pending(current))
              break;
  
@@ -4060,7 +4163,7 @@ index 51d6fa8..e13131b 100644
          if (!arg_user)
              break;
          if (IS_ERR(arg_user))
-@@ -195,8 +184,8 @@ static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user,
+@@ -195,8 +164,8 @@ static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user,
      return used + 1;
  }
  
@@ -4071,15 +4174,7 @@ index 51d6fa8..e13131b 100644
  {
      struct ksu_sulog_pending_event *pending = NULL;
      struct ksu_sulog_event *event;
-@@ -207,6 +196,7 @@ static struct ksu_sulog_pending_event *ksu_sulog_capture(__u16 event_type, const
-     __u32 remaining;
-     char *filename_buf;
-     char *argv_buf;
-+
-     if (!ksu_sulog_is_enabled())
-         return NULL;
- 
-@@ -223,7 +213,7 @@ static struct ksu_sulog_pending_event *ksu_sulog_capture(__u16 event_type, const
+@@ -223,7 +192,7 @@ static struct ksu_sulog_pending_event *ksu_sulog_capture(__u16 event_type, const
  
      remaining = KSU_SULOG_MAX_PAYLOAD_LEN - sizeof(*event);
      filename_buf = (char *)payload + sizeof(*event);
@@ -4088,7 +4183,7 @@ index 51d6fa8..e13131b 100644
      if (!filename_len)
          goto out_free_payload;
  
-@@ -288,16 +278,10 @@ static void ksu_sulog_free_pending(struct ksu_sulog_pending_event *pending)
+@@ -288,16 +257,10 @@ static void ksu_sulog_free_pending(struct ksu_sulog_pending_event *pending)
      kfree(pending);
  }
  
@@ -4100,8 +4195,8 @@ index 51d6fa8..e13131b 100644
 -
 -struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat(const char __user *filename_user,
 -                                                           const char __user *const __user *argv_user, gfp_t gfp)
-+struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat(const char *filename,
-+                                                           struct user_arg_ptr *argv_user, gfp_t gfp)
++struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat(const char *filename, struct user_arg_ptr *argv_user,
++                                                           gfp_t gfp)
  {
 -    return ksu_sulog_capture(KSU_SULOG_EVENT_SUCOMPAT, filename_user, argv_user, gfp);
 +    return ksu_sulog_capture(KSU_SULOG_EVENT_SUCOMPAT, filename, argv_user, gfp);
@@ -4109,17 +4204,17 @@ index 51d6fa8..e13131b 100644
  
  void ksu_sulog_emit_pending(struct ksu_sulog_pending_event *pending, int retval, gfp_t gfp)
 diff --git a/kernel/sulog/event.h b/kernel/sulog/event.h
-index 635ec01..c7b28b8 100644
+index 635ec01..d55d7e3 100644
 --- a/kernel/sulog/event.h
 +++ b/kernel/sulog/event.h
-@@ -5,6 +5,7 @@
+@@ -4,6 +4,7 @@
+ #include <linux/compiler_types.h>
  #include <linux/gfp.h>
  #include <linux/types.h>
- #include "uapi/sulog.h" // IWYU pragma: keep
 +#include "runtime/ksud.h"
+ #include "uapi/sulog.h" // IWYU pragma: keep
  
  struct ksu_event_queue;
- struct ksu_sulog_pending_event;
 @@ -12,10 +13,8 @@ struct ksu_sulog_pending_event;
  int ksu_sulog_events_init(void);
  void ksu_sulog_events_exit(void);
@@ -4128,13 +4223,13 @@ index 635ec01..c7b28b8 100644
 -                                                              const char __user *const __user *argv_user, gfp_t gfp);
 -struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat(const char __user *filename_user,
 -                                                           const char __user *const __user *argv_user, gfp_t gfp);
-+struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat(const char *filename,
-+                                                           struct user_arg_ptr *argv_user, gfp_t gfp);
++struct ksu_sulog_pending_event *ksu_sulog_capture_sucompat(const char *filename, struct user_arg_ptr *argv_user,
++                                                           gfp_t gfp);
  void ksu_sulog_emit_pending(struct ksu_sulog_pending_event *pending, int retval, gfp_t gfp);
  int ksu_sulog_emit_grant_root(int retval, __u32 uid, __u32 euid, gfp_t gfp);
  
 diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
-index 5f582fa..d473abd 100644
+index 5f582fa..17915ae 100644
 --- a/kernel/supercall/dispatch.c
 +++ b/kernel/supercall/dispatch.c
 @@ -9,6 +9,8 @@
@@ -4232,28 +4327,21 @@ index 5f582fa..d473abd 100644
      }
      return ret;
  }
-@@ -508,49 +489,32 @@ static int do_manage_mark(void __user *arg)
-     }
+@@ -509,49 +490,23 @@ static int do_manage_mark(void __user *arg)
  
      switch (cmd.operation) {
--    case KSU_MARK_GET: {
+     case KSU_MARK_GET: {
 -        // Get task mark status
 -        ret = ksu_get_task_mark(cmd.pid);
 -        if (ret < 0) {
 -            pr_err("manage_mark: get failed for pid %d: %d\n", cmd.pid, ret);
 -            return ret;
-+        case KSU_MARK_GET: {
-+            if (susfs_is_current_proc_no_su()) {
-+                ret = 0; // SYSCALL_TRACEPOINT is NOT flagged
-+            } else {
-+                ret = 1; // SYSCALL_TRACEPOINT is flagged
-+            }
-+            cmd.result = (u32)ret;
-+            break;
-         }
--        cmd.result = (u32)ret;
--        break;
--    }
+-        }
++        // SYSCALL_TRACEPOINT is flagged unless the process is marked no-su by SuSFS
++        ret = susfs_is_current_proc_no_su() ? 0 : 1;
+         cmd.result = (u32)ret;
+         break;
+     }
 -    case KSU_MARK_MARK: {
 -        if (cmd.pid == 0) {
 -            ksu_mark_all_process();
@@ -4261,12 +4349,9 @@ index 5f582fa..d473abd 100644
 -            ret = ksu_set_task_mark(cmd.pid, true);
 -            if (ret < 0) {
 -                pr_err("manage_mark: set_mark failed for pid %d: %d\n", cmd.pid, ret);
-+        case KSU_MARK_MARK: {
-+            if (cmd.pid != 0)
-                 return ret;
+-                return ret;
 -            }
-+            break;
-         }
+-        }
 -        break;
 -    }
 -    case KSU_MARK_UNMARK: {
@@ -4276,117 +4361,114 @@ index 5f582fa..d473abd 100644
 -            ret = ksu_set_task_mark(cmd.pid, false);
 -            if (ret < 0) {
 -                pr_err("manage_mark: set_unmark failed for pid %d: %d\n", cmd.pid, ret);
-+        case KSU_MARK_UNMARK: {
-+            if (cmd.pid != 0)
-                 return ret;
+-                return ret;
 -            }
-+            break;
-+        }
-+        case KSU_MARK_REFRESH: {
-+            break;
-+        }
-+        default: {
-+            pr_err("manage_mark: invalid operation %u\n", cmd.operation);
-+            return -EINVAL;
-         }
--        break;
+-        }
++    case KSU_MARK_MARK:
++    case KSU_MARK_UNMARK:
++        // Per-pid marking is replaced by SuSFS' no-su/umounted flags
++        if (cmd.pid != 0)
++            return -EOPNOTSUPP;
+         break;
 -    }
 -    case KSU_MARK_REFRESH: {
 -        ksu_mark_running_process();
 -        pr_info("manage_mark: refreshed running processes\n");
--        break;
++    case KSU_MARK_REFRESH:
+         break;
 -    }
 -    default: {
--        pr_err("manage_mark: invalid operation %u\n", cmd.operation);
--        return -EINVAL;
--    }
++    default:
+         pr_err("manage_mark: invalid operation %u\n", cmd.operation);
+         return -EINVAL;
      }
+-    }
      if (copy_to_user(arg, &cmd, sizeof(cmd))) {
          pr_err("manage_mark: copy_to_user failed\n");
-@@ -560,6 +524,95 @@ static int do_manage_mark(void __user *arg)
+         return -EFAULT;
+@@ -560,6 +515,94 @@ static int do_manage_mark(void __user *arg)
      return 0;
  }
  
 +int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg)
 +{
-+    if (magic1 != KSU_INSTALL_MAGIC1) {
-+        return -EINVAL; 
-+    }
++    if (magic1 != KSU_INSTALL_MAGIC1)
++        return -EINVAL;
 +
-+    // If magic2 is susfs and current process is root
++    // SuSFS control commands, root only
 +    if (magic2 == SUSFS_MAGIC && current_uid().val == 0) {
-+        switch(cmd) {
++        switch (cmd) {
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+            case CMD_SUSFS_ADD_SUS_PATH:
-+                susfs_add_sus_path(arg);
-+                return 0;
-+            case CMD_SUSFS_ADD_SUS_PATH_LOOP:
-+                susfs_add_sus_path_loop(arg);
-+                return 0;
-+            case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
-+                susfs_set_sus_path_uid_filter(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
++        case CMD_SUSFS_ADD_SUS_PATH:
++            susfs_add_sus_path(arg);
++            return 0;
++        case CMD_SUSFS_ADD_SUS_PATH_LOOP:
++            susfs_add_sus_path_loop(arg);
++            return 0;
++        case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
++            susfs_set_sus_path_uid_filter(arg);
++            return 0;
++#endif
 +#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-+            case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
-+                susfs_set_hide_sus_mnts_for_non_su_procs(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++        case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
++            susfs_set_hide_sus_mnts_for_non_su_procs(arg);
++            return 0;
++#endif
 +#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-+            case CMD_SUSFS_ADD_SUS_KSTAT:
-+                susfs_add_sus_kstat(arg);
-+                return 0;
-+            case CMD_SUSFS_UPDATE_SUS_KSTAT:
-+                susfs_update_sus_kstat(arg);
-+                return 0;
-+            case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY:
-+                susfs_add_sus_kstat(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
++        case CMD_SUSFS_ADD_SUS_KSTAT:
++            susfs_add_sus_kstat(arg);
++            return 0;
++        case CMD_SUSFS_UPDATE_SUS_KSTAT:
++            susfs_update_sus_kstat(arg);
++            return 0;
++        case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY:
++            susfs_add_sus_kstat(arg);
++            return 0;
++#endif
 +#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
-+            case CMD_SUSFS_SET_UNAME:
-+                susfs_set_uname(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
++        case CMD_SUSFS_SET_UNAME:
++            susfs_set_uname(arg);
++            return 0;
++#endif
 +#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
-+            case CMD_SUSFS_ENABLE_LOG:
-+                susfs_enable_log(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
++        case CMD_SUSFS_ENABLE_LOG:
++            susfs_enable_log(arg);
++            return 0;
++#endif
 +#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-+            case CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG:
-+                susfs_set_cmdline_or_bootconfig(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
++        case CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG:
++            susfs_set_cmdline_or_bootconfig(arg);
++            return 0;
++#endif
 +#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
-+            case CMD_SUSFS_ADD_OPEN_REDIRECT:
-+                susfs_add_open_redirect(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
++        case CMD_SUSFS_ADD_OPEN_REDIRECT:
++            susfs_add_open_redirect(arg);
++            return 0;
++#endif
 +#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-+            case CMD_SUSFS_ADD_SUS_MAP:
-+                susfs_add_sus_map(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
++        case CMD_SUSFS_ADD_SUS_MAP:
++            susfs_add_sus_map(arg);
++            return 0;
++#endif
 +#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-+            case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
-+                susfs_set_priority_uid_filter(arg);
-+                return 0;
-+#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-+            case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
-+                susfs_set_avc_log_spoofing(arg);
-+                return 0;
-+            case CMD_SUSFS_SHOW_ENABLED_FEATURES:
-+                susfs_get_enabled_features(arg);
-+                return 0;
-+            case CMD_SUSFS_SHOW_VARIANT:
-+                susfs_show_variant(arg);
-+                return 0;
-+            case CMD_SUSFS_SHOW_VERSION:
-+                susfs_show_version(arg);
-+                return 0;
-+            default:
-+                return -EINVAL;
++        case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
++            susfs_set_priority_uid_filter(arg);
++            return 0;
++#endif
++        case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
++            susfs_set_avc_log_spoofing(arg);
++            return 0;
++        case CMD_SUSFS_SHOW_ENABLED_FEATURES:
++            susfs_get_enabled_features(arg);
++            return 0;
++        case CMD_SUSFS_SHOW_VARIANT:
++            susfs_show_variant(arg);
++            return 0;
++        case CMD_SUSFS_SHOW_VERSION:
++            susfs_show_version(arg);
++            return 0;
++        default:
++            return -EINVAL;
 +        }
 +    }
 +
@@ -4400,34 +4482,9 @@ index 5f582fa..d473abd 100644
  {
      struct ksu_nuke_ext4_sysfs_cmd cmd;
 diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
-index f7d2d8c..852745e 100644
+index f7d2d8c..39c4c8a 100644
 --- a/kernel/supercall/supercall.c
 +++ b/kernel/supercall/supercall.c
-@@ -64,21 +64,21 @@ static int ksu_install_fd_with_permissions(unsigned int fd_flags, unsigned long
- 
-     fd = get_unused_fd_flags(fd_flags);
-     if (fd < 0) {
--        pr_err("ksu_install_fd: failed to get unused fd\n");
-+        pr_err("ksu_install_fd: failed to get unused fd for %s\n", name);
-         kfree(context);
-         return fd;
-     }
- 
-     filp = anon_inode_getfile(name, &anon_ksu_fops, context, O_RDWR);
-     if (IS_ERR(filp)) {
--        pr_err("ksu_install_fd: failed to create anon inode file\n");
-+        pr_err("ksu_install_fd: failed to create anon inode file for %s\n", name);
-         put_unused_fd(fd);
-         kfree(context);
-         return PTR_ERR(filp);
-     }
- 
-     fd_install(fd, filp);
--    pr_info("ksu fd installed: %d for pid %d\n", fd, current->pid);
-+    pr_info("%s fd installed: %d for pid %d\n", name, fd, current->pid);
-     return fd;
- }
- 
 @@ -114,53 +114,31 @@ static void ksu_install_fd_tw_func(struct callback_head *cb)
      kfree(tw);
  }
